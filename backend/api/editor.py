@@ -1,0 +1,230 @@
+"""Interactive single-structure editing and analysis API routes."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import APIRouter, File, HTTPException, Query, UploadFile
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+from ..core.editor import SESSIONS, EditorError, SessionNotFoundError
+from ..core.structure_io import StructureError
+
+router = APIRouter(prefix="/editor", tags=["editor"])
+
+
+class OpenPathRequest(BaseModel):
+    path: str
+    name: str | None = None
+
+
+class FromTextRequest(BaseModel):
+    name: str
+    data: str
+    format: str = "pdb"
+
+
+class EditOpRequest(BaseModel):
+    op: Literal[
+        "remove_solvent",
+        "remove_hydrogens",
+        "remove_ligands",
+        "keep_standard_aa",
+        "delete_chains",
+        "rename_chain",
+        "delete_residues",
+    ]
+    chains: list[str] | None = None
+    old: str | None = None
+    new: str | None = None
+    residues: list[dict[str, Any]] | None = None
+
+
+class CropRequest(BaseModel):
+    residues: list[dict[str, Any]]
+    name: str | None = None
+
+
+class SaveRequest(BaseModel):
+    path: str
+    format: Literal["pdb", "cif"] | None = None
+
+
+class InterfaceRequest(BaseModel):
+    cutoff: float = 4.5
+
+
+class SasaRequest(BaseModel):
+    residues: list[dict[str, Any]] | None = None
+
+
+class RmsdRequest(BaseModel):
+    sid_a: str
+    sid_b: str
+
+
+class AlignRequest(BaseModel):
+    mobile_sid: str
+    target_sid: str
+
+
+def _handle_err(exc: Exception) -> HTTPException:
+    if isinstance(exc, SessionNotFoundError):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, (EditorError, StructureError, ValueError)):
+        return HTTPException(status_code=400, detail=str(exc))
+    return HTTPException(status_code=500, detail=str(exc))
+
+
+@router.post("/open")
+def editor_open_path(req: OpenPathRequest):
+    try:
+        return SESSIONS.open_path(Path(req.path), display_name=req.name)
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
+@router.post("/upload")
+async def editor_upload(file: UploadFile = File(...)):
+    try:
+        raw = await file.read()
+        return SESSIONS.open_upload(file.filename or "structure.pdb", raw)
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
+@router.post("/from-text")
+def editor_from_text(req: FromTextRequest):
+    try:
+        return SESSIONS.open_text(req.name, req.data, req.format)
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
+# IMPORTANT: declare /sessions, /rmsd, /rms-cur, and /align before /{sid} routes
+@router.get("/sessions")
+def editor_list_sessions():
+    return {"sessions": SESSIONS.list_summaries()}
+
+
+@router.post("/rmsd")
+def editor_rmsd(req: RmsdRequest):
+    try:
+        return SESSIONS.compute_rmsd(req.sid_a, req.sid_b)
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
+@router.post("/rms-cur")
+def editor_rms_cur(req: RmsdRequest):
+    try:
+        return SESSIONS.compute_rms_cur(req.sid_a, req.sid_b)
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
+@router.post("/align")
+def editor_align(req: AlignRequest):
+    try:
+        return SESSIONS.align_session(req.mobile_sid, req.target_sid)
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
+@router.get("/{sid}")
+def editor_get(sid: str):
+    try:
+        return SESSIONS.get_summary(sid)
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
+@router.delete("/{sid}")
+def editor_delete(sid: str):
+    try:
+        SESSIONS.delete_session(sid)
+        return {"status": "deleted", "session_id": sid}
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
+@router.post("/{sid}/op")
+def editor_op(sid: str, req: EditOpRequest):
+    try:
+        return SESSIONS.apply_op(
+            sid,
+            req.op,
+            chains=req.chains,
+            old_chain=req.old,
+            new_chain=req.new,
+            residues=req.residues,
+        )
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
+@router.post("/{sid}/crop")
+def editor_crop(sid: str, req: CropRequest):
+    try:
+        return SESSIONS.crop(sid, req.residues, new_name=req.name)
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
+@router.post("/{sid}/undo")
+def editor_undo(sid: str):
+    try:
+        return SESSIONS.undo(sid)
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
+@router.post("/{sid}/redo")
+def editor_redo(sid: str):
+    try:
+        return SESSIONS.redo(sid)
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
+@router.post("/{sid}/save")
+def editor_save(sid: str, req: SaveRequest):
+    try:
+        return SESSIONS.save_to_path(sid, Path(req.path), fmt=req.format)
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
+@router.get("/{sid}/download")
+def editor_download(sid: str, format: Literal["pdb", "cif"] | None = Query(default=None)):
+    try:
+        sess = SESSIONS.get_summary(sid)
+        raw, fmt, _ = SESSIONS.export_bytes(sid, fmt=format)
+        filename = f"{sess['name']}.{fmt}"
+        media = "chemical/x-cif" if fmt == "cif" else "chemical/x-pdb"
+        return StreamingResponse(
+            io.BytesIO(raw),
+            media_type=media,
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
+@router.post("/{sid}/interface")
+def editor_interface(sid: str, req: InterfaceRequest):
+    try:
+        return {"residues": SESSIONS.interface_residues(sid, cutoff=req.cutoff)}
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
+@router.post("/{sid}/sasa")
+def editor_sasa(sid: str, req: SasaRequest):
+    try:
+        return SESSIONS.compute_sasa(sid, residues=req.residues)
+    except Exception as exc:
+        raise _handle_err(exc) from exc

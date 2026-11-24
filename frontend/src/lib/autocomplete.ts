@@ -1,0 +1,302 @@
+/**
+ * Context-aware Tab autocomplete for Eumbra > Command Console.
+ */
+import { PYMOL_COLOR_GROUPS, getCustomColorNames } from "./pymolColors";
+
+export const CONSOLE_COMMAND_NAMES: string[] = [
+  "alias",
+  "align",
+  "as",
+  "bfactor",
+  "bg_color",
+  "cbc",
+  "center",
+  "clear",
+  "clip",
+  "cls",
+  "cnc",
+  "color",
+  "contactmap",
+  "count_atoms",
+  "count_residues",
+  "create",
+  "delete",
+  "disable",
+  "dist",
+  "distance",
+  "docs",
+  "enable",
+  "extract",
+  "fetch",
+  "fit",
+  "get_view",
+  "help",
+  "hide",
+  "label",
+  "load",
+  "ls",
+  "manual",
+  "measure",
+  "mol",
+  "move",
+  "orient",
+  "png",
+  "preset",
+  "profiles",
+  "pymol_run",
+  "ramachandran",
+  "redo",
+  "remove",
+  "reset",
+  "rms",
+  "rms_cur",
+  "rock",
+  "run",
+  "save",
+  "select",
+  "set_color",
+  "set_view",
+  "show",
+  "source",
+  "turn",
+  "undo",
+  "unlabel",
+  "util.cbc",
+  "util.cnc",
+  "vmd_run",
+  "zoom",
+];
+
+const ALL_PYMOL_COLOR_NAMES: string[] = PYMOL_COLOR_GROUPS.flatMap((g) =>
+  g.colors.map((c) => c.name)
+);
+
+const SELECTION_KEYWORDS: string[] = [
+  "all",
+  "protein",
+  "hetatm",
+  "water",
+  "hydrogen",
+  "backbone",
+  "sidechain",
+  "chain",
+  "resi",
+  "resn",
+  "name",
+  "elem",
+  "byres",
+  "within",
+];
+
+const REP_NAMES: string[] = [
+  "cartoon",
+  "sticks",
+  "surface",
+  "spheres",
+  "lines",
+  "ball_stick",
+  "waters",
+  "ligands",
+];
+
+export interface AutocompleteContext {
+  objectNames: string[];
+  selectionNames: string[];
+  aliasNames?: string[];
+}
+
+export interface AutocompleteResult {
+  nextInput: string;
+  nextCursor: number;
+  matches: string[];
+  hintLine?: string;
+}
+
+function dedupPreserve(items: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    if (!item || seen.has(item)) continue;
+    seen.add(item);
+    out.push(item);
+  }
+  return out;
+}
+
+function longestCommonPrefix(strings: string[]): string {
+  if (strings.length === 0) return "";
+  let prefixLen = strings[0].length;
+  for (let i = 1; i < strings.length; i += 1) {
+    const s = strings[i];
+    let j = 0;
+    const limit = Math.min(prefixLen, s.length);
+    while (j < limit && strings[0][j].toLowerCase() === s[j].toLowerCase()) {
+      j += 1;
+    }
+    prefixLen = j;
+    if (prefixLen === 0) break;
+  }
+  return strings[0].slice(0, prefixLen);
+}
+
+function buildCandidates(cmdRaw: string, hasCommaBefore: boolean, ctx: AutocompleteContext): string[] {
+  const cmd = cmdRaw.toLowerCase();
+  const baseDynamic = [...ctx.objectNames, ...ctx.selectionNames];
+  const customColors = getCustomColorNames();
+
+  if (cmd === "color" || cmd === "colour") {
+    if (!hasCommaBefore) {
+      return dedupPreserve([
+        "chain",
+        "element",
+        "ss",
+        "ss_5state",
+        "bfactor",
+        "plddt",
+        "rainbow",
+        ...customColors,
+        ...ALL_PYMOL_COLOR_NAMES,
+        "black",
+        ...baseDynamic,
+      ]);
+    }
+    return dedupPreserve([...baseDynamic, ...SELECTION_KEYWORDS]);
+  }
+
+  if (cmd === "bg_color" || cmd === "bg") {
+    return dedupPreserve(["black", "white", ...customColors, ...ALL_PYMOL_COLOR_NAMES]);
+  }
+
+  if (cmd === "show" || cmd === "hide" || cmd === "as" || cmd === "show_as") {
+    if (!hasCommaBefore) {
+      return dedupPreserve([...REP_NAMES, ...baseDynamic]);
+    }
+    return dedupPreserve([...baseDynamic, ...SELECTION_KEYWORDS]);
+  }
+
+  if (cmd === "remove") {
+    return dedupPreserve(["solvent", "hydrogens", "hetatm", ...baseDynamic, ...SELECTION_KEYWORDS]);
+  }
+
+  if (cmd === "measure") {
+    return dedupPreserve(["sasa", "rmsd", "dist", ...baseDynamic]);
+  }
+
+  if (cmd === "preset") {
+    return ["cartoon", "secstruct", "surface", "atoms", "sticks", "publication"];
+  }
+
+  if (cmd === "mol") {
+    return ["list"];
+  }
+
+  if (cmd === "turn" || cmd === "move") {
+    return ["x", "y", "z"];
+  }
+
+  if (cmd === "clip") {
+    return ["slab", "near", "far"];
+  }
+
+  if (cmd === "help" || cmd === "?") {
+    return CONSOLE_COMMAND_NAMES;
+  }
+
+  if (cmd === "align" || cmd === "fit" || cmd === "rms" || cmd === "rms_cur") {
+    return dedupPreserve(ctx.objectNames);
+  }
+
+  if (cmd === "label") {
+    if (hasCommaBefore) {
+      return ["resn", "resi", "chain", "name", "resn_resi"];
+    }
+    return dedupPreserve([...baseDynamic, ...SELECTION_KEYWORDS, "resn", "resi", "chain", "name"]);
+  }
+
+  if (
+    cmd === "select" ||
+    cmd === "sele" ||
+    cmd === "extract" ||
+    cmd === "create" ||
+    cmd === "dist" ||
+    cmd === "distance" ||
+    cmd === "center" ||
+    cmd === "orient" ||
+    cmd === "zoom" ||
+    cmd === "count_atoms" ||
+    cmd === "count_residues" ||
+    cmd === "unlabel"
+  ) {
+    return dedupPreserve([...baseDynamic, ...SELECTION_KEYWORDS]);
+  }
+
+  return dedupPreserve(baseDynamic);
+}
+
+export function completeConsoleInput(
+  input: string,
+  cursor: number,
+  ctx: AutocompleteContext
+): AutocompleteResult {
+  const cur = Math.max(0, Math.min(cursor, input.length));
+
+  let tokStart = cur;
+  while (tokStart > 0 && !/[\s,]/.test(input[tokStart - 1])) {
+    tokStart -= 1;
+  }
+  let tokEnd = cur;
+  while (tokEnd < input.length && !/[\s,]/.test(input[tokEnd])) {
+    tokEnd += 1;
+  }
+
+  const prefix = input.slice(tokStart, cur);
+  const before = input.slice(0, tokStart).trim();
+
+  const isFirstToken = before.length === 0;
+  const firstCandidates = ctx.aliasNames
+    ? dedupPreserve([...CONSOLE_COMMAND_NAMES, ...ctx.aliasNames])
+    : CONSOLE_COMMAND_NAMES;
+  const candidates = isFirstToken
+    ? firstCandidates
+    : buildCandidates(
+        before.split(/[\s,]+/)[0],
+        input.slice(0, tokStart).includes(","),
+        ctx
+      );
+
+  const lowPrefix = prefix.toLowerCase();
+  const matches = candidates.filter((c) => c.toLowerCase().startsWith(lowPrefix));
+
+  if (matches.length === 0) {
+    return { nextInput: input, nextCursor: cur, matches: [] };
+  }
+
+  if (matches.length === 1) {
+    const completed = matches[0];
+    const needsTrailingSpace = isFirstToken && !input.slice(tokEnd).startsWith(" ");
+    const trailing = needsTrailingSpace ? " " : "";
+    const nextInput = input.slice(0, tokStart) + completed + trailing + input.slice(tokEnd);
+    const nextCursor = tokStart + completed.length + trailing.length;
+    return { nextInput, nextCursor, matches };
+  }
+
+  const lcp = longestCommonPrefix(matches);
+  let nextInput = input;
+  let nextCursor = cur;
+  if (lcp.length > prefix.length) {
+    nextInput = input.slice(0, tokStart) + lcp + input.slice(tokEnd);
+    nextCursor = tokStart + lcp.length;
+  }
+
+  const shown =
+    matches.length > 24
+      ? [...matches.slice(0, 24), `... (+${matches.length - 24} more)`]
+      : matches;
+
+  return {
+    nextInput,
+    nextCursor,
+    matches,
+    hintLine: `Tab matches: ${shown.join("   ")}`,
+  };
+}

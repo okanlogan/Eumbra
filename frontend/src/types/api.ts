@@ -1,0 +1,333 @@
+export interface ToolStatus {
+  id: string;
+  display_name: string;
+  phase: number;
+  category: string;
+  description: string;
+  found: boolean;
+  path: string;
+  version: string;
+  source: string;
+  installable: boolean;
+  coming_soon: boolean;
+  status_note: string;
+}
+
+export interface AppConfig {
+  tool_paths: Record<string, string>;
+  use_pymol_rmsd: boolean;
+  use_vmd_sasa: boolean;
+  worker_count: number;
+}
+
+export interface ChainResult {
+  model_chain: string;
+  native_chain: string;
+  tm_score: number | null;
+  rmsd: number | null;
+  aligned_ca: number;
+  native_sasa: number | null;
+  model_sasa: number | null;
+  auto_paired: boolean;
+}
+
+export interface PairResult {
+  pair_id: string;
+  category: string;
+  pdb_id: string;
+  native_path: string;
+  model_path: string;
+  status: "ok" | "error";
+  error: string | null;
+  warnings: string[];
+  chain_count: number;
+  complex_tm: number | null;
+  per_chain_tm_mean: number | null;
+  per_chain_tm_list: string;
+  complex_rmsd: number | null;
+  per_chain_rmsd_mean: number | null;
+  per_chain_rmsd_list: string;
+  rmsd_engine: string;
+  native_complex_sasa: number | null;
+  model_complex_sasa: number | null;
+  native_per_chain_sasa_mean: number | null;
+  model_per_chain_sasa_mean: number | null;
+  native_interface_sasa: number | null;
+  model_interface_sasa: number | null;
+  native_norm_interface_sasa: number | null;
+  sasa_engine: string;
+  chain_mapping: string;
+  chains: ChainResult[];
+  elapsed_sec: number;
+}
+
+export interface BatchJob {
+  job_id: string;
+  source_label: string;
+  status: "queued" | "running" | "completed" | "failed";
+  total: number;
+  completed: number;
+  current_item: string;
+  unpaired: string[];
+  ignored: string[];
+  results: PairResult[];
+  error: string | null;
+  created_at: number;
+  finished_at: number | null;
+}
+
+export interface SuperposeResponse {
+  native_data: string;
+  native_format: string;
+  model_data: string;
+  model_format: string;
+  mode: "complex" | "chain";
+  alignment_info: string;
+  pdb_id: string;
+  category: string;
+  complex_tm: number | null;
+  complex_rmsd: number | null;
+  chain_mapping: string;
+  chains: Array<{
+    model_chain: string;
+    native_chain: string;
+    tm_score: number | null;
+    rmsd: number | null;
+  }>;
+}
+
+export interface ConvertFileResult {
+  source: string;
+  output: string;
+  status: "ok" | "error";
+  warnings: string[];
+  error: string | null;
+}
+
+/* ---------------- Phase 2: Interactive 3D Workbench & Editor ---------------- */
+
+export interface ResidueKey {
+  chain: string;
+  seq: number;
+  icode: string;
+}
+
+export interface EditorResidue {
+  seq: number;
+  icode: string;
+  resn: string;
+  code: string;
+  het: boolean;
+  water: boolean;
+  ss?: string;
+}
+
+export interface EditorChain {
+  name: string;
+  residues: EditorResidue[];
+}
+
+export interface EditorCounts {
+  atoms: number;
+  residues: number;
+  waters: number;
+  ligands: number;
+  hydrogens: number;
+}
+
+export interface EditorSessionSummary {
+  session_id: string;
+  name: string;
+  editable: boolean;
+  edited: boolean;
+  source_path: string;
+  data: string;
+  format: string;
+  chains: EditorChain[];
+  counts: EditorCounts;
+  can_undo: boolean;
+  can_redo: boolean;
+  history: string[];
+  warnings: string[];
+}
+
+export type RepMethod = "cartoon" | "stick" | "ball_stick" | "line" | "sphere" | "surface";
+export type VisualPreset =
+  | "pymol"
+  | "vmd"
+  | "surface"
+  | "atoms_vdw"
+  | "licorice"
+  | "publication";
+export type ColorMethod =
+  | "chain"
+  | "element"
+  | "ss"
+  | "ss_vmd"
+  | "bfactor"
+  | "plddt"
+  | "rainbow"
+  | "solid";
+export type LabelMode = "none" | "residue" | "atom";
+export type MouseMode = "rotate" | "pick" | "measure";
+export type CustomLabelProp = "resn" | "resi" | "chain" | "name" | "resn_resi";
+
+export interface CustomLabelRule {
+  id: string;
+  selection: string;
+  prop: CustomLabelProp;
+}
+
+export interface WorkbenchRepLayer {
+  id: string;
+  selection: string;
+  method: RepMethod;
+  colorMethod: ColorMethod;
+  solidColor: string;
+  opacity: number;
+  visible: boolean;
+}
+
+export interface WorkbenchObject {
+  session: EditorSessionSummary;
+  baseColor: string;
+  paletteIndex: number;
+  visible: boolean;
+  labelMode: LabelMode;
+  customLabels?: CustomLabelRule[];
+  layers: WorkbenchRepLayer[];
+  version: number; // increments when geometry/coordinates update
+}
+
+export interface NamedSelection {
+  name: string;
+  expr: string;
+  residues: ResidueKey[];
+  visible: boolean;
+}
+
+/* ---------------- Phase 2.5: Plots & Script Execution ---------------- */
+
+export type PlotTabKind = "ramachandran" | "contact_map" | "profiles";
+
+export interface RamachandranPoint {
+  chain: string;
+  seq: number;
+  icode: string;
+  resn: string;
+  phi: number;
+  psi: number;
+  type: "General" | "Glycine" | "Proline" | "Pre-Pro";
+  region: "Favored" | "Allowed" | "Outlier";
+}
+
+export interface RamachandranResponse {
+  session_id: string;
+  name: string;
+  total_evaluated: number;
+  favored_count: number;
+  allowed_count: number;
+  outlier_count: number;
+  favored_pct: number;
+  allowed_pct: number;
+  outlier_pct: number;
+  outliers: RamachandranPoint[];
+  points: RamachandranPoint[];
+  grid_axes: number[];
+  contours: Record<string, number[][]>;
+  histogram_bins: number[];
+  histogram_counts: number[][];
+  histogram_by_type?: Record<string, number[][]>;
+}
+
+export interface ContactMapResidue {
+  chain: string;
+  seq: number;
+  icode: string;
+  resn: string;
+}
+
+export interface ContactMapResponse {
+  session_id: string;
+  name: string;
+  cutoff: number;
+  atom: "CA" | "CB";
+  chains: string[];
+  chain_a: string;
+  chain_b: string;
+  symmetric: boolean;
+  sparse: boolean;
+  max_sparse_dist?: number;
+  residues_x: ContactMapResidue[];
+  residues_y: ContactMapResidue[];
+  chain_boundaries: Array<{ index: number; chain: string }>;
+  matrix: number[][] | null;
+  contacts: Array<[number, number, number]> | null;
+  contact_count: number;
+}
+
+export interface ResidueProfileItem {
+  chain: string;
+  seq: number;
+  icode: string;
+  resn: string;
+  bfactor: number;
+  sasa: number;
+  rsa: number;
+  ss: "H" | "G" | "E" | "T" | "C" | string;
+}
+
+export interface ResidueProfileChainSpan {
+  chain: string;
+  start_index: number;
+  end_index: number;
+}
+
+export interface ResidueProfilesResponse {
+  session_id: string;
+  name: string;
+  bfactor_mode: "plddt" | "bfactor";
+  chains: string[];
+  chain_boundaries: ResidueProfileChainSpan[];
+  residues: ResidueProfileItem[];
+  ss_summary: {
+    counts: Record<string, number>;
+    pct: Record<string, number>;
+  };
+  mean_bfactor: number;
+  mean_sasa: number;
+  buried_count: number;
+  exposed_count: number;
+}
+
+export interface EditorSessionBrief {
+  session_id: string;
+  name: string;
+  editable: boolean;
+  edited: boolean;
+  chain_count: number;
+  residue_count: number;
+}
+
+export interface ScriptReadResponse {
+  path: string;
+  script_dir: string;
+  name: string;
+  commands: string[];
+}
+
+export interface ScriptPythonResponse {
+  status: "ok" | "error";
+  returncode: number;
+  stdout: string;
+  stderr: string;
+  elapsed_sec: number;
+}
+
+export interface ExternalScriptResponse {
+  found: boolean;
+  returncode: number;
+  stdout: string;
+  stderr: string;
+  elapsed_sec: number;
+}

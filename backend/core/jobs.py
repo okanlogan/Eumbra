@@ -1,0 +1,239 @@
+"""Background job runner for batch structural analysis."""
+
+from __future__ import annotations
+
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from ..config import AppConfig, get_jobs_dir, load_config
+from .matcher import MatchReport, StructurePair
+
+
+@dataclass
+class ChainResult:
+    """Metrics for a single mapped Model -> Native chain pair."""
+
+    model_chain: str
+    native_chain: str
+    tm_score: float | None = None
+    rmsd: float | None = None
+    aligned_ca: int = 0
+    native_sasa: float | None = None
+    model_sasa: float | None = None
+    auto_paired: bool = False
+
+
+@dataclass
+class PairResult:
+    """Complete analysis result for one Native vs Model complex."""
+
+    pair_id: str
+    category: str
+    pdb_id: str
+    native_path: str
+    model_path: str
+    status: str = "ok"  # "ok" | "error"
+    error: str | None = None
+    warnings: list[str] = field(default_factory=list)
+
+    chain_count: int = 0
+    complex_tm: float | None = None
+    per_chain_tm_mean: float | None = None
+    per_chain_tm_list: str = ""
+
+    complex_rmsd: float | None = None
+    per_chain_rmsd_mean: float | None = None
+    per_chain_rmsd_list: str = ""
+    rmsd_engine: str = "biopython"
+
+    native_complex_sasa: float | None = None
+    model_complex_sasa: float | None = None
+    native_per_chain_sasa_mean: float | None = None
+    model_per_chain_sasa_mean: float | None = None
+    native_interface_sasa: float | None = None
+    model_interface_sasa: float | None = None
+    native_norm_interface_sasa: float | None = None
+    sasa_engine: str = "biopython"
+
+    chain_mapping: str = ""
+    chains: list[ChainResult] = field(default_factory=list)
+    elapsed_sec: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class BatchJob:
+    """State of a batch analysis job."""
+
+    job_id: str
+    source_label: str
+    work_dir: Path
+    status: str = "queued"  # queued | running | completed | failed
+    total: int = 0
+    completed: int = 0
+    current_item: str = ""
+    unpaired: list[str] = field(default_factory=list)
+    ignored: list[str] = field(default_factory=list)
+    results: list[PairResult] = field(default_factory=list)
+    error: str | None = None
+    created_at: float = field(default_factory=time.time)
+    finished_at: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "job_id": self.job_id,
+            "source_label": self.source_label,
+            "status": self.status,
+            "total": self.total,
+            "completed": self.completed,
+            "current_item": self.current_item,
+            "unpaired": self.unpaired,
+            "ignored": self.ignored,
+            "results": [r.to_dict() for r in self.results],
+            "error": self.error,
+            "created_at": self.created_at,
+            "finished_at": self.finished_at,
+        }
+
+
+PairAnalyzerFn = Callable[[StructurePair, Path, AppConfig], PairResult]
+
+
+class JobManager:
+    """In-memory registry and executor for batch analysis jobs."""
+
+    def __init__(self) -> None:
+        self._jobs: dict[str, BatchJob] = {}
+        self._lock = threading.RLock()
+
+    def create_work_dir(self, job_id: str | None = None) -> tuple[str, Path]:
+        jid = job_id or uuid.uuid4().hex[:12]
+        work_dir = get_jobs_dir() / jid
+        work_dir.mkdir(parents=True, exist_ok=True)
+        return jid, work_dir
+
+    def get_job(self, job_id: str) -> BatchJob | None:
+        with self._lock:
+            return self._jobs.get(job_id)
+
+    def get_pair(self, job_id: str, pair_id: str) -> PairResult | None:
+        job = self.get_job(job_id)
+        if not job:
+            return None
+        for r in job.results:
+            if r.pair_id == pair_id:
+                return r
+        return None
+
+    def submit_batch(
+        self,
+        *,
+        job_id: str,
+        work_dir: Path,
+        source_label: str,
+        match_report: MatchReport,
+        analyzer: PairAnalyzerFn,
+        run_async: bool = True,
+    ) -> BatchJob:
+        job = BatchJob(
+            job_id=job_id,
+            source_label=source_label,
+            work_dir=work_dir,
+            status="queued",
+            total=len(match_report.pairs),
+            unpaired=list(match_report.unpaired),
+            ignored=list(match_report.ignored),
+        )
+        with self._lock:
+            self._jobs[job_id] = job
+
+        if run_async:
+            t = threading.Thread(
+                target=self._run_job,
+                args=(job, match_report.pairs, analyzer),
+                daemon=True,
+                name=f"eumbra-job-{job_id}",
+            )
+            t.start()
+        else:
+            self._run_job(job, match_report.pairs, analyzer)
+        return job
+
+    def _run_job(
+        self,
+        job: BatchJob,
+        pairs: list[StructurePair],
+        analyzer: PairAnalyzerFn,
+    ) -> None:
+        cfg = load_config()
+        job.status = "running"
+        if not pairs:
+            job.status = "completed"
+            job.finished_at = time.time()
+            return
+
+        workers = min(cfg.resolved_worker_count(), max(1, len(pairs)))
+        ordered_results: dict[int, PairResult] = {}
+
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                future_to_idx = {}
+                for idx, pair in enumerate(pairs):
+                    pair_tmp = job.work_dir / "pairs" / pair.pair_id
+                    pair_tmp.mkdir(parents=True, exist_ok=True)
+                    fut = pool.submit(self._safe_analyze, analyzer, pair, pair_tmp, cfg)
+                    future_to_idx[fut] = (idx, pair)
+
+                for fut in as_completed(future_to_idx):
+                    idx, pair = future_to_idx[fut]
+                    res = fut.result()
+                    with self._lock:
+                        ordered_results[idx] = res
+                        job.completed += 1
+                        job.current_item = f"{pair.category}/{pair.pdb_id}"
+                        job.results = [ordered_results[i] for i in sorted(ordered_results)]
+
+            with self._lock:
+                job.results = [ordered_results[i] for i in sorted(ordered_results)]
+                job.status = "completed"
+                job.current_item = ""
+                job.finished_at = time.time()
+        except Exception as exc:
+            with self._lock:
+                job.status = "failed"
+                job.error = str(exc)
+                job.finished_at = time.time()
+
+    @staticmethod
+    def _safe_analyze(
+        analyzer: PairAnalyzerFn,
+        pair: StructurePair,
+        pair_tmp: Path,
+        cfg: AppConfig,
+    ) -> PairResult:
+        t0 = time.perf_counter()
+        try:
+            res = analyzer(pair, pair_tmp, cfg)
+            res.elapsed_sec = round(time.perf_counter() - t0, 3)
+            return res
+        except Exception as exc:
+            return PairResult(
+                pair_id=pair.pair_id,
+                category=pair.category,
+                pdb_id=pair.pdb_id,
+                native_path=str(pair.native_path),
+                model_path=str(pair.model_path),
+                status="error",
+                error=str(exc),
+                elapsed_sec=round(time.perf_counter() - t0, 3),
+            )
+
+
+JOB_MANAGER = JobManager()

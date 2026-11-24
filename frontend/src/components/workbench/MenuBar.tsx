@@ -1,0 +1,202 @@
+import Dropdown, { type DropdownItem } from "./Dropdown";
+import type { PlotTabKind } from "../../types/api";
+
+interface MenuBarProps {
+  hasActive: boolean;
+  editable: boolean;
+  canUndo: boolean;
+  canRedo: boolean;
+  hasSelection: boolean;
+  showSeq: boolean;
+  showConsole: boolean;
+  showAxes: boolean;
+  bgDark: boolean;
+  onOpenFile: () => void;
+  onRunScript: () => void;
+  onSaveAs: (fmt?: "pdb" | "cif") => void;
+  onCloseActive: () => void;
+  onUndo: () => void;
+  onRedo: () => void;
+  onEditOp: (
+    op: "remove_solvent" | "remove_hydrogens" | "remove_ligands" | "keep_standard_aa"
+  ) => void;
+  onPromptDeleteChain: () => void;
+  onPromptRenameChain: () => void;
+  onDeleteSelected: () => void;
+  onCropSelected: () => void;
+  onSelectExpr: (name: string, expr: string) => void;
+  onSelectInterface: () => void;
+  onInvertSelection: () => void;
+  onClearSelection: () => void;
+  onOpenPlot: (tab: PlotTabKind) => void;
+  onComputeSasa: () => void;
+  onToggleSeq: () => void;
+  onToggleConsole: () => void;
+  onToggleAxes: () => void;
+  onResetCamera: () => void;
+  onClearMeasurements: () => void;
+  onToggleBg: () => void;
+  onDownloadCommandPdf: () => void;
+  onShowConsoleHelp: () => void;
+}
+
+export default function MenuBar(props: MenuBarProps) {
+  const {
+    hasActive,
+    editable,
+    canUndo,
+    canRedo,
+    hasSelection,
+    showSeq,
+    showConsole,
+    showAxes,
+    bgDark,
+  } = props;
+
+  const menuBtnCls =
+    "px-2.5 py-1 text-[12px] font-medium text-[#b0a195] hover:bg-[#2b231e] hover:text-[#f2eae4]";
+
+  const fileItems: DropdownItem[] = [
+    { label: "Open Structure...", shortcut: "Ctrl+O", onClick: props.onOpenFile },
+    { label: "Run Script (.pml / .py / .tcl)...", onClick: props.onRunScript },
+    { divider: true },
+    {
+      label: "Save Structure As...",
+      shortcut: "Ctrl+S",
+      disabled: !hasActive,
+      onClick: () => props.onSaveAs(),
+    },
+    {
+      label: "Export as mmCIF (.cif)...",
+      disabled: !hasActive || !editable,
+      onClick: () => props.onSaveAs("cif"),
+    },
+    {
+      label: "Export as PDB (.pdb)...",
+      disabled: !hasActive || !editable,
+      onClick: () => props.onSaveAs("pdb"),
+    },
+    {
+      label: "Crop Selection to New Object",
+      disabled: !hasActive || !editable || !hasSelection,
+      onClick: props.onCropSelected,
+    },
+    { divider: true },
+    { label: "Close Active Object", disabled: !hasActive, danger: true, onClick: props.onCloseActive },
+  ];
+
+  const editItems: DropdownItem[] = [
+    { label: "Undo", shortcut: "Ctrl+Z", disabled: !canUndo, onClick: props.onUndo },
+    { label: "Redo", shortcut: "Ctrl+Y", disabled: !canRedo, onClick: props.onRedo },
+    { divider: true },
+    { header: "Cleanup" },
+    {
+      label: "Remove Solvent (HOH)",
+      disabled: !editable,
+      onClick: () => props.onEditOp("remove_solvent"),
+    },
+    {
+      label: "Remove Hydrogens",
+      disabled: !editable,
+      onClick: () => props.onEditOp("remove_hydrogens"),
+    },
+    {
+      label: "Remove Ligands / HETATM",
+      disabled: !editable,
+      onClick: () => props.onEditOp("remove_ligands"),
+    },
+    {
+      label: "Keep Only Standard AA",
+      disabled: !editable,
+      onClick: () => props.onEditOp("keep_standard_aa"),
+    },
+    { divider: true },
+    { header: "Chains & Residues" },
+    { label: "Delete Chain...", disabled: !editable, onClick: props.onPromptDeleteChain },
+    { label: "Rename Chain...", disabled: !editable, onClick: props.onPromptRenameChain },
+    {
+      label: "Delete Selected Residues",
+      disabled: !editable || !hasSelection,
+      danger: true,
+      onClick: props.onDeleteSelected,
+    },
+  ];
+
+  const selectItems: DropdownItem[] = [
+    { label: "All", disabled: !hasActive, onClick: () => props.onSelectExpr("sele", "all") },
+    { label: "Protein / Polymer", disabled: !hasActive, onClick: () => props.onSelectExpr("sele", "protein") },
+    { label: "Water / Solvent", disabled: !hasActive, onClick: () => props.onSelectExpr("sele", "water") },
+    { label: "Ligands / HETATM", disabled: !hasActive, onClick: () => props.onSelectExpr("sele", "hetatm") },
+    { label: "Interface (< 4.5 Å)", disabled: !editable, onClick: props.onSelectInterface },
+    { divider: true },
+    { label: "Invert Selection", disabled: !hasActive, onClick: props.onInvertSelection },
+    { label: "Clear Selection", shortcut: "Esc", disabled: !hasSelection, onClick: props.onClearSelection },
+  ];
+
+  const analysisItems: DropdownItem[] = [
+    {
+      label: "Ramachandran Plot (φ / ψ)...",
+      disabled: !editable,
+      onClick: () => props.onOpenPlot("ramachandran"),
+    },
+    {
+      label: "Contact Map / Distance Matrix...",
+      disabled: !editable,
+      onClick: () => props.onOpenPlot("contact_map"),
+    },
+    {
+      label: "Residue Profiles (pLDDT / B / SASA / SS)...",
+      disabled: !editable,
+      onClick: () => props.onOpenPlot("profiles"),
+    },
+    { divider: true },
+    {
+      label: "Select Interface (< 4.5 Å)",
+      disabled: !editable,
+      onClick: props.onSelectInterface,
+    },
+    {
+      label: "Compute SASA (Complex & Interface)",
+      disabled: !editable,
+      onClick: props.onComputeSasa,
+    },
+  ];
+
+  const displayItems: DropdownItem[] = [
+    {
+      label: showSeq ? "Hide Sequence Strip (SEQ)" : "Show Sequence Strip (SEQ)",
+      onClick: props.onToggleSeq,
+    },
+    {
+      label: showConsole ? "Hide Command Console" : "Show Command Console",
+      onClick: props.onToggleConsole,
+    },
+    {
+      label: showAxes ? "Hide Orientation Axes (X/Y/Z)" : "Show Orientation Axes (X/Y/Z)",
+      onClick: props.onToggleAxes,
+    },
+    { divider: true },
+    { label: "Reset Camera / Zoom All", disabled: !hasActive, onClick: props.onResetCamera },
+    { label: "Clear Distance Measurements", onClick: props.onClearMeasurements },
+    {
+      label: bgDark ? "Light Background (#f8fafc)" : "Black Background (#000000)",
+      onClick: props.onToggleBg,
+    },
+  ];
+
+  const helpItems: DropdownItem[] = [
+    { label: "Command Reference (PDF)...", onClick: props.onDownloadCommandPdf },
+    { label: "Print Console Help", onClick: props.onShowConsoleHelp },
+  ];
+
+  return (
+    <div className="flex items-center border-b border-[#362b24] bg-[#120e0c] px-2 select-none">
+      <Dropdown trigger="File" items={fileItems} triggerClassName={menuBtnCls} />
+      <Dropdown trigger="Edit" items={editItems} triggerClassName={menuBtnCls} />
+      <Dropdown trigger="Select" items={selectItems} triggerClassName={menuBtnCls} />
+      <Dropdown trigger="Analysis" items={analysisItems} triggerClassName={menuBtnCls} />
+      <Dropdown trigger="Display" items={displayItems} triggerClassName={menuBtnCls} />
+      <Dropdown trigger="Help" items={helpItems} triggerClassName={menuBtnCls} />
+    </div>
+  );
+}

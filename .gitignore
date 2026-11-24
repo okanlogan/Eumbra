@@ -1,0 +1,50 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/*.tsbuildinfo
+
+# Local datasets & archives (never commit benchmark/sample files)
+sample_data/
+*.zip
+*.7z
+*.tar.gz
+*.pdb.gz
+*.cif.gz
+
+# Compiled / downloaded binaries
+bin/*
+!bin/.gitkeep
+
+# Screenshots directory placeholder
+!docs/screenshots/.gitkeep
+
+# Packaging & release outputs
+build/
+dist/
+release/
+
+# Runtime, test logs & user config
+config.json
+jobs/
+temp/
+temp_*/
+user_data/
+smoke_result.json
+*.log
+*.tmp
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

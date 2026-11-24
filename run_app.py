@@ -1,0 +1,754 @@
+"""Standalone native desktop launcher for Eumbra (pywebview + FastAPI)."""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import math
+import multiprocessing
+import socket
+import sys
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+
+import httpx
+import uvicorn
+import webview
+
+from backend.app import create_app
+from backend.config import APP_VERSION
+
+
+def _ensure_std_streams() -> None:
+    """Guard against None stdout/stderr in console=False PyInstaller Windows builds."""
+    if sys.stdout is None:
+        sys.stdout = io.StringIO()
+    if sys.stderr is None:
+        sys.stderr = io.StringIO()
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _dialog_enum(name: str, legacy_name: str):
+    fd = getattr(webview, "FileDialog", None)
+    if fd is not None and hasattr(fd, name):
+        return getattr(fd, name)
+    return getattr(webview, legacy_name)
+
+
+class DesktopCoordinator:
+    """Coordinates the main Workbench window and dedicated Plots child window."""
+
+    def __init__(self, base_url: str) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.main_window: webview.Window | None = None
+        self.plots_window: webview.Window | None = None
+        self._smoke_folder: str | None = None
+        self._lock = threading.Lock()
+
+    def _on_plots_closed(self) -> None:
+        with self._lock:
+            self.plots_window = None
+
+    def close_plots_window(self) -> None:
+        with self._lock:
+            pw = self.plots_window
+            self.plots_window = None
+        if pw is not None and pw in webview.windows:
+            try:
+                pw.destroy()
+            except Exception:
+                pass
+
+    def open_plots_window(
+        self, sid: str, tab: str = "ramachandran", cutoff: float | None = None
+    ) -> bool:
+        params: dict[str, str] = {"tab": tab or "ramachandran"}
+        if sid:
+            params["sid"] = sid
+        if cutoff is not None:
+            params["cutoff"] = str(cutoff)
+        qs = urllib.parse.urlencode(params)
+        hash_route = f"/plots?{qs}"
+        plots_url = f"{self.base_url}/#{hash_route}"
+
+        with self._lock:
+            existing = self.plots_window
+            if existing is not None and existing in webview.windows:
+                try:
+                    if getattr(existing, "minimized", False):
+                        existing.restore()
+                    existing.show()
+                    existing.evaluate_js(f"window.location.hash = {json.dumps(hash_route)}")
+                    return True
+                except Exception:
+                    self.plots_window = None
+
+            plots_api = JsApi(self)
+            pw = webview.create_window(
+                "Eumbra — Fovea Plots",
+                plots_url,
+                js_api=plots_api,
+                width=1180,
+                height=820,
+                min_size=(860, 600),
+                resizable=True,
+                background_color="#0e0b0a",
+            )
+            if pw is None:
+                return False
+            plots_api.bind_window(pw)
+            pw.events.closed += self._on_plots_closed
+            self.plots_window = pw
+            return True
+
+
+class JsApi:
+    """Native OS dialog & window bridge exposed as window.pywebview.api."""
+
+    def __init__(self, coordinator: DesktopCoordinator | None = None) -> None:
+        self._window: webview.Window | None = None
+        self._coordinator = coordinator
+
+    def bind_window(self, window: webview.Window) -> None:
+        self._window = window
+
+    def open_files(self, filters: list[str] | None = None) -> list[str]:
+        if not self._window:
+            return []
+        dialog_type = _dialog_enum("OPEN", "OPEN_DIALOG")
+        file_types = tuple(filters) if filters else ()
+        res = self._window.create_file_dialog(
+            dialog_type,
+            allow_multiple=True,
+            file_types=file_types,
+        )
+        return list(res) if res else []
+
+    def open_folder(self) -> str | None:
+        if self._coordinator and self._coordinator._smoke_folder:
+            return self._coordinator._smoke_folder
+        if not self._window:
+            return None
+        dialog_type = _dialog_enum("FOLDER", "FOLDER_DIALOG")
+        res = self._window.create_file_dialog(dialog_type)
+        if res and len(res) > 0:
+            return str(res[0])
+        return None
+
+    def save_file(self, default_name: str = "", filters: list[str] | None = None) -> str | None:
+        if not self._window:
+            return None
+        dialog_type = _dialog_enum("SAVE", "SAVE_DIALOG")
+        file_types = tuple(filters) if filters else ()
+        res = self._window.create_file_dialog(
+            dialog_type,
+            save_filename=default_name or "export.xlsx",
+            file_types=file_types,
+        )
+        if isinstance(res, (list, tuple)):
+            return str(res[0]) if res else None
+        return str(res) if res else None
+
+    def open_plots_window(
+        self, sid: str = "", tab: str = "ramachandran", cutoff: float | None = None
+    ) -> bool:
+        if not self._coordinator:
+            return False
+        return self._coordinator.open_plots_window(sid, tab, cutoff)
+
+    def close_current_window(self) -> bool:
+        win = self._window
+        if win is not None and win in webview.windows:
+            try:
+                win.destroy()
+                return True
+            except Exception:
+                return False
+        return False
+
+
+def _start_backend(port: int) -> tuple[uvicorn.Server, threading.Thread]:
+    app = create_app()
+    config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=port,
+        log_level="warning",
+        log_config=None,
+        access_log=False,
+    )
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True, name="eumbra-fastapi")
+    thread.start()
+    return server, thread
+
+
+def _wait_for_health(port: int, timeout: float = 15.0) -> None:
+    url = f"http://127.0.0.1:{port}/api/health"
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            resp = httpx.get(url, timeout=1.0, trust_env=False)
+            if resp.status_code == 200:
+                return
+        except Exception:
+            pass
+        time.sleep(0.15)
+    raise RuntimeError(f"Eumbra FastAPI backend failed to respond at {url}")
+
+
+def _build_smoke_structures(out_dir: Path) -> tuple[Path, Path, int]:
+    """Build a self-contained 5-chain alpha-helical pentamer pair in PDB & mmCIF formats."""
+    import gemmi
+    import numpy as np
+    from backend.core.structure_io import prepare_mmcif
+
+    def _place(p1: np.ndarray, p2: np.ndarray, p3: np.ndarray, length: float, angle_deg: float, tors_deg: float) -> np.ndarray:
+        bc = p3 - p2
+        bc = bc / np.linalg.norm(bc)
+        n = np.cross(p2 - p1, bc)
+        n = n / np.linalg.norm(n)
+        m = np.cross(n, bc)
+        th = math.radians(180.0 - angle_deg)
+        d = math.radians(tors_deg)
+        return p3 + length * (bc * math.cos(th) + m * math.sin(th) * math.cos(d) + n * math.sin(th) * math.sin(d))
+
+    def _build_pentamer(b_factor: float) -> gemmi.Structure:
+        st = gemmi.Structure()
+        model = gemmi.Model("1")
+        for ci, cid in enumerate(("A", "B", "C", "D", "E")):
+            ang = math.radians(ci * 72.0)
+            ox, oy = 18.0 * math.cos(ang), 18.0 * math.sin(ang)
+            ch = gemmi.Chain(cid)
+            p_c_prev = np.array([ox - 1.5, oy - 0.5, -1.2], dtype=np.float64)
+            p_n = np.array([ox, oy, 0.0], dtype=np.float64)
+            p_ca = np.array([ox + 1.46, oy, 0.0], dtype=np.float64)
+            p_c = _place(p_c_prev, p_n, p_ca, 1.52, 111.0, -47.0)
+            for ri in range(1, 9):
+                res = gemmi.Residue()
+                res.name = "ALA"
+                res.seqid = gemmi.SeqId(ri, " ")
+                p_o = _place(p_n, p_ca, p_c, 1.23, 120.5, 133.0)
+                p_cb = _place(p_c, p_n, p_ca, 1.53, 110.5, 122.0)
+                for aname, el, pos in (("N", "N", p_n), ("CA", "C", p_ca), ("C", "C", p_c), ("O", "O", p_o), ("CB", "C", p_cb)):
+                    a = gemmi.Atom()
+                    a.name = aname
+                    a.element = gemmi.Element(el)
+                    a.b_iso = b_factor
+                    a.occ = 1.0
+                    a.pos = gemmi.Position(float(pos[0]), float(pos[1]), float(pos[2]))
+                    res.add_atom(a)
+                ch.add_residue(res)
+                n_next = _place(p_n, p_ca, p_c, 1.33, 116.5, -47.0)
+                ca_next = _place(p_ca, p_c, n_next, 1.46, 121.0, 180.0)
+                c_next = _place(p_c, n_next, ca_next, 1.52, 111.0, -57.0)
+                p_n, p_ca, p_c = n_next, ca_next, c_next
+            model.add_chain(ch)
+        st.add_model(model)
+        st.setup_entities()
+        return st
+
+    st_pdb = _build_pentamer(22.0)
+    atom_count = sum(len(r) for ch in st_pdb[0] for r in ch)
+    p_pdb = out_dir / "2I0F.pdb"
+    p_pdb.write_text(st_pdb.make_pdb_string(), encoding="utf-8")
+
+    st_af = _build_pentamer(93.5)
+    p_cif = out_dir / "fold_2i0f_af_model_0.cif"
+    p_cif.write_text(prepare_mmcif(st_af, "fold_2i0f_af_model_0").as_string(), encoding="utf-8")
+    return p_pdb, p_cif, atom_count
+
+
+def main() -> int:
+    _ensure_std_streams()
+
+    parser = argparse.ArgumentParser(description="Launch Eumbra Desktop Workbench")
+    parser.add_argument("--version", action="version", version=f"Eumbra {APP_VERSION}")
+    parser.add_argument("--dev", action="store_true", help="Point window at Vite dev server (localhost:5173)")
+    parser.add_argument("--smoke", action="store_true", help="Run automated GUI smoke check and exit")
+    args = parser.parse_args()
+
+    port = 8000 if args.dev else _find_free_port()
+    server, _thread = _start_backend(port)
+    _wait_for_health(port)
+
+    target_url = "http://localhost:5173" if args.dev else f"http://127.0.0.1:{port}/"
+    coord = DesktopCoordinator(target_url)
+    api = JsApi(coord)
+
+    window = webview.create_window(
+        "Eumbra — Fovea 3D Workbench",
+        target_url,
+        js_api=api,
+        width=1500,
+        height=950,
+        min_size=(1100, 720),
+        background_color="#0e0b0a",
+    )
+    api.bind_window(window)
+    coord.main_window = window
+    window.events.closed += coord.close_plots_window
+
+    if args.smoke:
+        def _on_loaded() -> None:
+            def _verify_and_close() -> None:
+                import tempfile
+
+                state: dict = {}
+                loaded_2i0f = False
+                loaded_af = False
+                has_a = False
+                has_b = False
+                obj1_rep: dict[str, str] = {}
+                obj2_rep: dict[str, str] = {}
+                obj2_still_tv_red = False
+                obj1_after_marine_cmd: dict[str, str] = {}
+                count_atoms_logged = False
+                tab_complete_col = ""
+                tab_multi_match_logged = False
+                vmd_preset_color = ""
+                camera_get_view_logged = False
+                plots_window_opened = False
+                plots_window_count = 0
+                plots_title = ""
+                plots_paper_bg = ""
+                plots_svg_rendered = False
+                rama_2d_axis_locked = False
+                rama_3d_toggled = False
+                af_profiles_plddt_label = False
+                af_profiles_chain_dividers = False
+                sync_channel_focused = False
+                export_all_pngs_files: list[str] = []
+                export_all_pngs_ok = False
+                pdf_endpoint_ok = False
+                smoke_error: str | None = None
+
+                probe_js = """
+                (() => {
+                    const q = (id) => document.querySelector(`[data-testid="${id}"]`);
+                    const canvas = q('workbench-canvas');
+                    const objects = q('objects-panel');
+                    const reps = q('reps-panel');
+                    const seq = q('seq-strip');
+                    const con = q('console');
+                    const glCanvas = canvas ? canvas.querySelector('canvas') : null;
+                    const axisGizmo = q('axis-gizmo');
+                    const plotsModal = q('plots-modal');
+                    const plotsHasSvg = Boolean(plotsModal && plotsModal.querySelector('svg.main-svg'));
+                    const repMethod = q('rep-method-select');
+                    const repColor = q('rep-color-select');
+                    const repSwatch = q('rep-color-swatch');
+                    return {
+                        title: document.title || '',
+                        workbench_canvas: Boolean(canvas),
+                        objects_panel: Boolean(objects),
+                        reps_panel: Boolean(reps),
+                        seq_strip: Boolean(seq),
+                        console: Boolean(con),
+                        axis_gizmo: Boolean(axisGizmo),
+                        plots_modal: Boolean(plotsModal),
+                        plots_has_svg: plotsHasSvg,
+                        has_webgl_canvas: Boolean(glCanvas),
+                        has_hook: Boolean(
+                            window.__eumbra
+                            && typeof window.__eumbra.openPath === 'function'
+                            && typeof window.__eumbra.execCommand === 'function'
+                        ),
+                        objects_text: objects ? objects.innerText : '',
+                        seq_text: seq ? seq.innerText : '',
+                        console_text: con ? con.innerText : '',
+                        rep_method: repMethod ? repMethod.value : '',
+                        rep_color: repColor ? repColor.value : '',
+                        rep_swatch: repSwatch ? (repSwatch.value || '').toLowerCase() : '',
+                        has_quick_chips: Boolean(
+                            reps && Array.from(reps.querySelectorAll('button')).some(
+                                (b) => (b.textContent || '').trim() === 'resid 10 to 50'
+                            )
+                        ),
+                    };
+                })()
+                """
+
+                try:
+                    for _ in range(20):
+                        time.sleep(0.5)
+                        try:
+                            state = window.evaluate_js(probe_js) or {}
+                            if state.get("workbench_canvas") and state.get("has_hook"):
+                                break
+                        except Exception:
+                            pass
+
+                    if state.get("has_hook"):
+                        with tempfile.TemporaryDirectory() as td:
+                            p_2i0f, p_af, expected_atoms = _build_smoke_structures(Path(td))
+
+                            window.evaluate_js(f"window.__eumbra.openPath({json.dumps(str(p_2i0f))})")
+                            for _ in range(20):
+                                time.sleep(0.35)
+                                try:
+                                    state = window.evaluate_js(probe_js) or {}
+                                    obj_txt = state.get("objects_text", "")
+                                    seq_txt = state.get("seq_text", "")
+                                    loaded_2i0f = "2I0F" in obj_txt
+                                    has_a = "/A" in seq_txt
+                                    has_b = "/B" in seq_txt
+                                    if loaded_2i0f and has_a and has_b and state.get("rep_method"):
+                                        break
+                                except Exception:
+                                    pass
+                            obj1_rep = {
+                                "method": str(state.get("rep_method", "")),
+                                "color": str(state.get("rep_color", "")),
+                                "swatch": str(state.get("rep_swatch", "")),
+                            }
+
+                            window.evaluate_js(f"window.__eumbra.openPath({json.dumps(str(p_af))})")
+                            for _ in range(20):
+                                time.sleep(0.35)
+                                try:
+                                    state = window.evaluate_js(probe_js) or {}
+                                    obj_txt = state.get("objects_text", "")
+                                    loaded_af = "fold_2i0f_af_model_0" in obj_txt
+                                    if loaded_af and state.get("rep_swatch") == "#ff3333":
+                                        break
+                                except Exception:
+                                    pass
+                            obj2_rep = {
+                                "method": str(state.get("rep_method", "")),
+                                "color": str(state.get("rep_color", "")),
+                                "swatch": str(state.get("rep_swatch", "")),
+                            }
+
+                            # Recolor Object 0 via console command while Object 1 stays active
+                            window.evaluate_js('window.__eumbra.execCommand("color marine, 2I0F")')
+                            time.sleep(0.3)
+                            mid_state = window.evaluate_js(probe_js) or {}
+                            obj2_still_tv_red = str(mid_state.get("rep_swatch", "")) == "#ff3333"
+
+                            # Test expanded command: count_atoms 2I0F
+                            window.evaluate_js('window.__eumbra.execCommand("count_atoms 2I0F")')
+                            time.sleep(0.25)
+                            cnt_state = window.evaluate_js(probe_js) or {}
+                            count_atoms_logged = f"count_atoms: {expected_atoms} atoms" in str(
+                                cnt_state.get("console_text", "")
+                            )
+
+                            # Test Tab autocomplete: 'col' -> 'color ', then 'color tv_' -> Tab matches log
+                            window.evaluate_js(
+                                """(() => {
+                                    const inp = document.querySelector('[data-testid="console-input"]');
+                                    if (!inp) return;
+                                    const setter = Object.getOwnPropertyDescriptor(
+                                        window.HTMLInputElement.prototype, 'value'
+                                    ).set;
+                                    setter.call(inp, 'col');
+                                    inp.dispatchEvent(new Event('input', { bubbles: true }));
+                                    inp.setSelectionRange(3, 3);
+                                    inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+                                })()"""
+                            )
+                            time.sleep(0.15)
+                            tab_complete_col = str(
+                                window.evaluate_js(
+                                    "document.querySelector('[data-testid=\"console-input\"]')?.value || ''"
+                                )
+                                or ""
+                            )
+                            window.evaluate_js(
+                                """(() => {
+                                    const inp = document.querySelector('[data-testid="console-input"]');
+                                    if (!inp) return;
+                                    const setter = Object.getOwnPropertyDescriptor(
+                                        window.HTMLInputElement.prototype, 'value'
+                                    ).set;
+                                    setter.call(inp, 'color tv_');
+                                    inp.dispatchEvent(new Event('input', { bubbles: true }));
+                                    inp.setSelectionRange(9, 9);
+                                    inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+                                })()"""
+                            )
+                            time.sleep(0.25)
+                            tab_state = window.evaluate_js(probe_js) or {}
+                            con_txt = str(tab_state.get("console_text", ""))
+                            tab_multi_match_logged = (
+                                "Tab matches:" in con_txt
+                                and "tv_red" in con_txt
+                                and "tv_green" in con_txt
+                            )
+
+                            window.evaluate_js(
+                                '(() => { const el = document.querySelector(\'[data-object-name="2I0F"]\'); if (el) el.click(); })()'
+                            )
+                            for _ in range(12):
+                                time.sleep(0.25)
+                                try:
+                                    sw_state = window.evaluate_js(probe_js) or {}
+                                    obj1_after_marine_cmd = {
+                                        "method": str(sw_state.get("rep_method", "")),
+                                        "color": str(sw_state.get("rep_color", "")),
+                                        "swatch": str(sw_state.get("rep_swatch", "")),
+                                    }
+                                    if obj1_after_marine_cmd.get("swatch") == "#0080cc":
+                                        break
+                                except Exception:
+                                    pass
+
+                            # Phase 2.5 checks: SecStruct preset, camera turn/get_view, dedicated Fovea Plots window
+                            window.evaluate_js('window.__eumbra.execCommand("preset secstruct")')
+                            time.sleep(0.3)
+                            vmd_state = window.evaluate_js(probe_js) or {}
+                            vmd_preset_color = str(vmd_state.get("rep_color", ""))
+
+                            window.evaluate_js('window.__eumbra.execCommand("turn y, 30; get_view")')
+                            time.sleep(0.25)
+                            cam_state = window.evaluate_js(probe_js) or {}
+                            camera_get_view_logged = "set_view [" in str(
+                                cam_state.get("console_text", "")
+                            )
+
+                            # Open dedicated Fovea Plots native child window
+                            window.evaluate_js('window.__eumbra.execCommand("ramachandran")')
+                            pw = None
+                            for _ in range(25):
+                                time.sleep(0.3)
+                                pw = coord.plots_window
+                                if pw is not None and pw in webview.windows:
+                                    plots_window_opened = True
+                                    plots_window_count = len(webview.windows)
+                                    try:
+                                        pl_probe = pw.evaluate_js(
+                                            """(() => {
+                                                const m = document.querySelector('[data-testid="plots-modal"]');
+                                                const svg = m ? m.querySelector('svg.main-svg') : null;
+                                                const plotDiv = m ? m.querySelector('.js-plotly-plot') : null;
+                                                const fl = plotDiv && plotDiv._fullLayout ? plotDiv._fullLayout : null;
+                                                const xr = fl && fl.xaxis ? fl.xaxis.range : null;
+                                                const yr = fl && fl.yaxis ? fl.yaxis.range : null;
+                                                const paperBg = fl ? (fl.paper_bgcolor || '') : '';
+                                                return {
+                                                    title: document.title || '',
+                                                    paperBg,
+                                                    hasSvg: Boolean(svg),
+                                                    xr,
+                                                    yr,
+                                                };
+                                            })()"""
+                                        ) or {}
+                                        if pl_probe.get("hasSvg"):
+                                            plots_svg_rendered = True
+                                            plots_title = str(pl_probe.get("title", ""))
+                                            plots_paper_bg = str(pl_probe.get("paperBg", ""))
+                                            xr = pl_probe.get("xr") or []
+                                            yr = pl_probe.get("yr") or []
+                                            if (
+                                                len(xr) == 2
+                                                and len(yr) == 2
+                                                and abs(float(xr[0]) + 180.0) < 1.0
+                                                and abs(float(xr[1]) - 180.0) < 1.0
+                                                and abs(float(yr[0]) + 180.0) < 1.0
+                                                and abs(float(yr[1]) - 180.0) < 1.0
+                                            ):
+                                                rama_2d_axis_locked = True
+                                            break
+                                    except Exception:
+                                        pass
+
+                            if pw is not None and pw in webview.windows:
+                                # Toggle VMD-style 3D Ramachandran Histogram
+                                pw.evaluate_js(
+                                    '(() => { const b = document.querySelector(\'[data-testid="rama-view-3d"]\'); if (b) b.click(); })()'
+                                )
+                                for _ in range(15):
+                                    time.sleep(0.3)
+                                    try:
+                                        has_3d = pw.evaluate_js(
+                                            """(() => {
+                                                const m = document.querySelector('[data-testid="plots-modal"]');
+                                                const p = m ? m.querySelector('.js-plotly-plot') : null;
+                                                return Boolean(p && p._fullData && p._fullData.some(t => t.type === 'surface'));
+                                            })()"""
+                                        )
+                                        if has_3d:
+                                            rama_3d_toggled = True
+                                            break
+                                    except Exception:
+                                        pass
+
+                                # Switch Plots window to fold_2i0f_af_model_0 & click Residue Profiles
+                                pw.evaluate_js(
+                                    """(() => {
+                                        const sel = document.querySelector('[data-testid="plots-session-select"]');
+                                        if (sel) {
+                                            const opt = Array.from(sel.options).find(o => o.text.includes('fold_2i0f_af_model_0'));
+                                            if (opt) {
+                                                sel.value = opt.value;
+                                                sel.dispatchEvent(new Event('change', { bubbles: true }));
+                                            }
+                                        }
+                                    })()"""
+                                )
+                                time.sleep(0.25)
+                                pw.evaluate_js(
+                                    '(() => { const b = document.querySelector(\'[data-testid="plot-tab-profiles"]\'); if (b) b.click(); })()'
+                                )
+                                for _ in range(20):
+                                    time.sleep(0.3)
+                                    try:
+                                        prof_probe = pw.evaluate_js(
+                                            """(() => {
+                                                const m = document.querySelector('[data-testid="plots-modal"]');
+                                                const txt = m ? m.innerText : '';
+                                                const svgTxt = m ? Array.from(m.querySelectorAll('svg.main-svg text')).map(t => t.textContent || '').join(' | ') : '';
+                                                const p = m ? m.querySelector('.js-plotly-plot') : null;
+                                                const fl = p && p._fullLayout ? p._fullLayout : null;
+                                                const shapes = fl && fl.shapes ? fl.shapes.length : 0;
+                                                return { txt, svgTxt, shapes };
+                                            })()"""
+                                        ) or {}
+                                        svg_txt = str(prof_probe.get("svgTxt", ""))
+                                        if "pLDDT (0–100)" in svg_txt or "pLDDT (0-100)" in svg_txt:
+                                            af_profiles_plddt_label = True
+                                            af_profiles_chain_dividers = (
+                                                int(prof_probe.get("shapes", 0)) >= 8
+                                                and "Chain B" in svg_txt
+                                            )
+                                            break
+                                    except Exception:
+                                        pass
+
+                                # Test BroadcastChannel('eumbra-fovea-sync') Fovea Plots -> Fovea 3D sync
+                                pw.evaluate_js(
+                                    """(() => {
+                                        const ch = new BroadcastChannel('eumbra-fovea-sync');
+                                        ch.postMessage({
+                                            type: 'focus-residue',
+                                            sid: '',
+                                            residue: { chain: 'A', seq: 4, icode: '' },
+                                            info: 'SmokeTest: A:4'
+                                        });
+                                        ch.close();
+                                    })()"""
+                                )
+                                for _ in range(12):
+                                    time.sleep(0.25)
+                                    sync_state = window.evaluate_js(probe_js) or {}
+                                    if "Synced 3D view -> SmokeTest: A:4" in str(
+                                        sync_state.get("console_text", "")
+                                    ):
+                                        sync_channel_focused = True
+                                        break
+
+                                # Test 1-click 'Export All PNGs' (offscreen 3x PNGs incl. 3D surface)
+                                export_out = Path(td) / "all_pngs"
+                                export_out.mkdir(parents=True, exist_ok=True)
+                                coord._smoke_folder = str(export_out)
+                                try:
+                                    pw.evaluate_js(
+                                        '(() => { const b = document.querySelector(\'[data-testid="export-all-pngs-btn"]\'); if (b) b.click(); })()'
+                                    )
+                                    for _ in range(60):
+                                        time.sleep(0.35)
+                                        pngs = sorted(export_out.glob("*.png"))
+                                        if len(pngs) >= 4:
+                                            export_all_pngs_files = [p.name for p in pngs]
+                                            export_all_pngs_ok = all(
+                                                p.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+                                                and p.stat().st_size > 10000
+                                                for p in pngs
+                                            )
+                                            break
+                                finally:
+                                    coord._smoke_folder = None
+
+                    try:
+                        pdf_resp = httpx.get(
+                            f"http://127.0.0.1:{port}/api/help/commands-pdf",
+                            timeout=5.0,
+                            trust_env=False,
+                        )
+                        pdf_endpoint_ok = (
+                            pdf_resp.status_code == 200
+                            and pdf_resp.content.startswith(b"%PDF-1.4")
+                        )
+                    except Exception:
+                        pdf_endpoint_ok = False
+                except Exception as exc:
+                    smoke_error = f"{type(exc).__name__}: {exc}"
+                finally:
+                    result = {
+                        "version": APP_VERSION,
+                        "title": state.get("title", ""),
+                        "panels": {
+                            "workbench_canvas": bool(state.get("workbench_canvas")),
+                            "objects_panel": bool(state.get("objects_panel")),
+                            "reps_panel": bool(state.get("reps_panel")),
+                            "seq_strip": bool(state.get("seq_strip")),
+                            "console": bool(state.get("console")),
+                            "axis_gizmo": bool(state.get("axis_gizmo")),
+                            "has_webgl_canvas": bool(state.get("has_webgl_canvas")),
+                        },
+                        "quick_chips_removed": not bool(state.get("has_quick_chips")),
+                        "loaded_2i0f_in_objects": loaded_2i0f,
+                        "loaded_af_in_objects": loaded_af,
+                        "seq_has_chain_a": has_a,
+                        "seq_has_chain_b": has_b,
+                        "obj1_rep": obj1_rep,
+                        "obj2_rep": obj2_rep,
+                        "obj2_still_tv_red": obj2_still_tv_red,
+                        "obj1_after_marine_cmd": obj1_after_marine_cmd,
+                        "count_atoms_logged": count_atoms_logged,
+                        "tab_complete_col": tab_complete_col,
+                        "tab_multi_match_logged": tab_multi_match_logged,
+                        "vmd_preset_color": vmd_preset_color,
+                        "camera_get_view_logged": camera_get_view_logged,
+                        "plots_window_opened": plots_window_opened,
+                        "plots_window_count": plots_window_count,
+                        "plots_title": plots_title,
+                        "plots_paper_bg": plots_paper_bg,
+                        "plots_svg_rendered": plots_svg_rendered,
+                        "rama_2d_axis_locked": rama_2d_axis_locked,
+                        "rama_3d_toggled": rama_3d_toggled,
+                        "af_profiles_plddt_label": af_profiles_plddt_label,
+                        "af_profiles_chain_dividers": af_profiles_chain_dividers,
+                        "sync_channel_focused": sync_channel_focused,
+                        "export_all_pngs_ok": export_all_pngs_ok,
+                        "export_all_pngs_files": export_all_pngs_files,
+                        "pdf_endpoint_ok": pdf_endpoint_ok,
+                        "smoke_error": smoke_error,
+                        "gui_backend": str(getattr(webview, "guilib", "unknown")),
+                        "url": target_url,
+                    }
+                    Path("smoke_result.json").write_text(
+                        json.dumps(result, indent=2) + "\n", encoding="utf-8"
+                    )
+                    time.sleep(0.5)
+                    coord.close_plots_window()
+                    try:
+                        window.destroy()
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_verify_and_close, daemon=True).start()
+
+        window.events.loaded += _on_loaded
+
+    try:
+        webview.start(debug=args.dev)
+    finally:
+        server.should_exit = True
+
+    return 0
+
+
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
+    raise SystemExit(main())

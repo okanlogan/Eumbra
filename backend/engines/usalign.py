@@ -1,0 +1,470 @@
+"""USalign structural alignment and TM-score engine."""
+
+from __future__ import annotations
+
+import io
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+import gemmi
+import httpx
+import numpy as np
+from scipy.optimize import linear_sum_assignment
+
+from ..config import AppConfig, get_bin_dir, load_config
+from ..core.structure_io import (
+    LoadedStructure,
+    StructureError,
+    ensure_pdb,
+    extract_single_chain_pdb,
+)
+from .base import Engine, register_engine, subprocess_hidden_kwargs
+
+_RE_TM_REF = re.compile(
+    r"TM-score=\s*([0-9]+(?:\.[0-9]+)?)\s*\(normalized by length of Structure_2",
+    re.IGNORECASE,
+)
+_RE_TM_ANY = re.compile(r"TM-score=\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
+
+
+@dataclass
+class ChainTMInfo:
+    model_chain: str
+    native_chain: str
+    tm_score: float
+    auto_paired: bool = False
+
+
+@dataclass
+class USalignResult:
+    complex_tm: float
+    chain_pairs: list[ChainTMInfo] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def _parse_chain_tokens(line: str, expected_path: Path) -> list[str]:
+    """Extract ordered chain IDs from a USalign 'Name of Structure_N:' output line."""
+    text = line.split(":", 1)[1].strip() if ":" in line else line.strip()
+    text = re.sub(r"\s*\(to be superimposed onto Structure_2\)\s*$", "", text)
+
+    path_str = str(expected_path)
+    suffix = ""
+    if text.lower().startswith(path_str.lower()):
+        suffix = text[len(path_str) :]
+    else:
+        # Fallback: match up to known structure extension followed by ':' or end
+        m = re.search(r"\.(?:pdb|ent|cif|mmcif)(:.*)?$", text, re.IGNORECASE)
+        if m:
+            suffix = m.group(1) or ""
+        else:
+            # Windows drive letter safe split
+            idx = text.find(":", 2 if len(text) > 2 and text[1] == ":" else 0)
+            suffix = text[idx:] if idx != -1 else ""
+
+    if not suffix.startswith(":"):
+        return []
+    raw_tokens = suffix[1:].split(":")
+    chains: list[str] = []
+    for tok in raw_tokens:
+        tok = tok.strip()
+        if not tok:
+            chains.append("")
+        elif "," in tok:
+            chains.append(tok.split(",", 1)[1].strip())
+        else:
+            chains.append(tok)
+    return chains
+
+
+def _parse_tm_norm_ref(stdout: str) -> float:
+    """Always extract TM-score normalized by Structure_2 (the native reference)."""
+    m = _RE_TM_REF.search(stdout)
+    if m:
+        return float(m.group(1))
+    matches = _RE_TM_ANY.findall(stdout)
+    if matches:
+        return float(matches[-1])
+    raise RuntimeError("Could not parse TM-score from USalign output")
+
+
+def parse_rotation_matrix(matrix_path: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Parse USalign -m matrix file into (t[3], U[3,3]) so X = U @ x + t."""
+    rows: dict[int, tuple[float, float, float, float]] = {}
+    for line in matrix_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = line.split()
+        if len(parts) == 5 and parts[0] in {"0", "1", "2"}:
+            idx = int(parts[0])
+            t_val = float(parts[1])
+            u_vals = (float(parts[2]), float(parts[3]), float(parts[4]))
+            rows[idx] = (t_val, *u_vals)
+    if len(rows) != 3:
+        raise RuntimeError(f"Invalid USalign rotation matrix in {matrix_path}")
+    t = np.array([rows[0][0], rows[1][0], rows[2][0]], dtype=float)
+    U = np.array(
+        [
+            [rows[0][1], rows[0][2], rows[0][3]],
+            [rows[1][1], rows[1][2], rows[1][3]],
+            [rows[2][1], rows[2][2], rows[2][3]],
+        ],
+        dtype=float,
+    )
+    return t, U
+
+
+def apply_transform_to_structure(st: gemmi.Structure, t: np.ndarray, U: np.ndarray) -> gemmi.Structure:
+    """Return a cloned gemmi Structure with coordinates transformed by X = U @ x + t."""
+    out = st.clone()
+    for model in out:
+        for chain in model:
+            for residue in chain:
+                for atom in residue:
+                    vec = np.array([atom.pos.x, atom.pos.y, atom.pos.z], dtype=float)
+                    new_vec = U @ vec + t
+                    atom.pos = gemmi.Position(float(new_vec[0]), float(new_vec[1]), float(new_vec[2]))
+    return out
+
+
+class USalignEngine(Engine):
+    id = "usalign"
+    display_name = "USalign"
+    phase = 1
+    category = "Structure Alignment"
+    description = "Universal macromolecular and multimeric structure alignment (Complex & Per-Chain TM-score)."
+    executables_win = ("USalign.exe", "usalign.exe")
+    executables_posix = ("USalign", "usalign")
+    common_dirs_win = (r"C:\Program Files\USalign\USalign.exe",)
+    common_dirs_posix = ("/usr/local/bin/USalign", "/usr/bin/USalign")
+    version_args = ("-v",)
+    installable = True
+
+    def probe_version(self, exe_path: Path) -> str:
+        try:
+            proc = subprocess.run(
+                [str(exe_path), "-v"],
+                capture_output=True,
+                text=True,
+                timeout=6,
+                **subprocess_hidden_kwargs(),
+            )
+            combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            m = re.search(r"US-align\s*\(([^)]+)\)", combined)
+            if m:
+                return f"US-align ({m.group(1)})"
+        except Exception:
+            pass
+        return "detected"
+
+    def install(self, progress_cb: Callable[[str], None] | None = None) -> "ToolStatus":
+        """Compile USalign from GitHub source if g++ is available, else fetch prebuilt binary."""
+        bin_dir = get_bin_dir()
+        target_name = "USalign.exe" if sys.platform == "win32" else "USalign"
+        target_exe = bin_dir / target_name
+
+        compiler = shutil.which("g++") or (
+            shutil.which("x86_64-w64-mingw32-g++") if sys.platform == "win32" else None
+        )
+
+        if compiler:
+            if progress_cb:
+                progress_cb("Downloading USalign source from GitHub...")
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                resp = httpx.get(
+                    "https://github.com/pylelab/USalign/archive/refs/heads/master.zip",
+                    follow_redirects=True,
+                    timeout=60,
+                )
+                resp.raise_for_status()
+                with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                    zf.extractall(td_path)
+                cpp_candidates = list(td_path.rglob("USalign.cpp"))
+                if not cpp_candidates:
+                    raise RuntimeError("USalign.cpp not found in downloaded archive")
+                cpp_path = cpp_candidates[0]
+
+                if progress_cb:
+                    progress_cb(f"Compiling USalign with {Path(compiler).name}...")
+                cmd = [compiler, "-O3", "-ffast-math"]
+                if sys.platform == "win32":
+                    cmd.append("-static")
+                cmd.extend([str(cpp_path), "-o", str(target_exe), "-lm"])
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                    **subprocess_hidden_kwargs(),
+                )
+                if proc.returncode != 0 or not target_exe.exists():
+                    raise RuntimeError(
+                        f"g++ compilation failed (exit {proc.returncode}): {proc.stderr[:500]}"
+                    )
+        elif sys.platform == "win32":
+            if progress_cb:
+                progress_cb("g++ not found; downloading precompiled Windows USalign binary...")
+            downloaded = False
+            last_err = ""
+            for url in (
+                "https://zhanggroup.org/US-align/bin/module/USalignWin64.zip",
+                "https://zhanggroup.org/US-align/bin/USalignWin64.zip",
+            ):
+                try:
+                    resp = httpx.get(url, follow_redirects=True, timeout=60)
+                    resp.raise_for_status()
+                    with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                        exe_names = [n for n in zf.namelist() if n.lower().endswith("usalign.exe")]
+                        if not exe_names:
+                            continue
+                        target_exe.write_bytes(zf.read(exe_names[0]))
+                        downloaded = True
+                        break
+                except Exception as exc:
+                    last_err = str(exc)
+            if not downloaded:
+                raise RuntimeError(
+                    f"g++ not installed and prebuilt Windows USalign download failed: {last_err}"
+                )
+        else:
+            raise RuntimeError("g++ compiler not found on PATH; cannot compile USalign on this OS.")
+
+        if sys.platform != "win32":
+            target_exe.chmod(0o755)
+        return self.detect()
+
+    def _run_usalign(self, args: list[str], timeout: int = 180) -> str:
+        proc = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            **subprocess_hidden_kwargs(),
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"USalign failed (exit {proc.returncode}): {(proc.stderr or proc.stdout)[:400]}"
+            )
+        return proc.stdout
+
+    def run_monomer_tm(
+        self,
+        exe: Path,
+        model_chain_pdb: Path,
+        native_chain_pdb: Path,
+        matrix_path: Path | None = None,
+    ) -> float:
+        """Run monomer USalign (model as Structure_1, native as Structure_2)."""
+        cmd = [str(exe), str(model_chain_pdb), str(native_chain_pdb)]
+        if matrix_path is not None:
+            cmd.extend(["-m", str(matrix_path)])
+        stdout = self._run_usalign(cmd, timeout=90)
+        return _parse_tm_norm_ref(stdout)
+
+    def analyze_complex(
+        self,
+        model_loaded: LoadedStructure,
+        native_loaded: LoadedStructure,
+        work_dir: Path,
+        cfg: AppConfig | None = None,
+    ) -> USalignResult:
+        """Compute Complex TM (-mm 1 -ter 0), chain mapping, Hungarian fallback, and Per-Chain TMs."""
+        cfg = cfg or load_config()
+        exe, _ = self.find_executable(cfg)
+        if exe is None:
+            raise RuntimeError("USalign binary not found. Install or configure it in Tool Manager.")
+
+        pdb_dir = work_dir / "usalign_pdb"
+        m_bridge = ensure_pdb(model_loaded, pdb_dir, analysis_only=True, filename_prefix="m")
+        n_bridge = ensure_pdb(native_loaded, pdb_dir, analysis_only=True, filename_prefix="n")
+        warnings = list(dict.fromkeys(m_bridge.warnings + n_bridge.warnings))
+
+        m_orig_chains = [ch.name for ch in model_loaded.analysis_structure[0]]
+        n_orig_chains = [ch.name for ch in native_loaded.analysis_structure[0]]
+        if not m_orig_chains or not n_orig_chains:
+            raise StructureError("Structure has no polymer chains for TM-score calculation")
+
+        # Run complex alignment: model = Structure_1, native = Structure_2
+        cmd = [str(exe), str(m_bridge.pdb_path), str(n_bridge.pdb_path), "-mm", "1", "-ter", "0"]
+        stdout = self._run_usalign(cmd, timeout=240)
+        complex_tm = _parse_tm_norm_ref(stdout)
+
+        s1_line = next((ln for ln in stdout.splitlines() if ln.startswith("Name of Structure_1:")), "")
+        s2_line = next((ln for ln in stdout.splitlines() if ln.startswith("Name of Structure_2:")), "")
+        s1_tokens = _parse_chain_tokens(s1_line, m_bridge.pdb_path)
+        s2_tokens = _parse_chain_tokens(s2_line, n_bridge.pdb_path)
+
+        mapped_pdb_pairs: list[tuple[str, str]] = []
+        used_m_pdb: set[str] = set()
+        used_n_pdb: set[str] = set()
+
+        if s1_tokens or s2_tokens:
+            max_len = max(len(s1_tokens), len(s2_tokens))
+            s1_padded = s1_tokens + [""] * (max_len - len(s1_tokens))
+            s2_padded = s2_tokens + [""] * (max_len - len(s2_tokens))
+            for m_tok, n_tok in zip(s1_padded, s2_padded):
+                if (
+                    m_tok
+                    and n_tok
+                    and m_tok in m_bridge.chain_map_to_orig
+                    and n_tok in n_bridge.chain_map_to_orig
+                    and m_tok not in used_m_pdb
+                    and n_tok not in used_n_pdb
+                ):
+                    mapped_pdb_pairs.append((m_tok, n_tok))
+                    used_m_pdb.add(m_tok)
+                    used_n_pdb.add(n_tok)
+        elif len(m_orig_chains) == 1 and len(n_orig_chains) == 1:
+            m_pdb = m_bridge.orig_to_pdb_chain[m_orig_chains[0]]
+            n_pdb = n_bridge.orig_to_pdb_chain[n_orig_chains[0]]
+            mapped_pdb_pairs.append((m_pdb, n_pdb))
+            used_m_pdb.add(m_pdb)
+            used_n_pdb.add(n_pdb)
+
+        # Prepare single-chain PDB files on demand
+        chains_dir = work_dir / "usalign_chains"
+        m_chain_files: dict[str, Path] = {}
+        n_chain_files: dict[str, Path] = {}
+
+        def get_m_chain_file(orig_ch: str) -> Path:
+            if orig_ch not in m_chain_files:
+                safe = re.sub(r"[^A-Za-z0-9_]", "_", orig_ch)
+                m_chain_files[orig_ch] = extract_single_chain_pdb(
+                    model_loaded.analysis_structure, orig_ch, chains_dir / f"m_{safe}.pdb"
+                )
+            return m_chain_files[orig_ch]
+
+        def get_n_chain_file(orig_ch: str) -> Path:
+            if orig_ch not in n_chain_files:
+                safe = re.sub(r"[^A-Za-z0-9_]", "_", orig_ch)
+                n_chain_files[orig_ch] = extract_single_chain_pdb(
+                    native_loaded.analysis_structure, orig_ch, chains_dir / f"n_{safe}.pdb"
+                )
+            return n_chain_files[orig_ch]
+
+        chain_infos: list[ChainTMInfo] = []
+
+        # Compute per-chain TM for USalign-mapped pairs
+        for m_pdb, n_pdb in mapped_pdb_pairs:
+            m_orig = m_bridge.chain_map_to_orig[m_pdb]
+            n_orig = n_bridge.chain_map_to_orig[n_pdb]
+            tm_val = self.run_monomer_tm(exe, get_m_chain_file(m_orig), get_n_chain_file(n_orig))
+            chain_infos.append(
+                ChainTMInfo(model_chain=m_orig, native_chain=n_orig, tm_score=tm_val, auto_paired=False)
+            )
+
+        # Automatically pair any unmapped chains via Hungarian assignment on monomer TM matrix
+        unmapped_m = [
+            m_bridge.chain_map_to_orig[c]
+            for c in m_bridge.chain_map_to_orig
+            if c not in used_m_pdb
+        ]
+        unmapped_n = [
+            n_bridge.chain_map_to_orig[c]
+            for c in n_bridge.chain_map_to_orig
+            if c not in used_n_pdb
+        ]
+        if unmapped_m and unmapped_n:
+            tm_matrix = np.zeros((len(unmapped_m), len(unmapped_n)), dtype=float)
+            for i, m_orig in enumerate(unmapped_m):
+                for j, n_orig in enumerate(unmapped_n):
+                    tm_matrix[i, j] = self.run_monomer_tm(
+                        exe, get_m_chain_file(m_orig), get_n_chain_file(n_orig)
+                    )
+            row_ind, col_ind = linear_sum_assignment(-tm_matrix)
+            for r, c in zip(row_ind, col_ind):
+                chain_infos.append(
+                    ChainTMInfo(
+                        model_chain=unmapped_m[r],
+                        native_chain=unmapped_n[c],
+                        tm_score=float(tm_matrix[r, c]),
+                        auto_paired=True,
+                    )
+                )
+            warnings.append(
+                f"Auto-paired {len(row_ind)} unmapped chain(s) via monomer TM Hungarian assignment."
+            )
+
+        if len(unmapped_m) != len(unmapped_n):
+            warnings.append(
+                f"Chain count mismatch: model has {len(m_orig_chains)} chains, native has {len(n_orig_chains)} chains."
+            )
+
+        n_order = {ch: idx for idx, ch in enumerate(n_orig_chains)}
+        chain_infos.sort(key=lambda item: n_order.get(item.native_chain, 999))
+
+        return USalignResult(
+            complex_tm=complex_tm,
+            chain_pairs=chain_infos,
+            warnings=warnings,
+        )
+
+    def superpose_structures(
+        self,
+        model_loaded: LoadedStructure,
+        native_loaded: LoadedStructure,
+        work_dir: Path,
+        *,
+        mode: str = "complex",
+        model_chain: str | None = None,
+        native_chain: str | None = None,
+        cfg: AppConfig | None = None,
+    ) -> dict[str, str]:
+        """Return native and USalign-superposed model coordinate text for the 3D viewer."""
+        cfg = cfg or load_config()
+        exe, _ = self.find_executable(cfg)
+        if exe is None:
+            raise RuntimeError("USalign binary not found. Install it in Tool Manager first.")
+
+        pdb_dir = work_dir / "viewer_sup"
+        pdb_dir.mkdir(parents=True, exist_ok=True)
+        matrix_path = pdb_dir / "matrix.txt"
+
+        if mode == "chain":
+            m_chains = [ch.name for ch in model_loaded.analysis_structure[0]]
+            n_chains = [ch.name for ch in native_loaded.analysis_structure[0]]
+            m_ch = model_chain if model_chain in m_chains else m_chains[0]
+            n_ch = native_chain if native_chain in n_chains else n_chains[0]
+            mp = extract_single_chain_pdb(model_loaded.analysis_structure, m_ch, pdb_dir / f"m_{m_ch}.pdb")
+            np_ = extract_single_chain_pdb(native_loaded.analysis_structure, n_ch, pdb_dir / f"n_{n_ch}.pdb")
+            tm_val = self.run_monomer_tm(exe, mp, np_, matrix_path=matrix_path)
+            used_desc = f"Chain {m_ch} -> {n_ch} (monomer TM={tm_val:.3f})"
+        else:
+            mb = ensure_pdb(model_loaded, pdb_dir, analysis_only=True, filename_prefix="m")
+            nb = ensure_pdb(native_loaded, pdb_dir, analysis_only=True, filename_prefix="n")
+            stdout = self._run_usalign(
+                [str(exe), str(mb.pdb_path), str(nb.pdb_path), "-mm", "1", "-ter", "0", "-m", str(matrix_path)],
+                timeout=240,
+            )
+            tm_val = _parse_tm_norm_ref(stdout)
+            used_desc = f"Complex (TM={tm_val:.3f})"
+
+        t, U = parse_rotation_matrix(matrix_path)
+        sup_model = apply_transform_to_structure(model_loaded.gemmi_structure, t, U)
+
+        def serialize_for_viewer(st: gemmi.Structure) -> tuple[str, str]:
+            atoms = sum(len(r) for c in st[0] for r in c)
+            multi = any(len(c.name.strip()) != 1 for c in st[0])
+            if not multi and atoms <= 99999:
+                return st.make_pdb_string(), "pdb"
+            return st.make_mmcif_document().as_string(), "cif"
+
+        nat_text, nat_fmt = serialize_for_viewer(native_loaded.gemmi_structure)
+        mod_text, mod_fmt = serialize_for_viewer(sup_model)
+
+        return {
+            "native_data": nat_text,
+            "native_format": nat_fmt,
+            "model_data": mod_text,
+            "model_format": mod_fmt,
+            "mode": mode,
+            "alignment_info": used_desc,
+        }
+
+
+USALIGN_ENGINE = register_engine(USalignEngine())

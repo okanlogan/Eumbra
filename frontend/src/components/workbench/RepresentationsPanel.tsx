@@ -1,0 +1,203 @@
+import { Plus, RotateCcw, Trash2 } from "lucide-react";
+import { PYMOL_COLOR_GROUPS, findPymolColorName } from "../../lib/pymolColors";
+import type {
+  ColorMethod,
+  RepMethod,
+  WorkbenchObject,
+  WorkbenchRepLayer,
+} from "../../types/api";
+
+interface RepresentationsPanelProps {
+  activeObject: WorkbenchObject | null;
+  onAddLayer: () => void;
+  onResetStyle: () => void;
+  onUpdateLayer: (layerId: string, patch: Partial<WorkbenchRepLayer>) => void;
+  onDeleteLayer: (layerId: string) => void;
+}
+
+export default function RepresentationsPanel({
+  activeObject,
+  onAddLayer,
+  onResetStyle,
+  onUpdateLayer,
+  onDeleteLayer,
+}: RepresentationsPanelProps) {
+  const visibleCount = activeObject
+    ? activeObject.layers.filter((l) => l.visible).length
+    : 0;
+
+  return (
+    <section
+      data-testid="reps-panel"
+      className="flex flex-1 min-h-0 flex-col overflow-hidden bg-[#161210]"
+    >
+      <div className="flex items-center justify-between border-b border-[#362b24] bg-[#120e0c] px-2.5 py-1.5">
+        <span className="text-[11px] font-bold uppercase tracking-wider text-[#b0a195]">
+          Representations
+        </span>
+        {activeObject && (
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={onResetStyle}
+              title="Reset to default style"
+              className="flex items-center gap-1 border border-[#362b24] bg-[#201a16] px-1.5 py-0.5 text-[10px] font-medium text-[#b0a195] hover:border-[#c68b59] hover:text-[#f2eae4]"
+            >
+              <RotateCcw className="h-2.5 w-2.5" />
+              Reset Style
+            </button>
+            <button
+              type="button"
+              onClick={onAddLayer}
+              className="flex items-center gap-1 border border-[#362b24] bg-[#201a16] px-1.5 py-0.5 text-[10px] font-semibold text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+            >
+              <Plus className="h-3 w-3 text-[#c68b59]" />
+              Create Rep
+            </button>
+          </div>
+        )}
+      </div>
+
+      {!activeObject ? (
+        <div className="p-3 text-center text-[11px] text-[#7c6d62]">
+          Select an object above to configure representation layers.
+        </div>
+      ) : (
+        <div className="flex-1 overflow-y-auto p-2 space-y-2">
+          {activeObject.layers.map((layer) => {
+            const isOnlyLayer = activeObject.layers.length <= 1;
+            const isLastVisible = layer.visible && visibleCount <= 1;
+            return (
+              <div
+                key={layer.id}
+                className="border border-[#362b24] bg-[#201a16] p-2 space-y-1.5 text-[11px]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={layer.visible}
+                      disabled={isLastVisible}
+                      title={
+                        isLastVisible
+                          ? "At least one representation stays visible (or click Reset Style)"
+                          : "Enable representation"
+                      }
+                      onChange={(e) => onUpdateLayer(layer.id, { visible: e.target.checked })}
+                      className="h-3.5 w-3.5 accent-[#c68b59] disabled:opacity-50"
+                    />
+                    <span className="font-semibold uppercase text-[10px] text-[#f2eae4]">
+                      {layer.method.replace("_", " & ")} • {layer.colorMethod}
+                    </span>
+                    {layer.colorMethod === "solid" && (
+                      <span
+                        className="inline-block h-2 w-2 shrink-0 rounded-full border border-white/25"
+                        style={{ backgroundColor: layer.solidColor || activeObject.baseColor }}
+                      />
+                    )}
+                  </label>
+
+                  <button
+                    type="button"
+                    disabled={isOnlyLayer}
+                    onClick={() => onDeleteLayer(layer.id)}
+                    title={isOnlyLayer ? "Cannot delete last representation" : "Delete layer"}
+                    className="text-[#b0a195] hover:text-[#e06c58] disabled:cursor-not-allowed disabled:opacity-30"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                <div>
+                  <input
+                    type="text"
+                    value={layer.selection}
+                    onChange={(e) => onUpdateLayer(layer.id, { selection: e.target.value })}
+                    placeholder="Selection (e.g. protein, chain A, hetatm, sele)"
+                    className="w-full border border-[#362b24] bg-[#0e0b0a] px-2 py-1 font-mono text-[11px] text-[#f2eae4] placeholder:text-[#7c6d62] focus:border-[#c68b59] focus:outline-none"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <select
+                    data-testid="rep-method-select"
+                    value={layer.method}
+                    onChange={(e) =>
+                      onUpdateLayer(layer.id, { method: e.target.value as RepMethod })
+                    }
+                    className="border border-[#362b24] bg-[#0e0b0a] px-1.5 py-1 text-[11px] text-[#f2eae4] focus:border-[#c68b59] focus:outline-none"
+                  >
+                    <option value="cartoon">Cartoon</option>
+                    <option value="stick">Sticks</option>
+                    <option value="ball_stick">Ball &amp; Stick</option>
+                    <option value="line">Lines</option>
+                    <option value="sphere">Spheres</option>
+                    <option value="surface">Surface</option>
+                  </select>
+
+                  <select
+                    data-testid="rep-color-select"
+                    value={layer.colorMethod}
+                    onChange={(e) =>
+                      onUpdateLayer(layer.id, { colorMethod: e.target.value as ColorMethod })
+                    }
+                    className="border border-[#362b24] bg-[#0e0b0a] px-1.5 py-1 text-[11px] text-[#f2eae4] focus:border-[#c68b59] focus:outline-none"
+                  >
+                    <option value="chain">By Chain (Vibrant)</option>
+                    <option value="element">By Element (CHONPS)</option>
+                    <option value="ss">By SecStruct (3-State)</option>
+                    <option value="ss_vmd">By SecStruct (5-State)</option>
+                    <option value="bfactor">By B-Factor</option>
+                    <option value="plddt">By pLDDT</option>
+                    <option value="rainbow">Rainbow (N-&gt;C)</option>
+                    <option value="solid">Solid</option>
+                  </select>
+                </div>
+
+                {layer.colorMethod === "solid" && (() => {
+                  const effectiveHex = (layer.solidColor || activeObject.baseColor).toLowerCase();
+                  const namedMatch = findPymolColorName(effectiveHex);
+                  return (
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        data-testid="rep-pymol-color-select"
+                        value={namedMatch ? effectiveHex : "__custom__"}
+                        onChange={(e) => {
+                          if (e.target.value !== "__custom__") {
+                            onUpdateLayer(layer.id, { solidColor: e.target.value });
+                          }
+                        }}
+                        title="Pick Color from Standard Palette"
+                        className="flex-1 border border-[#362b24] bg-[#0e0b0a] px-1.5 py-1 font-mono text-[10px] text-[#f2eae4] focus:border-[#c68b59] focus:outline-none"
+                      >
+                        {!namedMatch && (
+                          <option value="__custom__">Custom ({effectiveHex})</option>
+                        )}
+                        {PYMOL_COLOR_GROUPS.map((grp) => (
+                          <optgroup key={grp.label} label={grp.label}>
+                            {grp.colors.map((c) => (
+                              <option key={c.name} value={c.hex}>
+                                {c.name} ({c.hex})
+                              </option>
+                            ))}
+                          </optgroup>
+                        ))}
+                      </select>
+                      <input
+                        data-testid="rep-color-swatch"
+                        type="color"
+                        value={effectiveHex}
+                        onChange={(e) => onUpdateLayer(layer.id, { solidColor: e.target.value })}
+                        className="h-6 w-6 shrink-0 cursor-pointer border border-[#362b24] bg-transparent p-0"
+                      />
+                    </div>
+                  );
+                })()}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}

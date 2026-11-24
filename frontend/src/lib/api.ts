@@ -1,0 +1,435 @@
+import type {
+  AppConfig,
+  BatchJob,
+  ContactMapResponse,
+  ConvertFileResult,
+  EditorSessionBrief,
+  EditorSessionSummary,
+  ExternalScriptResponse,
+  RamachandranResponse,
+  ResidueKey,
+  ResidueProfilesResponse,
+  ScriptPythonResponse,
+  ScriptReadResponse,
+  SuperposeResponse,
+  ToolStatus,
+} from "../types/api";
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(url, init);
+  if (!resp.ok) {
+    let detail = `HTTP ${resp.status}`;
+    try {
+      const err = await resp.json();
+      if (err?.detail) detail = String(err.detail);
+    } catch {
+      detail = (await resp.text()) || detail;
+    }
+    throw new Error(detail);
+  }
+  return (await resp.json()) as T;
+}
+
+export async function fetchHealth(): Promise<{
+  status: string;
+  app: string;
+  version: string;
+  sample_available?: boolean;
+}> {
+  return requestJson("/api/health");
+}
+
+export async function fetchTools(): Promise<{ tools: ToolStatus[]; config: AppConfig }> {
+  return requestJson("/api/tools");
+}
+
+export async function saveToolsConfig(
+  payload: Partial<AppConfig>
+): Promise<{ tools: ToolStatus[]; config: AppConfig }> {
+  return requestJson("/api/tools/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function redetectTools(): Promise<{ tools: ToolStatus[]; config: AppConfig }> {
+  return requestJson("/api/tools/redetect", { method: "POST" });
+}
+
+export async function installTool(toolId: string): Promise<{ tool: ToolStatus }> {
+  return requestJson(`/api/tools/${encodeURIComponent(toolId)}/install`, { method: "POST" });
+}
+
+export async function uploadFiles(
+  files: File[],
+  relativePaths?: string[]
+): Promise<{ upload_id: string; count: number; files: string[]; is_zip: boolean }> {
+  const fd = new FormData();
+  files.forEach((f) => fd.append("files", f));
+  if (relativePaths && relativePaths.length === files.length) {
+    fd.append("relative_paths", JSON.stringify(relativePaths));
+  }
+  return requestJson("/api/upload", { method: "POST", body: fd });
+}
+
+export async function startBatch(payload: {
+  source_type: "sample" | "zip" | "folder" | "files" | "upload";
+  path?: string;
+  paths?: string[];
+  upload_id?: string;
+}): Promise<{ job_id: string; status: string; total: number; unpaired: string[]; ignored: string[] }> {
+  return requestJson("/api/batch", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchJob(jobId: string): Promise<BatchJob> {
+  return requestJson(`/api/jobs/${encodeURIComponent(jobId)}`);
+}
+
+export async function superposePair(payload: {
+  job_id: string;
+  pair_id: string;
+  mode: "complex" | "chain";
+  model_chain?: string;
+  native_chain?: string;
+}): Promise<SuperposeResponse> {
+  return requestJson("/api/viewer/superpose", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchRemoteStructure(query: string): Promise<{
+  source: string;
+  id: string;
+  filename: string;
+  format: string;
+  data: string;
+  organism?: string;
+  gene?: string;
+}> {
+  return requestJson(`/api/fetch?query=${encodeURIComponent(query)}`);
+}
+
+export async function convertFiles(payload: {
+  paths: string[];
+  target_format: "pdb" | "cif";
+  decompress_only: boolean;
+  output_dir: string;
+}): Promise<{
+  total: number;
+  succeeded: number;
+  failed: number;
+  output_dir: string;
+  results: ConvertFileResult[];
+}> {
+  return requestJson("/api/convert", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function exportDataToPath(
+  kind: "xlsx" | "csv",
+  jobId: string,
+  outputPath: string
+): Promise<{ status: string; path: string }> {
+  return requestJson(`/api/export/${kind}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ job_id: jobId, output_path: outputPath }),
+  });
+}
+
+export async function exportDataAsBlob(kind: "xlsx" | "csv", jobId: string): Promise<Blob> {
+  const resp = await fetch(`/api/export/${kind}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ job_id: jobId }),
+  });
+  if (!resp.ok) {
+    throw new Error(`Export failed: HTTP ${resp.status}`);
+  }
+  return await resp.blob();
+}
+
+export async function exportChartToPath(dataUrl: string, outputPath: string): Promise<void> {
+  await requestJson("/api/export/chart", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ data_url: dataUrl, output_path: outputPath }),
+  });
+}
+
+export async function exportChartsBundleToDir(
+  items: Array<{ filename: string; data_url: string }>,
+  outputDir: string
+): Promise<{ status: string; output_dir: string; files: string[] }> {
+  return requestJson("/api/export/charts-bundle", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ items, output_dir: outputDir }),
+  });
+}
+
+export async function exportChartsBundleZipBlob(
+  items: Array<{ filename: string; data_url: string }>,
+  zipName: string
+): Promise<Blob> {
+  const resp = await fetch("/api/export/charts-bundle", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ items, output_dir: null, zip_name: zipName }),
+  });
+  if (!resp.ok) {
+    throw new Error(`Export bundle failed: HTTP ${resp.status}`);
+  }
+  return await resp.blob();
+}
+
+/* ---------------- Phase 2: Editor API ---------------- */
+
+export async function editorOpenPath(path: string, name?: string): Promise<EditorSessionSummary> {
+  return requestJson("/api/editor/open", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path, name }),
+  });
+}
+
+export async function editorUploadFile(file: File): Promise<EditorSessionSummary> {
+  const fd = new FormData();
+  fd.append("file", file);
+  return requestJson("/api/editor/upload", { method: "POST", body: fd });
+}
+
+export async function editorFromText(
+  name: string,
+  data: string,
+  format: string
+): Promise<EditorSessionSummary> {
+  return requestJson("/api/editor/from-text", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, data, format }),
+  });
+}
+
+export async function editorDeleteSession(sid: string): Promise<void> {
+  await requestJson(`/api/editor/${encodeURIComponent(sid)}`, { method: "DELETE" });
+}
+
+export async function fetchEditorSessions(): Promise<{ sessions: EditorSessionBrief[] }> {
+  return requestJson("/api/editor/sessions");
+}
+
+export async function fetchEditorSession(sid: string): Promise<EditorSessionSummary> {
+  return requestJson(`/api/editor/${encodeURIComponent(sid)}`);
+}
+
+export async function editorApplyOp(
+  sid: string,
+  payload: {
+    op:
+      | "remove_solvent"
+      | "remove_hydrogens"
+      | "remove_ligands"
+      | "keep_standard_aa"
+      | "delete_chains"
+      | "rename_chain"
+      | "delete_residues";
+    chains?: string[];
+    old?: string;
+    new?: string;
+    residues?: ResidueKey[];
+  }
+): Promise<EditorSessionSummary> {
+  return requestJson(`/api/editor/${encodeURIComponent(sid)}/op`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function editorCrop(
+  sid: string,
+  residues: ResidueKey[],
+  name?: string
+): Promise<EditorSessionSummary> {
+  return requestJson(`/api/editor/${encodeURIComponent(sid)}/crop`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ residues, name }),
+  });
+}
+
+export async function editorUndo(sid: string): Promise<EditorSessionSummary> {
+  return requestJson(`/api/editor/${encodeURIComponent(sid)}/undo`, { method: "POST" });
+}
+
+export async function editorRedo(sid: string): Promise<EditorSessionSummary> {
+  return requestJson(`/api/editor/${encodeURIComponent(sid)}/redo`, { method: "POST" });
+}
+
+export async function editorSave(
+  sid: string,
+  path: string,
+  format?: "pdb" | "cif"
+): Promise<{ status: string; path: string; format: string; warnings: string[] }> {
+  return requestJson(`/api/editor/${encodeURIComponent(sid)}/save`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path, format }),
+  });
+}
+
+export async function editorDownloadBlob(sid: string, format?: "pdb" | "cif"): Promise<Blob> {
+  const qs = format ? `?format=${format}` : "";
+  const resp = await fetch(`/api/editor/${encodeURIComponent(sid)}/download${qs}`);
+  if (!resp.ok) {
+    throw new Error(`Download failed: HTTP ${resp.status}`);
+  }
+  return await resp.blob();
+}
+
+export async function editorInterface(
+  sid: string,
+  cutoff = 4.5
+): Promise<{ residues: Array<ResidueKey & { resn: string }> }> {
+  return requestJson(`/api/editor/${encodeURIComponent(sid)}/interface`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ cutoff }),
+  });
+}
+
+export async function editorSasa(
+  sid: string,
+  residues?: ResidueKey[]
+): Promise<{ complex: number; per_chain: Record<string, number>; interface: number }> {
+  return requestJson(`/api/editor/${encodeURIComponent(sid)}/sasa`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ residues }),
+  });
+}
+
+export async function editorRmsd(
+  sid_a: string,
+  sid_b: string
+): Promise<{ rmsd: number; aligned_ca: number; chain_pairs: string[] }> {
+  return requestJson("/api/editor/rmsd", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sid_a, sid_b }),
+  });
+}
+
+export async function editorAlign(
+  mobile_sid: string,
+  target_sid: string
+): Promise<{
+  mobile: EditorSessionSummary;
+  rmsd: number;
+  aligned_ca_count: number;
+  chain_pairs: string[];
+}> {
+  return requestJson("/api/editor/align", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mobile_sid, target_sid }),
+  });
+}
+
+export async function downloadCommandPdfBlob(): Promise<Blob> {
+  const resp = await fetch("/api/help/commands-pdf");
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch Command Reference PDF: HTTP ${resp.status}`);
+  }
+  return await resp.blob();
+}
+
+export async function saveCommandPdfToPath(
+  outputPath: string
+): Promise<{ status: string; path: string; bytes: number }> {
+  return requestJson("/api/help/save-commands-pdf", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ output_path: outputPath }),
+  });
+}
+
+/* ---------------- Phase 2.5: RMS_CUR, Plots & Scripts API ---------------- */
+
+export async function editorRmsCur(
+  sid_a: string,
+  sid_b: string
+): Promise<{ rmsd: number; aligned_ca: number; chain_pairs: string[] }> {
+  return requestJson("/api/editor/rms-cur", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sid_a, sid_b }),
+  });
+}
+
+export async function fetchRamachandran(sid: string): Promise<RamachandranResponse> {
+  return requestJson(`/api/analysis/${encodeURIComponent(sid)}/ramachandran`);
+}
+
+export async function fetchContactMap(
+  sid: string,
+  params: { cutoff?: number; atom?: "CA" | "CB"; chainA?: string; chainB?: string } = {}
+): Promise<ContactMapResponse> {
+  const qs = new URLSearchParams();
+  if (params.cutoff !== undefined) qs.set("cutoff", String(params.cutoff));
+  if (params.atom) qs.set("atom", params.atom);
+  if (params.chainA) qs.set("chain_a", params.chainA);
+  if (params.chainB) qs.set("chain_b", params.chainB);
+  const tail = qs.toString() ? `?${qs.toString()}` : "";
+  return requestJson(`/api/analysis/${encodeURIComponent(sid)}/contact-map${tail}`);
+}
+
+export async function fetchResidueProfiles(sid: string): Promise<ResidueProfilesResponse> {
+  return requestJson(`/api/analysis/${encodeURIComponent(sid)}/profiles`);
+}
+
+export async function readPmlScript(path: string): Promise<ScriptReadResponse> {
+  return requestJson("/api/scripts/read", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path }),
+  });
+}
+
+export async function runPythonScript(
+  path: string,
+  activeSid?: string
+): Promise<ScriptPythonResponse> {
+  return requestJson("/api/scripts/run-python", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path, active_sid: activeSid || null }),
+  });
+}
+
+export async function runVmdScript(path: string): Promise<ExternalScriptResponse> {
+  return requestJson("/api/scripts/run-vmd", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path }),
+  });
+}
+
+export async function runPymolScript(path: string): Promise<ExternalScriptResponse> {
+  return requestJson("/api/scripts/run-pymol", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path }),
+  });
+}

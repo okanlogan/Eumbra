@@ -1,0 +1,615 @@
+/**
+ * Structural command parser for the Eumbra > Fovea 3D console.
+ */
+import type { ColorMethod, CustomLabelProp, RepMethod, VisualPreset } from "../types/api";
+import { resolvePymolColor } from "./pymolColors";
+
+export type ParsedCommand =
+  | { type: "help"; topic?: string }
+  | { type: "clear" }
+  | { type: "docs" }
+  | { type: "ls" }
+  | { type: "load"; path: string }
+  | { type: "fetch"; query: string }
+  | { type: "remove_op"; op: "remove_solvent" | "remove_hydrogens" | "remove_ligands" }
+  | { type: "remove_sel"; expr: string }
+  | { type: "select"; name: string; expr: string }
+  | { type: "extract"; name: string; expr: string }
+  | { type: "show"; rep: RepMethod | "waters" | "ligands"; expr: string }
+  | { type: "hide"; rep: RepMethod | "waters" | "ligands"; expr: string }
+  | { type: "as"; rep: RepMethod | "waters" | "ligands"; expr: string }
+  | { type: "color"; colorMethod: ColorMethod; solidColor?: string; expr: string }
+  | { type: "set_color"; name: string; rgb: [number, number, number] | string }
+  | { type: "enable"; target: string }
+  | { type: "disable"; target: string }
+  | { type: "delete"; target: string }
+  | { type: "label"; expr: string; prop: CustomLabelProp }
+  | { type: "unlabel"; expr?: string }
+  | { type: "count_atoms"; expr?: string }
+  | { type: "count_residues"; expr?: string }
+  | { type: "preset"; preset: VisualPreset }
+  | { type: "png"; filename?: string }
+  | { type: "save"; path?: string }
+  | { type: "bg_color"; color: string }
+  | { type: "measure_sasa"; expr?: string }
+  | { type: "measure_rmsd"; objA: string; objB: string }
+  | { type: "measure_dist"; name?: string; exprA?: string; exprB?: string }
+  | { type: "align"; mobile?: string; target?: string }
+  | { type: "rms"; objA?: string; objB?: string }
+  | { type: "rms_cur"; objA?: string; objB?: string }
+  | { type: "center"; expr?: string }
+  | { type: "orient"; expr?: string }
+  | { type: "zoom"; expr?: string }
+  | { type: "turn"; axis: "x" | "y" | "z"; degrees: number }
+  | { type: "move"; axis: "x" | "y" | "z"; amount: number }
+  | { type: "rock" }
+  | { type: "clip"; mode: "slab" | "near" | "far"; value: number }
+  | { type: "get_view" }
+  | { type: "set_view"; values: number[] }
+  | { type: "alias"; short?: string; expansion?: string }
+  | { type: "run_script"; path: string }
+  | { type: "run_vmd"; path: string }
+  | { type: "run_pymol"; path: string }
+  | { type: "open_plot"; tab: "ramachandran" | "contact_map" | "profiles"; cutoff?: number }
+  | { type: "reset" }
+  | { type: "undo" }
+  | { type: "redo" };
+
+export const COMMAND_HELP_LINES = [
+  "Eumbra Command Console — Supported Commands (Tab to autocomplete, 'help <cmd>' for details):",
+  "  load <path> | fetch <pdb/uniprot> | save [path] | png [file] | docs",
+  "  align / fit [mobile, target] | rms / rms_cur [obj1, obj2]",
+  "  select [name,] <expr> | create / extract <new_name>, <sel> | delete <obj|sel>",
+  "  show | hide | as <cartoon|sticks|surface|spheres|lines|ball_stick> [, <sel>]",
+  "  color <scheme|color> [, <target>] | set_color <name>, [r,g,b] | util.cbc | util.cnc",
+  "  label <sel> [, <resn|resi|chain|name>] | unlabel | remove solvent|hydrogens|hetatm|<sel>",
+  "  turn / move <x|y|z>, <val> | rock | clip <slab|near|far>, <val> | get_view | set_view <arr>",
+  "  dist [name,] <s1>, <s2> | measure sasa [sel] | count_atoms [sel] | count_residues [sel]",
+  "  preset <cartoon|secstruct|surface|atoms|sticks|publication> | bg_color <color>",
+  "  @<file.pml> | run <file.pml|py> | source / vmd_run <file.tcl> | pymol_run <file>",
+  "  ramachandran | contactmap [cutoff] | profiles (or bfactor) | alias <short>, <cmd> | clear",
+];
+
+export const COMMAND_TOPIC_HELP: Record<string, string[]> = {
+  load: ["Usage: load <path>", "  Example: load C:/structures/4L0P.pdb"],
+  fetch: ["Usage: fetch <4-char PDB ID or UniProt ID>", "  Example: fetch 2I0F   |   fetch P04637"],
+  align: ["Usage: align [<mobile>, <target>]", "  Aligns mobile CA onto target CA in place (Undo supported). Also aliased as 'fit'."],
+  fit: ["Usage: fit [<mobile>, <target>]", "  Example: fit fold_2i0f_af_model_0, 2I0F"],
+  rms: ["Usage: rms [<obj1>, <obj2>]", "  Computes optimal aligned CA RMSD without altering object coordinates."],
+  rms_cur: ["Usage: rms_cur [<obj1>, <obj2>]", "  Computes current (in-place, unaligned) CA RMSD between two objects."],
+  turn: ["Usage: turn <x|y|z>, <degrees>", "  Rotate camera around screen axis. Example: turn y, 45"],
+  move: ["Usage: move <x|y|z>, <amount>", "  Translate camera view. Example: move x, 10   |   move z, 25"],
+  rock: ["Usage: rock", "  Toggle gentle continuous 3D rotation rock on/off."],
+  clip: ["Usage: clip <slab|near|far>, <value>", "  Adjust camera clipping slab or near/far plane. Example: clip slab, 40"],
+  get_view: ["Usage: get_view", "  Print exact 8-number WebGL view state copyable into 'set_view [...]'."],
+  set_view: ["Usage: set_view <[x, y, z, zoom, qx, qy, qz, qw]>", "  Restore exact camera view printed by 'get_view'."],
+  set_color: ["Usage: set_color <name>, [r, g, b]", "  Define runtime color usable in 'color'. Supports 0-1 floats or 0-255 ints. Example: set_color bronze, [0.78, 0.55, 0.35]"],
+  dist: ["Usage: dist [<name>,] <sel1>, <sel2>", "  Draw dashed Angstrom distance measurement. Example: dist d1, chain A and resi 10, chain B and resi 5"],
+  distance: ["Usage: distance [<name>,] <sel1>, <sel2>", "  Alias for 'dist'."],
+  create: ["Usage: create <new_name>, <sel>", "  Copy matching residues into a new editable object. Example: create chainA, chain A"],
+  extract: ["Usage: extract <new_name>, <sel>", "  Extract matching residues into a new editable object. Example: extract domA, resi 1-90"],
+  color: ["Usage: color <scheme|color_name|hex> [, <obj|sel>]", "  Schemes: chain, element, ss, ss_5state, bfactor, plddt, rainbow. Example: color ss_5state   |   color marine, 2I0F"],
+  preset: ["Usage: preset <cartoon|secstruct|surface|atoms|sticks|publication>", "  Apply 1-click visual preset. Example: preset secstruct"],
+  alias: ["Usage: alias <shortcut>, <command>", "  Define console shortcut (or run bare 'alias' to list shortcuts). Example: alias cbc, util.cbc"],
+  run: ["Usage: run <script.pml | script.py>", "  Execute .pml macro line-by-line or run .py script in Eumbra's Python environment."],
+  source: ["Usage: source <script.tcl>", "  Execute VMD TCL script via configured headless VMD ('vmd -dispdev text -e ...')."],
+  vmd_run: ["Usage: vmd_run <script.tcl>", "  Run headless VMD TCL script and print stdout/stderr in console."],
+  pymol_run: ["Usage: pymol_run <script.pml | script.py>", "  Pass script to external headless PyMOL ('pymol -ckq') when configured."],
+  ramachandran: ["Usage: ramachandran", "  Open interactive Ramachandran (phi/psi) validation plot synced with 3D view."],
+  contactmap: ["Usage: contactmap [cutoff_A]", "  Open interactive CA/CB distance & contact map window. Example: contactmap 8.0"],
+  profiles: ["Usage: profiles  (alias: bfactor)", "  Open interactive B-Factor / pLDDT, SASA / RSA & 5-state SS plots."],
+  bfactor: ["Usage: bfactor", "  Alias for 'profiles'."],
+};
+
+function stripOuterQuotes(raw: string): string {
+  const t = raw.trim();
+  if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
+    return t.slice(1, -1).trim();
+  }
+  return t;
+}
+
+export function splitCommandStatements(rawInput: string): string[] {
+  const parts: string[] = [];
+  let cur = "";
+  let inSq = false;
+  let inDq = false;
+  for (let i = 0; i < rawInput.length; i += 1) {
+    const ch = rawInput[i];
+    if (ch === "'" && !inDq) {
+      inSq = !inSq;
+      cur += ch;
+    } else if (ch === '"' && !inSq) {
+      inDq = !inDq;
+      cur += ch;
+    } else if (ch === ";" && !inSq && !inDq) {
+      if (cur.trim()) parts.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  return parts;
+}
+
+function normalizeRep(raw: string): RepMethod | "waters" | "ligands" | null {
+  const k = raw.trim().toLowerCase();
+  if (k === "cartoon" || k === "cartoons" || k === "ribbon" || k === "newcartoon") return "cartoon";
+  if (k === "stick" || k === "sticks" || k === "licorice") return "stick";
+  if (k === "ball_stick" || k === "ball+stick" || k === "ballandstick" || k === "cpk") {
+    return "ball_stick";
+  }
+  if (k === "line" || k === "lines") return "line";
+  if (k === "sphere" || k === "spheres" || k === "vdw") return "sphere";
+  if (k === "surface" || k === "surf" || k === "msms") return "surface";
+  if (k === "water" || k === "waters" || k === "solvent") return "waters";
+  if (k === "ligand" || k === "ligands" || k === "hetatm") return "ligands";
+  return null;
+}
+
+function splitTopCommaOrSpace(rest: string): string[] {
+  if (rest.includes(",")) {
+    return rest
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return rest.split(/\s+/).filter(Boolean);
+}
+
+export function parseCommand(rawInput: string): ParsedCommand {
+  const line = rawInput.trim();
+  if (!line) throw new Error("Empty command");
+
+  // Support '@path/to/script.pml' shorthand
+  if (line.startsWith("@")) {
+    const p = stripOuterQuotes(line.slice(1));
+    if (!p) throw new Error("Usage: @<path/to/script.pml>");
+    return { type: "run_script", path: p };
+  }
+
+  const parts = line.split(/\s+/);
+  const cmd = parts[0].toLowerCase();
+  const rest = line.slice(parts[0].length).trim();
+
+  if (cmd === "help" || cmd === "?") {
+    return { type: "help", topic: rest ? rest.toLowerCase() : undefined };
+  }
+  if (cmd === "clear" || cmd === "cls") return { type: "clear" };
+  if (cmd === "docs" || cmd === "manual") return { type: "docs" };
+  if (cmd === "ls" || cmd === "list") return { type: "ls" };
+  if (cmd === "mol") {
+    if (!rest || rest.toLowerCase() === "list") return { type: "ls" };
+    throw new Error("Usage: mol list");
+  }
+  if (cmd === "reset") return { type: "reset" };
+  if (cmd === "undo") return { type: "undo" };
+  if (cmd === "redo") return { type: "redo" };
+  if (cmd === "rock") return { type: "rock" };
+  if (cmd === "get_view") return { type: "get_view" };
+
+  if (cmd === "load") {
+    const p = stripOuterQuotes(rest);
+    if (!p) throw new Error("Usage: load <path/to/structure>");
+    return { type: "load", path: p };
+  }
+
+  if (cmd === "fetch") {
+    if (!rest) throw new Error("Usage: fetch <4-letter PDB ID or UniProt ID>");
+    return { type: "fetch", query: rest };
+  }
+
+  if (cmd === "turn" || cmd === "move") {
+    const args = splitTopCommaOrSpace(rest);
+    if (args.length < 2) {
+      throw new Error(`Usage: ${cmd} <x|y|z>, <${cmd === "turn" ? "degrees" : "amount"}>`);
+    }
+    const axis = args[0].toLowerCase();
+    if (axis !== "x" && axis !== "y" && axis !== "z") {
+      throw new Error(`Axis must be x, y, or z (got '${args[0]}')`);
+    }
+    const num = Number(args[1]);
+    if (!Number.isFinite(num)) {
+      throw new Error(`Invalid numeric value '${args[1]}'`);
+    }
+    return cmd === "turn"
+      ? { type: "turn", axis, degrees: num }
+      : { type: "move", axis, amount: num };
+  }
+
+  if (cmd === "clip") {
+    const args = splitTopCommaOrSpace(rest);
+    if (args.length < 2) {
+      throw new Error("Usage: clip <slab|near|far>, <value>");
+    }
+    const mode = args[0].toLowerCase();
+    if (mode !== "slab" && mode !== "near" && mode !== "far") {
+      throw new Error(`Clip mode must be slab, near, or far (got '${args[0]}')`);
+    }
+    const val = Number(args[1]);
+    if (!Number.isFinite(val)) {
+      throw new Error(`Invalid clip distance '${args[1]}'`);
+    }
+    return { type: "clip", mode, value: val };
+  }
+
+  if (cmd === "set_view") {
+    if (!rest) throw new Error("Usage: set_view [x, y, z, zoom, qx, qy, qz, qw]");
+    const cleaned = rest.replace(/^[\(\[]+/, "").replace(/[\)\]]+$/, "");
+    const nums = cleaned
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map(Number);
+    if (nums.length < 8 || nums.some((n) => !Number.isFinite(n))) {
+      throw new Error("set_view requires 8 or 10 finite numbers");
+    }
+    return { type: "set_view", values: nums };
+  }
+
+  if (cmd === "set_color") {
+    const commaIdx = rest.indexOf(",");
+    if (commaIdx === -1) {
+      throw new Error("Usage: set_color <name>, [r, g, b]");
+    }
+    const name = rest.slice(0, commaIdx).trim();
+    const spec = rest.slice(commaIdx + 1).trim();
+    if (!name || !spec) throw new Error("Usage: set_color <name>, [r, g, b]");
+    if (spec.startsWith("#")) {
+      return { type: "set_color", name, rgb: spec };
+    }
+    const inner = spec.replace(/^[\[\(]+/, "").replace(/[\]\)]+$/, "");
+    const nums = inner
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map(Number);
+    if (nums.length !== 3 || nums.some((n) => !Number.isFinite(n))) {
+      throw new Error("set_color RGB must have 3 numbers, e.g. [0.9, 0.2, 0.3] or #hex");
+    }
+    return { type: "set_color", name, rgb: [nums[0], nums[1], nums[2]] };
+  }
+
+  if (cmd === "alias") {
+    if (!rest) return { type: "alias" };
+    const commaIdx = rest.indexOf(",");
+    if (commaIdx !== -1) {
+      const short = rest.slice(0, commaIdx).trim().toLowerCase();
+      const expansion = rest.slice(commaIdx + 1).trim();
+      if (!short || !expansion) throw new Error("Usage: alias <short>, <command>");
+      return { type: "alias", short, expansion };
+    }
+    const sp = rest.split(/\s+/);
+    if (sp.length < 2) throw new Error("Usage: alias <short>, <command>");
+    return { type: "alias", short: sp[0].toLowerCase(), expansion: rest.slice(sp[0].length).trim() };
+  }
+
+  if (cmd === "run") {
+    const p = stripOuterQuotes(rest);
+    if (!p) throw new Error("Usage: run <path/to/script.pml | script.py>");
+    return { type: "run_script", path: p };
+  }
+
+  if (cmd === "source" || cmd === "vmd_run") {
+    const p = stripOuterQuotes(rest);
+    if (!p) throw new Error(`Usage: ${cmd} <path/to/script.tcl>`);
+    return { type: "run_vmd", path: p };
+  }
+
+  if (cmd === "pymol_run") {
+    const p = stripOuterQuotes(rest);
+    if (!p) throw new Error("Usage: pymol_run <path/to/script.pml | script.py>");
+    return { type: "run_pymol", path: p };
+  }
+
+  if (cmd === "ramachandran" || cmd === "rama") {
+    return { type: "open_plot", tab: "ramachandran" };
+  }
+
+  if (cmd === "contactmap" || cmd === "contact_map" || cmd === "distmap") {
+    let cutoff: number | undefined;
+    if (rest) {
+      const parsedCut = Number(rest.split(/\s+/)[0]);
+      if (!Number.isFinite(parsedCut) || parsedCut < 2 || parsedCut > 30) {
+        throw new Error("Usage: contactmap [cutoff_A between 2 and 30]");
+      }
+      cutoff = parsedCut;
+    }
+    return { type: "open_plot", tab: "contact_map", cutoff };
+  }
+
+  if (cmd === "profiles" || cmd === "profile" || cmd === "bfactor" || cmd === "plddt") {
+    return { type: "open_plot", tab: "profiles" };
+  }
+
+  if (cmd === "remove") {
+    const lowRest = rest.toLowerCase();
+    if (lowRest === "solvent" || lowRest === "waters" || lowRest === "water" || lowRest === "hoh") {
+      return { type: "remove_op", op: "remove_solvent" };
+    }
+    if (lowRest === "hydrogens" || lowRest === "hydrogen" || lowRest === "h.") {
+      return { type: "remove_op", op: "remove_hydrogens" };
+    }
+    if (lowRest === "hetatm" || lowRest === "ligand" || lowRest === "ligands") {
+      return { type: "remove_op", op: "remove_ligands" };
+    }
+    if (!rest) throw new Error("Usage: remove <solvent|hydrogens|hetatm|selection>");
+    return { type: "remove_sel", expr: rest };
+  }
+
+  if (cmd === "select" || cmd === "sele") {
+    if (!rest) throw new Error("Usage: select [name,] <selection expression>");
+    const commaIdx = rest.indexOf(",");
+    if (commaIdx !== -1) {
+      const name = rest.slice(0, commaIdx).trim() || "sele";
+      const expr = rest.slice(commaIdx + 1).trim();
+      if (!expr) throw new Error("Missing selection expression after ','");
+      return { type: "select", name, expr };
+    }
+    return { type: "select", name: "sele", expr: rest };
+  }
+
+  if (cmd === "extract" || cmd === "create") {
+    if (!rest) throw new Error(`Usage: ${cmd} <new_name>, <selection>`);
+    const commaIdx = rest.indexOf(",");
+    if (commaIdx !== -1) {
+      const name = rest.slice(0, commaIdx).trim();
+      const expr = rest.slice(commaIdx + 1).trim();
+      if (!name || !expr) throw new Error(`Usage: ${cmd} <new_name>, <selection>`);
+      return { type: "extract", name, expr };
+    }
+    const sub = rest.split(/\s+/);
+    if (sub.length < 2) throw new Error(`Usage: ${cmd} <new_name>, <selection>`);
+    return { type: "extract", name: sub[0], expr: sub.slice(1).join(" ") };
+  }
+
+  if (cmd === "show" || cmd === "hide" || cmd === "as" || cmd === "show_as") {
+    const cmdType = cmd === "as" || cmd === "show_as" ? "as" : cmd;
+    if (!rest) throw new Error(`Usage: ${cmdType} <rep> [, <selection>]`);
+    const commaIdx = rest.indexOf(",");
+    let repToken = "";
+    let expr = "all";
+    if (commaIdx !== -1) {
+      repToken = rest.slice(0, commaIdx).trim();
+      expr = rest.slice(commaIdx + 1).trim() || "all";
+    } else {
+      const sub = rest.split(/\s+/);
+      repToken = sub[0];
+      expr = sub.slice(1).join(" ").trim() || "all";
+    }
+    const rep = normalizeRep(repToken);
+    if (!rep) {
+      throw new Error(
+        `Unknown representation '${repToken}'. Expected cartoon, sticks, surface, spheres, lines, waters, or ligands.`
+      );
+    }
+    return { type: cmdType, rep, expr };
+  }
+
+  if (cmd === "util.cbc" || cmd === "cbc") {
+    return { type: "color", colorMethod: "chain", expr: rest || "all" };
+  }
+
+  if (cmd === "util.cnc" || cmd === "cnc") {
+    return { type: "color", colorMethod: "element", expr: rest || "all" };
+  }
+
+  if (cmd === "color" || cmd === "colour") {
+    if (!rest) {
+      throw new Error("Usage: color <chain|element|ss|ss_5state|bfactor|plddt|rainbow|color> [, <sel>]");
+    }
+    const commaIdx = rest.indexOf(",");
+    let colTok = "";
+    let expr = "all";
+    if (commaIdx !== -1) {
+      colTok = rest.slice(0, commaIdx).trim().toLowerCase();
+      expr = rest.slice(commaIdx + 1).trim() || "all";
+    } else {
+      const sub = rest.split(/\s+/);
+      colTok = sub[0].toLowerCase();
+      expr = sub.slice(1).join(" ").trim() || "all";
+    }
+    if (colTok === "chain" || colTok === "chains" || colTok === "cbc") {
+      return { type: "color", colorMethod: "chain", expr };
+    }
+    if (
+      colTok === "element" ||
+      colTok === "elem" ||
+      colTok === "chonps" ||
+      colTok === "atomic" ||
+      colTok === "jmol"
+    ) {
+      return { type: "color", colorMethod: "element", expr };
+    }
+    if (colTok === "ss" || colTok === "secstruct") return { type: "color", colorMethod: "ss", expr };
+    if (
+      colTok === "ss_5state" ||
+      colTok === "secstruct5" ||
+      colTok === "5state" ||
+      colTok === "ss_vmd" ||
+      colTok === "vmd_ss" ||
+      colTok === "vmd"
+    ) {
+      return { type: "color", colorMethod: "ss_vmd", expr };
+    }
+    if (colTok === "bfactor" || colTok === "b") return { type: "color", colorMethod: "bfactor", expr };
+    if (colTok === "plddt") return { type: "color", colorMethod: "plddt", expr };
+    if (colTok === "rainbow" || colTok === "spectrum" || colTok === "chainbow") {
+      return { type: "color", colorMethod: "rainbow", expr };
+    }
+
+    const hex = resolvePymolColor(colTok);
+    if (!hex) throw new Error(`Unknown color or scheme '${colTok}'`);
+    return { type: "color", colorMethod: "solid", solidColor: hex, expr };
+  }
+
+  if (cmd === "enable" || cmd === "disable") {
+    if (!rest) throw new Error(`Usage: ${cmd} <object_name | all | selection>`);
+    return { type: cmd, target: rest };
+  }
+
+  if (cmd === "delete" || cmd === "del") {
+    if (!rest) throw new Error("Usage: delete <object_name | selection_name>");
+    return { type: "delete", target: rest };
+  }
+
+  if (cmd === "label") {
+    const parseProp = (rawProp: string): CustomLabelProp => {
+      const p = rawProp.trim().toLowerCase();
+      if (!p || p === "resn_resi" || p === "resn+resi") return "resn_resi";
+      if (p === "resn" || p === "resname") return "resn";
+      if (p === "resi" || p === "resid" || p === "resseq") return "resi";
+      if (p === "chain" || p === "chains") return "chain";
+      if (p === "name" || p === "atom") return "name";
+      throw new Error(`Unknown label field '${rawProp}'. Use resn, resi, chain, or name.`);
+    };
+    if (!rest) return { type: "label", expr: "sele", prop: "resn_resi" };
+    const commaIdx = rest.indexOf(",");
+    if (commaIdx !== -1) {
+      const expr = rest.slice(0, commaIdx).trim() || "all";
+      const prop = parseProp(rest.slice(commaIdx + 1));
+      return { type: "label", expr, prop };
+    }
+    const low = rest.toLowerCase();
+    if (["resn", "resi", "resid", "chain", "name", "atom", "resn_resi"].includes(low)) {
+      return { type: "label", expr: "all", prop: parseProp(low) };
+    }
+    return { type: "label", expr: rest, prop: "resn_resi" };
+  }
+
+  if (cmd === "unlabel") {
+    return { type: "unlabel", expr: rest || undefined };
+  }
+
+  if (cmd === "count_atoms") {
+    return { type: "count_atoms", expr: rest || undefined };
+  }
+
+  if (cmd === "count_residues" || cmd === "count_res") {
+    return { type: "count_residues", expr: rest || undefined };
+  }
+
+  if (cmd === "preset") {
+    const k = rest.toLowerCase();
+    const map: Record<string, VisualPreset> = {
+      cartoon: "pymol",
+      default: "pymol",
+      pymol: "pymol",
+      secstruct: "vmd",
+      ss: "vmd",
+      secondary: "vmd",
+      vmd: "vmd",
+      newcartoon: "vmd",
+      surface: "surface",
+      ses: "surface",
+      atoms: "atoms_vdw",
+      atoms_vdw: "atoms_vdw",
+      vdw: "atoms_vdw",
+      spheres: "atoms_vdw",
+      sticks: "licorice",
+      stick: "licorice",
+      licorice: "licorice",
+      publication: "publication",
+      pub: "publication",
+    };
+    const matched = map[k];
+    if (!matched) {
+      throw new Error("Usage: preset <cartoon|secstruct|surface|atoms|sticks|publication>");
+    }
+    return { type: "preset", preset: matched };
+  }
+
+  if (cmd === "png") {
+    return { type: "png", filename: rest || undefined };
+  }
+
+  if (cmd === "save") {
+    return { type: "save", path: rest ? stripOuterQuotes(rest) : undefined };
+  }
+
+  if (cmd === "bg_color" || cmd === "bg") {
+    if (!rest) throw new Error("Usage: bg_color <black|white|#hex>");
+    return { type: "bg_color", color: resolvePymolColor(rest) || rest };
+  }
+
+  if (cmd === "dist" || cmd === "distance") {
+    if (!rest) return { type: "measure_dist" };
+    const commaParts = rest.split(",").map((s) => s.trim()).filter(Boolean);
+    if (commaParts.length >= 3) {
+      return { type: "measure_dist", name: commaParts[0], exprA: commaParts[1], exprB: commaParts[2] };
+    }
+    if (commaParts.length === 2) {
+      return { type: "measure_dist", exprA: commaParts[0], exprB: commaParts[1] };
+    }
+    const sp = rest.split(/\s+/).filter(Boolean);
+    if (sp.length === 2) {
+      return { type: "measure_dist", exprA: sp[0], exprB: sp[1] };
+    }
+    throw new Error("Usage: dist [<name>,] <sel1>, <sel2>");
+  }
+
+  if (cmd === "measure") {
+    if (parts.length < 2) {
+      throw new Error("Usage: measure sasa [sel] | measure rmsd <obj1> <obj2> | measure dist [<s1>, <s2>]");
+    }
+    const sub = parts[1].toLowerCase();
+    const tail = line.slice(line.toLowerCase().indexOf(sub) + sub.length).trim();
+    if (sub === "sasa") {
+      return { type: "measure_sasa", expr: tail || undefined };
+    }
+    if (sub === "rmsd") {
+      const args = splitTopCommaOrSpace(tail);
+      if (args.length !== 2) throw new Error("Usage: measure rmsd <obj1> <obj2>");
+      return { type: "measure_rmsd", objA: args[0], objB: args[1] };
+    }
+    if (sub === "dist" || sub === "distance") {
+      if (!tail) return { type: "measure_dist" };
+      const commaParts = tail.split(",").map((s) => s.trim()).filter(Boolean);
+      if (commaParts.length >= 3) {
+        return { type: "measure_dist", name: commaParts[0], exprA: commaParts[1], exprB: commaParts[2] };
+      }
+      if (commaParts.length === 2) {
+        return { type: "measure_dist", exprA: commaParts[0], exprB: commaParts[1] };
+      }
+      const args = tail.split(/\s+/).filter(Boolean);
+      if (args.length === 2) {
+        return { type: "measure_dist", exprA: args[0], exprB: args[1] };
+      }
+      throw new Error("Usage: measure dist [<sel1>, <sel2>]");
+    }
+    throw new Error(`Unknown measure target '${sub}'. Use 'sasa', 'rmsd', or 'dist'.`);
+  }
+
+  if (cmd === "align" || cmd === "fit") {
+    if (!rest) return { type: "align" };
+    const args = splitTopCommaOrSpace(rest);
+    if (args.length !== 2) {
+      throw new Error(`Usage: ${cmd} <mobile>, <target> (or bare '${cmd}' with 2 objects)`);
+    }
+    return { type: "align", mobile: args[0], target: args[1] };
+  }
+
+  if (cmd === "rms" || cmd === "rms_cur") {
+    if (!rest) return { type: cmd };
+    const args = splitTopCommaOrSpace(rest);
+    if (args.length !== 2) {
+      throw new Error(`Usage: ${cmd} <obj1>, <obj2>`);
+    }
+    return { type: cmd, objA: args[0], objB: args[1] };
+  }
+
+  if (cmd === "center") {
+    return { type: "center", expr: rest || undefined };
+  }
+
+  if (cmd === "orient") {
+    return { type: "orient", expr: rest || undefined };
+  }
+
+  if (cmd === "zoom") {
+    return { type: "zoom", expr: rest || undefined };
+  }
+
+  throw new Error(`Unknown command '${cmd}'. Type 'help' for available commands.`);
+}
