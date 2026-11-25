@@ -71,6 +71,22 @@ class AlignRequest(BaseModel):
     target_sid: str
 
 
+class SyncSessionItem(BaseModel):
+    session_id: str
+    name: str
+    editable: bool = True
+    edited: bool = False
+    source_path: str | None = ""
+    format: str | None = "pdb"
+    data: str | None = None
+    warnings: list[str] | None = None
+    history: list[str] | None = None
+
+
+class SyncSessionsRequest(BaseModel):
+    sessions: list[SyncSessionItem]
+
+
 def _handle_err(exc: Exception) -> HTTPException:
     if isinstance(exc, SessionNotFoundError):
         return HTTPException(status_code=404, detail=str(exc))
@@ -108,6 +124,21 @@ def editor_from_text(req: FromTextRequest):
 @router.get("/sessions")
 def editor_list_sessions():
     return {"sessions": SESSIONS.list_summaries()}
+
+
+@router.delete("/sessions")
+def editor_clear_sessions():
+    deleted = SESSIONS.clear_all()
+    return {"status": "cleared", "deleted": deleted}
+
+
+@router.post("/sync-sessions")
+def editor_sync_sessions(req: SyncSessionsRequest):
+    try:
+        items = [s.model_dump() for s in req.sessions]
+        return {"sessions": SESSIONS.sync_sessions(items)}
+    except Exception as exc:
+        raise _handle_err(exc) from exc
 
 
 @router.post("/rmsd")
@@ -170,6 +201,14 @@ def editor_op(sid: str, req: EditOpRequest):
 def editor_crop(sid: str, req: CropRequest):
     try:
         return SESSIONS.crop(sid, req.residues, new_name=req.name)
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
+@router.post("/{sid}/split-chains")
+def editor_split_chains(sid: str):
+    try:
+        return {"objects": SESSIONS.split_chains(sid)}
     except Exception as exc:
         raise _handle_err(exc) from exc
 

@@ -1,20 +1,23 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for Eumbra v0.2.5 (Windows standalone onedir build, excluding sample_data)."""
+"""PyInstaller spec for Eumbra standalone onedir build (Win64 / Linux x64 / macOS, excluding sample_data)."""
 
 from __future__ import annotations
 
 import sys
 from pathlib import Path
-from PyInstaller.compat import is_win
+from PyInstaller.compat import is_darwin, is_linux, is_win
 from PyInstaller.utils.hooks import (
     collect_data_files,
     collect_dynamic_libs,
     collect_submodules,
 )
 
-ROOT = Path(SPECPATH).resolve()
+SPEC_DIR = Path(SPECPATH).resolve()
+ROOT = SPEC_DIR.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+from backend.config import APP_VERSION  # noqa: E402
 
 frontend_dist = ROOT / "frontend" / "dist"
 if not (frontend_dist / "index.html").exists():
@@ -34,10 +37,11 @@ if pdf_manual.exists():
 
 datas += collect_data_files("Bio")
 datas += collect_data_files("gemmi")
-datas += collect_data_files("pythonnet")
-datas += collect_data_files("clr_loader")
 datas += collect_data_files("webview", subdir="js")
+
 if is_win:
+    datas += collect_data_files("pythonnet")
+    datas += collect_data_files("clr_loader")
     datas += collect_data_files("webview", subdir="lib")
 
 try:
@@ -51,16 +55,37 @@ backend_submodules = [
     m for m in collect_submodules("backend") if not m.startswith("backend.tests")
 ]
 
-hiddenimports = (
-    collect_submodules("uvicorn")
-    + backend_submodules
-    + [
+if is_win:
+    platform_hiddenimports = [
         "webview.platforms.winforms",
         "webview.platforms.edgechromium",
         "webview.platforms.mshtml",
         "clr",
         "pythonnet",
         "clr_loader",
+    ]
+elif is_darwin:
+    platform_hiddenimports = [
+        "webview.platforms.cocoa",
+        "objc",
+        "Foundation",
+        "AppKit",
+        "WebKit",
+        "UniformTypeIdentifiers",
+    ]
+elif is_linux:
+    platform_hiddenimports = [
+        "webview.platforms.qt",
+        "webview.platforms.gtk",
+    ]
+else:
+    platform_hiddenimports = []
+
+hiddenimports = (
+    collect_submodules("uvicorn")
+    + backend_submodules
+    + platform_hiddenimports
+    + [
         "gemmi",
         "Bio.Align.substitution_matrices",
         "Bio.Data.PDBData",
@@ -75,7 +100,7 @@ hiddenimports = (
 )
 
 a = Analysis(
-    [str(ROOT / "run_app.py")],
+    [str(ROOT / "eumbra.py")],
     pathex=[str(ROOT)],
     binaries=binaries,
     datas=datas,
@@ -112,3 +137,11 @@ coll = COLLECT(
     upx_exclude=[],
     name="Eumbra",
 )
+
+if is_darwin:
+    app = BUNDLE(
+        coll,
+        name="Eumbra.app",
+        bundle_identifier="org.eumbra.desktop",
+        version=APP_VERSION,
+    )

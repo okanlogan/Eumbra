@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use Eumbra in your research or structural analysis, please cite it using the metadata below."
+type: software
+title: "Eumbra"
+abstract: "Standalone cross-platform structural bioinformatics desktop suite featuring the Fovea 3D molecular workbench, live-synced Fovea Plots window (2D/3D Ramachandran, contact maps, pLDDT/B-factor and SASA/RSA profiles), and multimeric batch structure benchmarking (USalign TM-score, BLOSUM62 + Kabsch RMSD, and Shrake-Rupley SASA)."
+authors:
+  - given-names: "Okan Logan"
+    family-names: "Van Nieuwenhove"
+version: "0.3.0"
+date-released: "2026-11-25"
+license: MIT
+repository-code: "https://github.com/okanlogan/Eumbra"
+keywords:
+  - structural-bioinformatics
+  - molecular-visualization
+  - protein-structure
+  - ramachandran
+  - alphafold
+  - tm-score
+  - sasa

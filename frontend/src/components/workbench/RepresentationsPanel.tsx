@@ -1,7 +1,9 @@
 import { Plus, RotateCcw, Trash2 } from "lucide-react";
 import { PYMOL_COLOR_GROUPS, findPymolColorName } from "../../lib/pymolColors";
+import { validateSelectionExpr } from "../../lib/selection";
 import type {
   ColorMethod,
+  NamedSelection,
   RepMethod,
   WorkbenchObject,
   WorkbenchRepLayer,
@@ -9,6 +11,7 @@ import type {
 
 interface RepresentationsPanelProps {
   activeObject: WorkbenchObject | null;
+  selections?: Record<string, NamedSelection>;
   onAddLayer: () => void;
   onResetStyle: () => void;
   onUpdateLayer: (layerId: string, patch: Partial<WorkbenchRepLayer>) => void;
@@ -17,6 +20,7 @@ interface RepresentationsPanelProps {
 
 export default function RepresentationsPanel({
   activeObject,
+  selections = {},
   onAddLayer,
   onResetStyle,
   onUpdateLayer,
@@ -108,15 +112,29 @@ export default function RepresentationsPanel({
                   </button>
                 </div>
 
-                <div>
-                  <input
-                    type="text"
-                    value={layer.selection}
-                    onChange={(e) => onUpdateLayer(layer.id, { selection: e.target.value })}
-                    placeholder="Selection (e.g. protein, chain A, hetatm, sele)"
-                    className="w-full border border-[#362b24] bg-[#0e0b0a] px-2 py-1 font-mono text-[11px] text-[#f2eae4] placeholder:text-[#7c6d62] focus:border-[#c68b59] focus:outline-none"
-                  />
-                </div>
+                {(() => {
+                  const check = validateSelectionExpr(layer.selection, {
+                    namedSelections: selections,
+                  });
+                  return (
+                    <div>
+                      <input
+                        type="text"
+                        value={layer.selection}
+                        onChange={(e) => onUpdateLayer(layer.id, { selection: e.target.value })}
+                        placeholder="Selection (e.g. protein, chain A, hetatm, sele)"
+                        className={`w-full border bg-[#0e0b0a] px-2 py-1 font-mono text-[11px] text-[#f2eae4] placeholder:text-[#7c6d62] focus:outline-none ${
+                          check.ok
+                            ? "border-[#362b24] focus:border-[#c68b59]"
+                            : "border-[#b84a39] focus:border-[#e06c58]"
+                        }`}
+                      />
+                      {!check.ok && (
+                        <div className="mt-0.5 text-[10px] text-[#e06c58]">{check.error}</div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 <div className="grid grid-cols-2 gap-1.5">
                   <select

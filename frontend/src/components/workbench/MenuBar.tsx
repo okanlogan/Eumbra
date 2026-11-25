@@ -6,6 +6,8 @@ interface MenuBarProps {
   editable: boolean;
   canUndo: boolean;
   canRedo: boolean;
+  undoLabel?: string;
+  redoLabel?: string;
   hasSelection: boolean;
   showSeq: boolean;
   showConsole: boolean;
@@ -86,8 +88,18 @@ export default function MenuBar(props: MenuBarProps) {
   ];
 
   const editItems: DropdownItem[] = [
-    { label: "Undo", shortcut: "Ctrl+Z", disabled: !canUndo, onClick: props.onUndo },
-    { label: "Redo", shortcut: "Ctrl+Y", disabled: !canRedo, onClick: props.onRedo },
+    {
+      label: props.undoLabel ? `Undo ${props.undoLabel}` : "Undo",
+      shortcut: "Ctrl+Z",
+      disabled: !canUndo,
+      onClick: props.onUndo,
+    },
+    {
+      label: props.redoLabel ? `Redo ${props.redoLabel}` : "Redo",
+      shortcut: "Ctrl+Y / Ctrl+Shift+Z",
+      disabled: !canRedo,
+      onClick: props.onRedo,
+    },
     { divider: true },
     { header: "Cleanup" },
     {

@@ -29,6 +29,9 @@ export type WorkbenchSyncMessage =
       sid: string;
       tab: PlotTabKind;
       cutoff?: number;
+    }
+  | {
+      type: "clear-all";
     };
 
 export function postWorkbenchSync(msg: WorkbenchSyncMessage): void {

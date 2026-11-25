@@ -270,7 +270,7 @@ def _build_smoke_structures(out_dir: Path) -> tuple[Path, Path, int]:
 def main() -> int:
     _ensure_std_streams()
 
-    parser = argparse.ArgumentParser(description="Launch Eumbra Desktop Workbench")
+    parser = argparse.ArgumentParser(prog="eumbra.py", description="Launch Eumbra Desktop Workbench")
     parser.add_argument("--version", action="version", version=f"Eumbra {APP_VERSION}")
     parser.add_argument("--dev", action="store_true", help="Point window at Vite dev server (localhost:5173)")
     parser.add_argument("--smoke", action="store_true", help="Run automated GUI smoke check and exit")

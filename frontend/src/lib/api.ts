@@ -225,6 +225,32 @@ export async function editorDeleteSession(sid: string): Promise<void> {
   await requestJson(`/api/editor/${encodeURIComponent(sid)}`, { method: "DELETE" });
 }
 
+export async function editorClearAllSessions(): Promise<{ status: string; deleted: number }> {
+  return requestJson("/api/editor/sessions", { method: "DELETE" });
+}
+
+export interface SyncSessionSnapshotPayload {
+  session_id: string;
+  name: string;
+  editable: boolean;
+  edited?: boolean;
+  source_path?: string;
+  format?: string;
+  data?: string | null;
+  warnings?: string[];
+  history?: string[];
+}
+
+export async function editorSyncSessions(
+  sessions: SyncSessionSnapshotPayload[]
+): Promise<{ sessions: EditorSessionBrief[] }> {
+  return requestJson("/api/editor/sync-sessions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sessions }),
+  });
+}
+
 export async function fetchEditorSessions(): Promise<{ sessions: EditorSessionBrief[] }> {
   return requestJson("/api/editor/sessions");
 }
@@ -266,6 +292,14 @@ export async function editorCrop(
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ residues, name }),
+  });
+}
+
+export async function editorSplitChains(
+  sid: string
+): Promise<{ objects: EditorSessionSummary[] }> {
+  return requestJson(`/api/editor/${encodeURIComponent(sid)}/split-chains`, {
+    method: "POST",
   });
 }
 

@@ -73,18 +73,14 @@ export default function Layout() {
           }`}
         >
           <div className="flex items-center gap-2.5">
-            <div
-              title="Eumbra — Fovea 3D Workbench"
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded bg-gradient-to-br from-[#c68b59] to-[#8c5a32] shadow-inner"
-            >
-              <svg viewBox="0 0 24 24" className="h-4 w-4 text-[#f2eae4]" fill="none" stroke="currentColor" strokeWidth="1.9">
-                <circle cx="12" cy="12" r="8.2" strokeOpacity="0.85" />
-                <circle cx="12" cy="12" r="4.2" strokeOpacity="0.95" />
-                <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
-                <path d="M12 2.2v2.1M12 19.7v2.1M2.2 12h2.1M19.7 12h2.1" strokeLinecap="round" />
-              </svg>
-            </div>
-            {!effectiveCollapsed && (
+            {effectiveCollapsed ? (
+              <span
+                title="Eumbra — Fovea 3D Workbench"
+                className="text-sm font-bold tracking-tight text-[#d9a06c] select-none"
+              >
+                E
+              </span>
+            ) : (
               <div>
                 <div className="text-sm font-bold tracking-tight text-[#f2eae4]">Eumbra</div>
                 <div className="text-[10px] font-medium text-[#b0a195]">Bioinformatics Suite</div>

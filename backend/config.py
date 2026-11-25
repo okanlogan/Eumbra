@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-APP_VERSION = "0.2.5"
+APP_VERSION = "0.3.0"
 
 TOOL_IDS = (
     "usalign",

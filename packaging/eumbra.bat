@@ -1,6 +1,6 @@
 @echo off
 setlocal
-cd /d "%~dp0"
+cd /d "%~dp0.."
 
 if not exist ".venv\Scripts\python.exe" (
     echo Creating Python virtual environment...
@@ -24,5 +24,5 @@ if not exist "frontend\dist\index.html" (
 )
 
 echo Launching Eumbra Desktop App...
-.venv\Scripts\python.exe run_app.py
+.venv\Scripts\python.exe eumbra.py %*
 endlocal

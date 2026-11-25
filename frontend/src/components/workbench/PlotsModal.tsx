@@ -729,6 +729,7 @@ export default function PlotsModal({
     setRamaData(null);
     setCmData(null);
     setProfData(null);
+    setErrMsg("");
     setExportMsg("");
   }, [sessionId]);
 

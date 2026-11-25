@@ -145,6 +145,92 @@ class EditorSessionStore:
                 raise SessionNotFoundError(f"Editor session not found: {session_id}")
             del self._sessions[session_id]
 
+    def clear_all(self) -> int:
+        """Remove all open editor sessions and return the count cleared."""
+        with self._lock:
+            count = len(self._sessions)
+            self._sessions.clear()
+            return count
+
+    def sync_sessions(self, snapshots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Synchronize backend session store to match a Workbench undo/redo snapshot."""
+        with self._lock:
+            new_map: dict[str, EditorSession] = {}
+            for item in snapshots:
+                sid = str(item.get("session_id") or "").strip()
+                if not sid:
+                    continue
+                name = safe_block_name(str(item.get("name") or "structure"))
+                editable = bool(item.get("editable", True))
+                raw_data = item.get("data")
+                existing = self._sessions.get(sid)
+
+                if existing is not None and raw_data is None:
+                    existing.name = name
+                    if existing.structure is not None:
+                        existing.structure.name = name
+                    new_map[sid] = existing
+                    continue
+
+                data_str = str(raw_data or "")
+                fmt = str(item.get("format") or "pdb").strip().lstrip(".").lower()
+                source_path = str(item.get("source_path") or "")
+                warnings = [str(w) for w in (item.get("warnings") or [])]
+                history = [str(h) for h in (item.get("history") or [])]
+                edited = bool(item.get("edited", False))
+
+                if not editable:
+                    new_map[sid] = EditorSession(
+                        session_id=sid,
+                        name=name,
+                        editable=False,
+                        source_path=source_path,
+                        raw_format=fmt or "sdf",
+                        raw_text=data_str,
+                        warnings=warnings,
+                    )
+                    continue
+
+                try:
+                    if fmt in {"cif", "mmcif"} or data_str.lstrip().startswith("data_"):
+                        doc = gemmi.cif.read_string(data_str)
+                        block = next(
+                            (
+                                blk
+                                for blk in doc
+                                if blk.find_loop("_atom_site.id") or blk.find_loop("_atom_site.Cartn_x")
+                            ),
+                            doc[0] if len(doc) > 0 else None,
+                        )
+                        if block is None:
+                            raise EditorError(f"Empty mmCIF payload for '{name}'")
+                        st = gemmi.make_structure_from_block(block)
+                    else:
+                        st = gemmi.read_pdb_string(data_str)
+                except EditorError:
+                    raise
+                except Exception as exc:
+                    raise EditorError(f"Failed to restore structure '{name}': {exc}") from exc
+
+                if len(st) > 1:
+                    del st[1:]
+                st.name = name
+                self._refresh_entities(st)
+
+                new_map[sid] = EditorSession(
+                    session_id=sid,
+                    name=name,
+                    editable=True,
+                    source_path=source_path,
+                    structure=st,
+                    history=history,
+                    warnings=warnings,
+                    edited=edited,
+                )
+
+            self._sessions = new_map
+            return self.list_summaries()
+
     def open_path(self, path: Path, display_name: str | None = None) -> dict[str, Any]:
         if not path.exists() or not path.is_file():
             raise EditorError(f"File not found: {path}")
@@ -399,6 +485,28 @@ class EditorSessionStore:
 
             crop_name = safe_block_name(new_name or f"{src.name}_crop")
             cropped.name = crop_name
+            history_entry = f"Cropped {kept_res} residue(s) from {src.name}"
+
+            if new_name:
+                existing = next(
+                    (
+                        s
+                        for s in self._sessions.values()
+                        if s.session_id != session_id and s.name.lower() == crop_name.lower()
+                    ),
+                    None,
+                )
+                if existing is not None:
+                    existing.name = crop_name
+                    existing.editable = True
+                    existing.source_path = src.source_path
+                    existing.structure = cropped
+                    existing.undo_stack.clear()
+                    existing.redo_stack.clear()
+                    existing.history.append(history_entry)
+                    existing.edited = True
+                    return self._serialize(existing)
+
             new_sid = uuid.uuid4().hex[:12]
             new_sess = EditorSession(
                 session_id=new_sid,
@@ -406,11 +514,72 @@ class EditorSessionStore:
                 editable=True,
                 source_path=src.source_path,
                 structure=cropped,
-                history=[f"Cropped {kept_res} residue(s) from {src.name}"],
+                history=[history_entry],
                 edited=True,
             )
             self._sessions[new_sid] = new_sess
             return self._serialize(new_sess)
+
+    def split_chains(self, session_id: str) -> list[dict[str, Any]]:
+        """Split each chain of an editable structure into its own named session."""
+        with self._lock:
+            src = self._get(session_id)
+            st = self._require_editable(src)
+            if len(st) == 0 or len(st[0]) == 0:
+                raise EditorError("Structure has no chains to split")
+
+            created: list[dict[str, Any]] = []
+            chain_count = len(st[0])
+            for chain_idx in range(chain_count):
+                ch_name = st[0][chain_idx].name
+                child_st = st.clone()
+                model = child_st[0]
+                for idx in range(len(model) - 1, -1, -1):
+                    if idx != chain_idx:
+                        del model[idx]
+                self._refresh_entities(child_st)
+                if len(child_st) == 0 or sum(len(r) for c in child_st[0] for r in c) == 0:
+                    continue
+
+                child_name = safe_block_name(f"{src.name}_chain_{ch_name}")
+                child_st.name = child_name
+                hist_note = f"Split chain {ch_name} from {src.name}"
+
+                existing = next(
+                    (
+                        s
+                        for s in self._sessions.values()
+                        if s.session_id != session_id and s.name.lower() == child_name.lower()
+                    ),
+                    None,
+                )
+                if existing is not None:
+                    existing.name = child_name
+                    existing.editable = True
+                    existing.source_path = src.source_path
+                    existing.structure = child_st
+                    existing.undo_stack.clear()
+                    existing.redo_stack.clear()
+                    existing.history.append(hist_note)
+                    existing.edited = True
+                    created.append(self._serialize(existing))
+                else:
+                    new_sid = uuid.uuid4().hex[:12]
+                    child_sess = EditorSession(
+                        session_id=new_sid,
+                        name=child_name,
+                        editable=True,
+                        source_path=src.source_path,
+                        structure=child_st,
+                        history=[hist_note],
+                        edited=True,
+                    )
+                    self._sessions[new_sid] = child_sess
+                    created.append(self._serialize(child_sess))
+
+            if not created:
+                raise EditorError("No non-empty chains remained to split")
+            return created
 
     def undo(self, session_id: str) -> dict[str, Any]:
         with self._lock:

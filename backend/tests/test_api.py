@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -9,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.app import create_app
-from backend.config import get_sample_zip_path
+from backend.config import get_bin_dir, get_sample_zip_path
 
 
 def test_api_health_and_tools():
@@ -20,7 +22,7 @@ def test_api_health_and_tools():
     health = r_health.json()
     assert health["status"] == "ok"
     assert health["app"] == "Eumbra"
-    assert health["version"] == "0.2.5"
+    assert health["version"] == "0.3.0"
     assert isinstance(health["sample_available"], bool)
 
     r_tools = client.get("/api/tools")
@@ -28,7 +30,12 @@ def test_api_health_and_tools():
     tools = r_tools.json()["tools"]
     assert len(tools) == 9
     usalign = next(t for t in tools if t["id"] == "usalign")
-    assert usalign["found"] is True
+    exe_name = "USalign.exe" if sys.platform == "win32" else "USalign"
+    has_local_usalign = (get_bin_dir() / exe_name).is_file() or bool(shutil.which("USalign"))
+    if has_local_usalign:
+        assert usalign["found"] is True
+    else:
+        assert isinstance(usalign["found"], bool)
 
 
 @pytest.mark.skipif(

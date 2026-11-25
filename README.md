@@ -1,8 +1,8 @@
-# Eumbra — Structural Bioinformatics Desktop Suite (`v0.2.5`)
+# Eumbra — Structural Bioinformatics Desktop Suite (`v0.3.0`)
 
-![Version](https://img.shields.io/badge/version-v0.2.5-c68b59)
+![Version](https://img.shields.io/badge/version-v0.3.0-c68b59)
 ![License](https://img.shields.io/badge/license-MIT-10b981)
-![Platform](https://img.shields.io/badge/platform-Windows%20x64-0284c7)
+![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-0284c7)
 ![Python](https://img.shields.io/badge/python-3.11%2B-3776ab)
 ![Frontend](https://img.shields.io/badge/React%2018-TypeScript-38bdf8)
 
@@ -18,11 +18,12 @@ Repository: **https://github.com/okanlogan/Eumbra**
 - **Multi-Object Loading & Fetching:** Open `.pdb`, `.ent`, `.cif`, `.mmcif`, `.gz`, `.sdf`, `.mol2`, `.pdbqt`, `.pqr`, `.gro`, and `.xyz` files via **File → Open Structure...**, drag-and-drop, or `fetch <PDB_ID | UniProt_ID>` directly from **RCSB PDB** and **AlphaFold DB**.
 - **Molecular Styling & Presets:** Vibrant chain/element palettes (`48` categorized standard colors + custom runtime `set_color`), and one-click **`Cartoon`**, **`SecStruct`**, **`Surface (SES)`**, **`Atoms (VDW)`**, **`Sticks`**, and **`Publication`** presets.
 - **5-State Kabsch–Sander Secondary Structure & Live 3D Axis Gizmo:** Vectorized backbone `N-H···O=C` hydrogen-bond assignment classifying **α-Helix (`H`)**, **3₁₀-Helix (`G`)**, **β-Sheet (`E`)**, **Turn (`T`)**, and **Coil (`C`)** (`By SecStruct (5-State)`) even on structures without `HELIX`/`SHEET` header records, paired with an RGB `X / Y / Z` orientation triad synced live to the 3D camera.
-- **Non-Destructive Structure Editor & Alignment:** Clean up structures (`remove solvent`, `remove hydrogens`, `remove hetatm` preserving polymeric `MSE`, `keep standard AA`), delete/rename chains, crop selections into new objects, step through **30-level Undo / Redo**, superpose multiple proteins in place with **BLOSUM62 + Kabsch Cα alignment** (`align`, `fit`, `rms`, `rms_cur`), and export clean `.pdb` or valid `.cif` files (`prepare_mmcif`).
+- **Non-Destructive Structure Editor & Alignment:** Clean up structures (`remove solvent`, `remove hydrogens`, `remove hetatm` preserving polymeric `MSE`, `keep standard AA`), delete/rename chains, crop or split chains into independent objects (`create`, `extract`, `split_chains`), step through **50-level unified Workbench Undo / Redo**, superpose multiple proteins in place with **BLOSUM62 + Kabsch Cα alignment** (`align`, `fit`, `rms`, `rms_cur`), and export clean `.pdb` or valid `.cif` files (`prepare_mmcif`).
 
 ### 2. `Eumbra >` Command Console & Script Runner
 - **Context-Aware `Tab` Autocomplete:** Completes commands, loaded object names, named selections, representations, presets (`cartoon`, `secstruct`, `surface`, `atoms`, `sticks`, `publication`), and palette colors with longest-common-prefix expansion.
-- **Rich Command Set & Chaining (`;`):** Supports `load`, `fetch`, `select`, `show`/`hide`/`as`, `color`, `set_color`, `util.cbc`, `util.cnc`, `label`/`unlabel`, `align`/`fit`, `rms`/`rms_cur`, `dist`, `measure sasa`, `count_atoms`/`count_residues`, `create`/`extract`, `zoom`/`center`/`orient`/`turn`/`move`/`rock`/`clip`/`get_view`/`set_view`, `alias`, `ramachandran`, `contactmap`, `profiles`, `png`, and `help <command>`.
+- **Rich Command Set & Chaining (`;`):** Supports `load`, `fetch`, `select`, `show`/`hide`/`as`, `color`/`colour` (with object prefixes `2I0F and chain A`, `2I0F/A`, and automatic `<obj>_chain_<X>` child extraction), `set_color`, `util.cbc`, `util.cnc`, `label`/`unlabel`, `align`/`fit`, `rms`/`rms_cur`, `dist`, `measure sasa`, `count_atoms`/`count_residues`, `create`/`extract`, `split_chains`, `delete all`, `reinitialize`, `undo`/`redo`, smooth SLERP/PCA `orient`/`zoom`/`center`/`reset`, `turn`/`move`/`rock`/`clip`/`get_view`/`set_view`, `alias`, `ramachandran`, `contactmap`, `profiles`, `png`, and `help <command>`.
+- **3D Viewport Context Menu:** Compact Dark Espresso right-click menu (preserving right-click-drag zoom) for `Orient (Visible)`, `Zoom (Visible)`, `Reset View`, `Show All` / `Hide All`, `Background` (`Black` / `Espresso` / `White`), `Save PNG (High-Res)`, `Delete All`, and `Reinitialize`.
 - **Script Execution (`.pml` / `.py` / `.tcl`):** Run `.pml` macros (`@macro.pml`), execute Python analysis scripts (`run script.py`) with `gemmi`, `numpy`, `Biopython`, `EUMBRA_ACTIVE_PATH`, `EUMBRA_SESSIONS`, and `active_structure` pre-injected, or dispatch `.tcl` / `.pml` files to external **VMD** / **PyMOL** installations.
 - **Command Reference PDF:** Built-in 3-page A4 manual available from **Help → Command Reference (PDF)...** ([`docs/Eumbra_Command_Reference.pdf`](docs/Eumbra_Command_Reference.pdf)).
 
@@ -52,14 +53,17 @@ Place release screenshots in `docs/screenshots/` to display them here:
 
 ## Quick Start
 
-### Option A: Windows Standalone Release (`Eumbra.exe`)
-1. Download **`Eumbra-v0.2.5-win64.zip`** from **[Eumbra Releases](https://github.com/okanlogan/Eumbra/releases)**.
-2. Extract the archive and run **`Eumbra\Eumbra.exe`**.
-   - Requires Windows 10/11 with Microsoft Edge **WebView2 Runtime** (pre-installed on modern Windows 10/11).
-   - User configuration, installed tools (`bin/`), and temporary workspaces are stored in `%APPDATA%\Eumbra`.
+### Option A: Standalone Cross-Platform Releases (`v0.3.0`)
+1. Download the archive for your OS from **[Eumbra Releases](https://github.com/okanlogan/Eumbra/releases)**:
+   - **Windows (x64):** `Eumbra-v0.3.0-win64.zip` → extract and run **`Eumbra\Eumbra.exe`**
+   - **Linux (x64):** `Eumbra-v0.3.0-linux-x64.tar.gz` → extract and run **`./Eumbra/Eumbra`**
+   - **macOS (Apple Silicon):** `Eumbra-v0.3.0-macos-arm64.zip` → extract and open **`Eumbra.app`**
+2. Runtime notes:
+   - Windows 10/11 uses Microsoft Edge **WebView2 Runtime** (pre-installed on modern Windows).
+   - User configuration, installed tools (`bin/`), and temporary workspaces are stored in `%APPDATA%\Eumbra` (Windows), `~/.local/share/Eumbra` (Linux), or `~/Library/Application Support/Eumbra` (macOS).
 
-### Option B: Run from Source (Windows `start.bat`)
-Double-click **`start.bat`** — it automatically creates `.venv`, installs Python dependencies from `requirements.txt`, builds `frontend/dist`, and launches Eumbra.
+### Option B: Run from Source (Windows `packaging\eumbra.bat`)
+Double-click **`packaging\eumbra.bat`** — it automatically creates `.venv`, installs Python dependencies from `requirements.txt`, builds `frontend/dist`, and launches Eumbra.
 
 ### Option C: Manual Development Setup
 ```powershell
@@ -75,14 +79,14 @@ npm run build
 cd ..
 
 # 3. Launch Eumbra desktop app (add --dev when running Vite dev server on :5173)
-python run_app.py
+python eumbra.py
 ```
 
-### Build Standalone `Eumbra.exe` & Release Archive
+### Build Standalone Binary & Release Archive
 ```powershell
-python build_exe.py
+python packaging/build.py
 ```
-This regenerates `docs/Eumbra_Command_Reference.pdf`, builds `frontend/dist`, runs PyInstaller (`eumbra.spec`), outputs `dist/Eumbra/Eumbra.exe`, and packages `release/Eumbra-v0.2.5-win64.zip`.
+This regenerates `docs/Eumbra_Command_Reference.pdf`, builds `frontend/dist`, runs PyInstaller (`packaging/eumbra.spec`), outputs `dist/Eumbra/`, and packages the OS release archive under `release/` (`Eumbra-v0.3.0-win64.zip`, `Eumbra-v0.3.0-linux-x64.tar.gz`, or `Eumbra-v0.3.0-macos-arm64.zip`).
 
 ---
 
@@ -92,7 +96,7 @@ This regenerates `docs/Eumbra_Command_Reference.pdf`, builds `frontend/dist`, ru
 Eumbra/
 ├── backend/
 │   ├── app.py                  # FastAPI factory, health check & SPA static mount
-│   ├── config.py               # App version (v0.2.5), frozen _MEIPASS & APPDATA paths
+│   ├── config.py               # App version (v0.3.0), frozen _MEIPASS & data paths
 │   ├── api/                    # REST routers: editor, analysis, scripts, batch, viewer, fetch, convert, export, help_docs, tools
 │   ├── core/                   # structure_io, editor, plots, pdf_manual, matcher, analyzer, jobs, export
 │   ├── engines/                # USalign, RMSD, SASA, PyMOL, VMD & external bioinformatics plugins
@@ -100,12 +104,16 @@ Eumbra/
 ├── frontend/                   # React 18 + Vite + TypeScript + Tailwind v4 + 3Dmol.js + Plotly.js
 ├── docs/
 │   ├── Eumbra_Command_Reference.pdf   # 3-page A4 console & syntax reference
-│   └── screenshots/            # Release screenshots placeholder
+│   └── screenshots/            # Release screenshots
+├── packaging/
+│   ├── build.py                # Automated build + release archive packager
+│   ├── eumbra.spec             # PyInstaller onedir specification
+│   └── eumbra.bat              # Windows one-click source launcher
 ├── bin/                        # Optional bundled/local tool binaries (USalign.exe)
-├── run_app.py                  # Multi-window pywebview + FastAPI launcher & --smoke harness
-├── eumbra.spec                 # PyInstaller onedir specification
-├── build_exe.py                # Automated build + release ZIP packager
-├── start.bat                   # Windows one-click source launcher
+├── eumbra.py                   # Multi-window pywebview + FastAPI launcher & --smoke harness
+├── CITATION.cff                # Software citation metadata (CFF 1.2.0)
+├── CHANGELOG.md                # Release history
+├── CONTRIBUTING.md             # Developer setup & contribution guide
 ├── requirements.txt            # Python runtime & packaging dependencies
 └── LICENSE                     # MIT License
 ```
@@ -119,7 +127,7 @@ Eumbra/
 .venv\Scripts\python -m pytest backend/tests -q
 
 # Run headless/desktop GUI multi-window smoke verification
-.venv\Scripts\python run_app.py --smoke
+.venv\Scripts\python eumbra.py --smoke
 
 # Or test the compiled frozen binary directly
 .\dist\Eumbra\Eumbra.exe --smoke

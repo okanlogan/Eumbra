@@ -140,6 +140,7 @@ export default function CommandConsole({
         <input
           ref={inputRef}
           data-testid="console-input"
+          data-console-input="true"
           type="text"
           value={input}
           onChange={(e) => setInput(e.target.value)}

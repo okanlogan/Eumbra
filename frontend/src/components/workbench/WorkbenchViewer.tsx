@@ -1,5 +1,14 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import * as $3Dmol from "3dmol";
+import {
+  computeCameraFitView,
+  computeGeometricCenter,
+  computeOrientQuaternion,
+  easeOutCubic,
+  interpolateView,
+  type Quat4,
+  type View8,
+} from "../../lib/cameraMath";
 import {
   makePymolChainColorFunc,
   makePymolElementColorFunc,
@@ -34,6 +43,7 @@ export interface WorkbenchViewerHandle {
   zoomTo: (spec?: Record<string, any>, sessionId?: string) => void;
   center: (spec?: Record<string, any>, sessionId?: string) => void;
   orient: (sessionId?: string, spec?: Record<string, any>) => void;
+  resetView: () => void;
   turn: (axis: "x" | "y" | "z", degrees: number) => void;
   move: (axis: "x" | "y" | "z", amount: number) => void;
   toggleRock: () => boolean;
@@ -49,7 +59,7 @@ export interface WorkbenchViewerHandle {
     sessionId?: string,
     preferredAtom?: "CA" | "CB"
   ) => { x: number; y: number; z: number; label: string } | null;
-  capturePngDataUrl: () => string | null;
+  capturePngDataUrl: (highRes?: boolean) => string | null;
 }
 
 interface WorkbenchViewerProps {
@@ -76,6 +86,12 @@ interface WorkbenchViewerProps {
   onMeasurePoint: (pt: { x: number; y: number; z: number; label: string }) => void;
   onDropFiles: (files: File[]) => void;
   onWarning: (msg: string) => void;
+  onShowAllObjects?: () => void;
+  onHideAllObjects?: () => void;
+  onChangeBgColor?: (hex: string) => void;
+  onSaveHighResPng?: () => void;
+  onDeleteAll?: () => void;
+  onReinitialize?: () => void;
 }
 
 function plddtColor(atom: any): string {
@@ -192,6 +208,31 @@ function rotateVecByQuat(
 
 const SMALL_MOL_FORMATS = new Set(["sdf", "mol2", "pdbqt", "gro", "xyz"]);
 
+function clearAtomStyleKeys(
+  glModel: any,
+  selSpec: Record<string, any>,
+  repKeys: string[]
+): void {
+  try {
+    const matched = glModel.selectedAtoms(selSpec);
+    for (const atom of matched) {
+      if (atom?.style) {
+        for (const rk of repKeys) {
+          delete atom.style[rk];
+        }
+      }
+    }
+  } catch {
+    // ignore if selectedAtoms fails
+  }
+}
+
+const BG_MENU_CHOICES: Array<{ label: string; hex: string; swatchClass: string }> = [
+  { label: "Black", hex: "#000000", swatchClass: "bg-black" },
+  { label: "Espresso", hex: "#0e0b0a", swatchClass: "bg-[#0e0b0a]" },
+  { label: "White", hex: "#ffffff", swatchClass: "bg-white" },
+];
+
 const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
   function WorkbenchViewer(
     {
@@ -208,16 +249,29 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
       onMeasurePoint,
       onDropFiles,
       onWarning,
+      onShowAllObjects,
+      onHideAllObjects,
+      onChangeBgColor,
+      onSaveHighResPng,
+      onDeleteAll,
+      onReinitialize,
     },
     ref
   ) {
     const containerRef = useRef<HTMLDivElement | null>(null);
     const axisSvgRef = useRef<SVGSVGElement | null>(null);
+    const menuRef = useRef<HTMLDivElement | null>(null);
     const viewerRef = useRef<any>(null);
     const glModelsRef = useRef<Map<string, { glModel: any; version: number }>>(new Map());
     const renderGenRef = useRef(0);
     const rockRafRef = useRef<number | null>(null);
     const rockActiveRef = useRef(false);
+    const animRafRef = useRef<number | null>(null);
+    const slabChangedRef = useRef(false);
+    const rightDownPosRef = useRef<{ x: number; y: number } | null>(null);
+    const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
+    const objectsRef = useRef<WorkbenchObject[]>(objects);
+    objectsRef.current = objects;
     const showAxesRef = useRef(showAxes);
     showAxesRef.current = showAxes;
     const callbacksRef = useRef({ mouseMode, onPickAtom, onMeasurePoint });
@@ -273,6 +327,247 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
       }
     };
 
+    const cancelCameraAnim = () => {
+      if (animRafRef.current !== null) {
+        cancelAnimationFrame(animRafRef.current);
+        animRafRef.current = null;
+      }
+    };
+
+    const readNormalizedView = (viewer: any): View8 => {
+      const raw = viewer?.getView?.();
+      if (!Array.isArray(raw) || raw.length < 8) return [0, 0, 0, 0, 0, 0, 0, 1];
+      return [
+        Number(raw[0] || 0),
+        Number(raw[1] || 0),
+        Number(raw[2] || 0),
+        Number(raw[3] || 0),
+        Number(raw[4] ?? 0),
+        Number(raw[5] ?? 0),
+        Number(raw[6] ?? 0),
+        Number(raw[7] ?? 1),
+      ];
+    };
+
+    const getViewportAspect = (): number => {
+      const el = containerRef.current;
+      if (!el || el.clientHeight <= 0) return 1.35;
+      return Math.max(0.35, el.clientWidth / el.clientHeight);
+    };
+
+    const collectCameraAtoms = (
+      spec?: Record<string, any>,
+      sessionId?: string
+    ): { atoms: Array<{ x: number; y: number; z: number }>; sceneSpan: number } => {
+      const visibleObjs = objectsRef.current.filter((o) => o.visible);
+      const sourceObjs = visibleObjs.length > 0 ? visibleObjs : objectsRef.current;
+
+      let atoms: Array<{ x: number; y: number; z: number }> = [];
+      if (sessionId) {
+        const entry = glModelsRef.current.get(sessionId);
+        if (entry) {
+          atoms = entry.glModel.selectedAtoms(spec || {}) || [];
+        }
+      } else {
+        for (const obj of sourceObjs) {
+          const entry = glModelsRef.current.get(obj.session.session_id);
+          if (!entry) continue;
+          const part = entry.glModel.selectedAtoms(spec || {}) || [];
+          for (let i = 0; i < part.length; i += 1) {
+            atoms.push(part[i]);
+          }
+        }
+      }
+
+      let xmin = Infinity;
+      let xmax = -Infinity;
+      let ymin = Infinity;
+      let ymax = -Infinity;
+      let zmin = Infinity;
+      let zmax = -Infinity;
+      let countAll = 0;
+      for (const obj of sourceObjs) {
+        const entry = glModelsRef.current.get(obj.session.session_id);
+        if (!entry) continue;
+        const allPart = entry.glModel.selectedAtoms({}) || [];
+        for (let i = 0; i < allPart.length; i += 1) {
+          const a = allPart[i];
+          countAll += 1;
+          if (a.x < xmin) xmin = a.x;
+          if (a.x > xmax) xmax = a.x;
+          if (a.y < ymin) ymin = a.y;
+          if (a.y > ymax) ymax = a.y;
+          if (a.z < zmin) zmin = a.z;
+          if (a.z > zmax) zmax = a.z;
+        }
+      }
+      const sceneSpan =
+        countAll > 0 ? Math.max(5, Math.hypot(xmax - xmin, ymax - ymin, zmax - zmin)) : 50;
+      return { atoms, sceneSpan };
+    };
+
+    const animateToView = (
+      targetView: View8,
+      opts: { durationMs?: number; targetSlab?: [number, number] } = {}
+    ) => {
+      const viewer = viewerRef.current;
+      if (!viewer) return;
+      stopRock();
+      cancelCameraAnim();
+
+      const startView = readNormalizedView(viewer);
+      const startSlabObj = viewer.getSlab?.() || { near: -50, far: 50 };
+      const startNear = Number(startSlabObj.near ?? -50);
+      const startFar = Number(startSlabObj.far ?? 50);
+      const look = (viewer as any).lookingAt;
+      const startLook = look
+        ? { x: Number(look.x || 0), y: Number(look.y || 0), z: Number(look.z || 0) }
+        : { x: 0, y: 0, z: 0 };
+      const hasLookOffset =
+        Math.abs(startLook.x) > 1e-4 ||
+        Math.abs(startLook.y) > 1e-4 ||
+        Math.abs(startLook.z) > 1e-4;
+
+      const durationMs = Math.max(1, opts.durationMs ?? 450);
+      const t0 = performance.now();
+
+      const applyFrame = (rawT: number) => {
+        const v = viewerRef.current;
+        if (!v) return;
+        const clampedT = Math.min(1, Math.max(0, rawT));
+        const eased = easeOutCubic(clampedT);
+        const frameView = interpolateView(startView, targetView, eased);
+
+        if (hasLookOffset && (v as any).lookingAt && (v as any).camera?.lookAt) {
+          const curLook = (v as any).lookingAt;
+          curLook.x = startLook.x * (1 - eased);
+          curLook.y = startLook.y * (1 - eased);
+          curLook.z = startLook.z * (1 - eased);
+          (v as any).camera.lookAt(curLook);
+        }
+
+        if (opts.targetSlab && typeof v.setSlab === "function") {
+          const [tNear, tFar] = opts.targetSlab;
+          v.setSlab(
+            startNear + (tNear - startNear) * eased,
+            startFar + (tFar - startFar) * eased
+          );
+        }
+
+        v.setView(frameView);
+      };
+
+      const step = (now: number) => {
+        if (!viewerRef.current) {
+          animRafRef.current = null;
+          return;
+        }
+        const rawT = (now - t0) / durationMs;
+        if (rawT >= 1) {
+          animRafRef.current = null;
+          applyFrame(1);
+          return;
+        }
+        applyFrame(rawT);
+        animRafRef.current = requestAnimationFrame(step);
+      };
+
+      animRafRef.current = requestAnimationFrame(step);
+    };
+
+    const performZoom = (spec?: Record<string, any>, sessionId?: string) => {
+      const viewer = viewerRef.current;
+      if (!viewer) return;
+      const { atoms, sceneSpan } = collectCameraAtoms(spec, sessionId);
+      if (atoms.length === 0) return;
+      const curView = readNormalizedView(viewer);
+      const curQ: Quat4 = [curView[4], curView[5], curView[6], curView[7]];
+      const { view, maxSpan } = computeCameraFitView(atoms, curQ, {
+        fovDeg: Number((viewer as any).fov || 20),
+        cameraZ: Number((viewer as any).CAMERA_Z || 150),
+        aspect: getViewportAspect(),
+      });
+      const span = Math.max(maxSpan, sceneSpan);
+      animateToView(view, {
+        durationMs: 450,
+        targetSlab: slabChangedRef.current ? undefined : [Math.min(-span * 2, -60), Math.max(span * 2, 60)],
+      });
+    };
+
+    const performOrient = (spec?: Record<string, any>, sessionId?: string) => {
+      const viewer = viewerRef.current;
+      if (!viewer) return;
+      const { atoms, sceneSpan } = collectCameraAtoms(spec, sessionId);
+      if (atoms.length === 0) return;
+      const orientQ = computeOrientQuaternion(atoms);
+      const { view, maxSpan } = computeCameraFitView(atoms, orientQ, {
+        fovDeg: Number((viewer as any).fov || 20),
+        cameraZ: Number((viewer as any).CAMERA_Z || 150),
+        aspect: getViewportAspect(),
+      });
+      const span = Math.max(maxSpan, sceneSpan);
+      animateToView(view, {
+        durationMs: 450,
+        targetSlab: [Math.min(-span * 2, -60), Math.max(span * 2, 60)],
+      });
+    };
+
+    const performCenter = (spec?: Record<string, any>, sessionId?: string) => {
+      const viewer = viewerRef.current;
+      if (!viewer) return;
+      const { atoms } = collectCameraAtoms(spec, sessionId);
+      if (atoms.length === 0) return;
+      const [cx, cy, cz] = computeGeometricCenter(atoms);
+      const cur = readNormalizedView(viewer);
+      const targetView: View8 = [-cx, -cy, -cz, cur[3], cur[4], cur[5], cur[6], cur[7]];
+      animateToView(targetView, { durationMs: 450 });
+    };
+
+    const performResetView = () => {
+      const viewer = viewerRef.current;
+      if (!viewer) return;
+      slabChangedRef.current = false;
+      const { atoms, sceneSpan } = collectCameraAtoms();
+      const canonQ: Quat4 = [0, 0, 0, 1];
+      if (atoms.length === 0) {
+        animateToView([0, 0, 0, 0, ...canonQ], {
+          durationMs: 450,
+          targetSlab: [-50, 50],
+        });
+        return;
+      }
+      const { view, maxSpan } = computeCameraFitView(atoms, canonQ, {
+        fovDeg: Number((viewer as any).fov || 20),
+        cameraZ: Number((viewer as any).CAMERA_Z || 150),
+        aspect: getViewportAspect(),
+      });
+      const span = Math.max(maxSpan, sceneSpan);
+      animateToView(view, {
+        durationMs: 450,
+        targetSlab: [Math.min(-span * 2, -60), Math.max(span * 2, 60)],
+      });
+    };
+
+    useEffect(() => {
+      if (!ctxMenu) return;
+      const onDown = (ev: MouseEvent) => {
+        if (menuRef.current && menuRef.current.contains(ev.target as Node)) return;
+        setCtxMenu(null);
+      };
+      const onKey = (ev: KeyboardEvent) => {
+        if (ev.key === "Escape") setCtxMenu(null);
+      };
+      const onResize = () => setCtxMenu(null);
+      window.addEventListener("mousedown", onDown, true);
+      window.addEventListener("keydown", onKey);
+      window.addEventListener("resize", onResize);
+      return () => {
+        window.removeEventListener("mousedown", onDown, true);
+        window.removeEventListener("keydown", onKey);
+        window.removeEventListener("resize", onResize);
+      };
+    }, [ctxMenu]);
+
     useEffect(() => {
       if (!containerRef.current) return;
       try {
@@ -318,6 +613,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
 
       return () => {
         stopRock();
+        cancelCameraAnim();
         ro.disconnect();
         glModelsRef.current.clear();
         viewerRef.current = null;
@@ -355,6 +651,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
       if (!viewer) return;
 
       const gen = ++renderGenRef.current;
+      const wasEmptyScene = glModelsRef.current.size === 0;
       const currentIds = new Set(objects.map((o) => o.session.session_id));
       let addedNewModel = false;
 
@@ -470,6 +767,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
               }
             );
           } else if (isSmallMol || layer.method === "ball_stick") {
+            clearAtomStyleKeys(glModel, selSpec, ["stick", "sphere"]);
             glModel.setStyle(
               selSpec,
               {
@@ -479,6 +777,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
               true
             );
           } else if (layer.method === "stick") {
+            clearAtomStyleKeys(glModel, selSpec, ["stick"]);
             glModel.setStyle(
               selSpec,
               { stick: { radius: 0.18, opacity: layer.opacity, ...colProps } },
@@ -486,6 +785,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
             );
           } else if (layer.method === "cartoon") {
             const useVmdRibbon = activePreset === "vmd" || layer.colorMethod === "ss_vmd";
+            clearAtomStyleKeys(glModel, selSpec, ["cartoon"]);
             glModel.setStyle(
               selSpec,
               {
@@ -500,12 +800,14 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
               true
             );
           } else if (layer.method === "line") {
+            clearAtomStyleKeys(glModel, selSpec, ["line"]);
             glModel.setStyle(
               selSpec,
               { line: { linewidth: 1.5, opacity: layer.opacity, ...colProps } },
               true
             );
           } else if (layer.method === "sphere") {
+            clearAtomStyleKeys(glModel, selSpec, ["sphere"]);
             glModel.setStyle(
               selSpec,
               { sphere: { scale: 1.0, opacity: layer.opacity, ...colProps } },
@@ -665,7 +967,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         });
       }
 
-      if (addedNewModel && objects.length > 0) {
+      if (wasEmptyScene && addedNewModel && objects.length > 0) {
         viewer.zoomTo();
       }
       viewer.render();
@@ -674,43 +976,21 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
 
     useImperativeHandle(ref, () => ({
       zoomTo(spec?: Record<string, any>, sessionId?: string) {
-        const viewer = viewerRef.current;
-        if (!viewer) return;
-        const entry = sessionId ? glModelsRef.current.get(sessionId) : undefined;
-        if (entry) {
-          viewer.zoomTo({ model: entry.glModel, ...(spec || {}) });
-        } else {
-          viewer.zoomTo(spec || {});
-        }
-        viewer.render();
+        performZoom(spec, sessionId);
       },
       center(spec?: Record<string, any>, sessionId?: string) {
-        const viewer = viewerRef.current;
-        if (!viewer) return;
-        const entry = sessionId ? glModelsRef.current.get(sessionId) : undefined;
-        const target = entry ? { model: entry.glModel, ...(spec || {}) } : spec || {};
-        if (typeof viewer.center === "function") {
-          viewer.center(target);
-        } else {
-          viewer.zoomTo(target);
-        }
-        viewer.render();
+        performCenter(spec, sessionId);
       },
       orient(sessionId?: string, spec?: Record<string, any>) {
-        const viewer = viewerRef.current;
-        if (!viewer) return;
-        const entry = sessionId ? glModelsRef.current.get(sessionId) : undefined;
-        if (entry) {
-          viewer.zoomTo({ model: entry.glModel, ...(spec || {}) });
-        } else {
-          viewer.zoomTo(spec || {});
-        }
-        viewer.render();
-        updateGizmoFromView(viewer.getView?.());
+        performOrient(spec, sessionId);
+      },
+      resetView() {
+        performResetView();
       },
       turn(axis: "x" | "y" | "z", degrees: number) {
         const viewer = viewerRef.current;
         if (!viewer) return;
+        cancelCameraAnim();
         viewer.rotate(degrees, axis);
         viewer.render();
         updateGizmoFromView(viewer.getView?.());
@@ -718,6 +998,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
       move(axis: "x" | "y" | "z", amount: number) {
         const viewer = viewerRef.current;
         if (!viewer) return;
+        cancelCameraAnim();
         if (axis === "z") {
           const v = viewer.getView?.();
           if (Array.isArray(v) && v.length >= 8) {
@@ -738,6 +1019,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         }
         const viewer = viewerRef.current;
         if (!viewer) return false;
+        cancelCameraAnim();
         rockActiveRef.current = true;
         let lastTs = performance.now();
         let phase = 0;
@@ -762,6 +1044,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
       clip(mode: "slab" | "near" | "far", value: number) {
         const viewer = viewerRef.current;
         if (!viewer) return;
+        slabChangedRef.current = true;
         const cur = viewer.getSlab?.() || { near: -100, far: 100 };
         if (mode === "slab") {
           const half = Math.max(2, Math.abs(value) / 2);
@@ -782,6 +1065,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
       setView(vals: number[]) {
         const viewer = viewerRef.current;
         if (!viewer || typeof viewer.setView !== "function") return;
+        cancelCameraAnim();
         viewer.setView(vals);
         viewer.render();
         updateGizmoFromView(viewer.getView?.());
@@ -848,9 +1132,31 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
           label: `${chosen.chain || ""}:${chosen.resn || ""}${chosen.resi || ""}.${chosen.atom || ""}`,
         };
       },
-      capturePngDataUrl(): string | null {
+      capturePngDataUrl(highRes = false): string | null {
         const viewer = viewerRef.current;
         if (!viewer) return null;
+        if (highRes && containerRef.current) {
+          const cw = containerRef.current.clientWidth;
+          const ch = containerRef.current.clientHeight;
+          const renderer = (viewer as any)?.renderer || (viewer as any)?.glrenderer;
+          if (cw > 0 && ch > 0 && renderer && typeof renderer.setSize === "function") {
+            try {
+              renderer.setSize(cw * 2, ch * 2, false);
+              viewer.render();
+              const uri = typeof viewer.pngURI === "function" ? viewer.pngURI() : null;
+              return uri;
+            } catch {
+              // fallback below
+            } finally {
+              try {
+                viewer.resize();
+                viewer.render();
+              } catch {
+                // ignore restore error
+              }
+            }
+          }
+        }
         viewer.render();
         return typeof viewer.pngURI === "function" ? viewer.pngURI() : null;
       },
@@ -859,6 +1165,29 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
     return (
       <div
         data-testid="workbench-canvas"
+        onMouseDownCapture={(e) => {
+          cancelCameraAnim();
+          if (e.button === 2) {
+            rightDownPosRef.current = { x: e.clientX, y: e.clientY };
+          } else if (ctxMenu && menuRef.current && !menuRef.current.contains(e.target as Node)) {
+            setCtxMenu(null);
+          }
+        }}
+        onWheelCapture={() => cancelCameraAnim()}
+        onTouchStartCapture={() => cancelCameraAnim()}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const down = rightDownPosRef.current;
+          rightDownPosRef.current = null;
+          const dist = down ? Math.hypot(e.clientX - down.x, e.clientY - down.y) : 0;
+          if (dist >= 5) return;
+          const menuW = 212;
+          const menuH = 296;
+          const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
+          const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
+          setCtxMenu({ x, y });
+        }}
         onDragOver={(e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -958,6 +1287,136 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
                 <span className="text-[#d9a06c]">Open File</span>, or fetch by PDB / UniProt ID.
               </div>
             </div>
+          </div>
+        )}
+        {ctxMenu && (
+          <div
+            ref={menuRef}
+            data-testid="viewport-context-menu"
+            style={{ left: ctxMenu.x, top: ctxMenu.y }}
+            onContextMenu={(e) => e.preventDefault()}
+            className="fixed z-50 min-w-[208px] select-none border border-[#4a3b31] bg-[#201a16] py-1 text-[11px] text-[#f2eae4] shadow-2xl"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                performOrient();
+                setCtxMenu(null);
+              }}
+              className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-[#2b231e]"
+            >
+              <span>Orient (Visible)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                performZoom();
+                setCtxMenu(null);
+              }}
+              className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-[#2b231e]"
+            >
+              <span>Zoom (Visible)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                performResetView();
+                setCtxMenu(null);
+              }}
+              className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-[#2b231e]"
+            >
+              <span>Reset View</span>
+            </button>
+
+            <div className="my-1 border-t border-[#362b24]" />
+
+            <button
+              type="button"
+              onClick={() => {
+                onShowAllObjects?.();
+                setCtxMenu(null);
+              }}
+              className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-[#2b231e]"
+            >
+              <span>Show All</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onHideAllObjects?.();
+                setCtxMenu(null);
+              }}
+              className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-[#2b231e]"
+            >
+              <span>Hide All</span>
+            </button>
+
+            <div className="px-3 py-1.5">
+              <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-[#7c6d62]">
+                Background
+              </div>
+              <div className="flex items-center gap-1">
+                {BG_MENU_CHOICES.map((bg) => {
+                  const active = bgColor.trim().toLowerCase() === bg.hex;
+                  return (
+                    <button
+                      key={bg.hex}
+                      type="button"
+                      onClick={() => {
+                        onChangeBgColor?.(bg.hex);
+                        setCtxMenu(null);
+                      }}
+                      className={`flex flex-1 items-center justify-center gap-1 border px-1.5 py-0.5 text-[10px] transition ${
+                        active
+                          ? "border-[#c68b59] bg-[#2b231e] text-[#f2eae4]"
+                          : "border-[#362b24] bg-[#161210] text-[#b0a195] hover:border-[#4a3b31] hover:text-[#f2eae4]"
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-2 w-2 border border-[#4a3b31] ${bg.swatchClass}`}
+                      />
+                      <span>{bg.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="my-1 border-t border-[#362b24]" />
+
+            <button
+              type="button"
+              onClick={() => {
+                setCtxMenu(null);
+                onSaveHighResPng?.();
+              }}
+              className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-[#2b231e]"
+            >
+              <span>Save PNG (High-Res)</span>
+            </button>
+
+            <div className="my-1 border-t border-[#362b24]" />
+
+            <button
+              type="button"
+              onClick={() => {
+                setCtxMenu(null);
+                onDeleteAll?.();
+              }}
+              className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[#e06c58] hover:bg-[#2f1814]"
+            >
+              <span>Delete All</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCtxMenu(null);
+                onReinitialize?.();
+              }}
+              className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[#e06c58] hover:bg-[#2f1814]"
+            >
+              <span>Reinitialize</span>
+            </button>
           </div>
         )}
       </div>

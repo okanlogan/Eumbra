@@ -291,6 +291,25 @@ export function parseSelectionExpr(
       return { elem: elems.length === 1 ? elems[0] : elems };
     }
 
+    // PyMOL slash shorthand: /A, //A, /A/10-20, /A/10-20/CA
+    const slashMatch = /^\/{1,3}([A-Za-z0-9*]{1,4})(?:\/([0-9+\-,*]+))?(?:\/([A-Za-z0-9+,*]+))?$/.exec(
+      tok
+    );
+    if (slashMatch) {
+      const spec: Record<string, any> = {};
+      if (slashMatch[1] && slashMatch[1] !== "*") {
+        spec.chain = slashMatch[1];
+      }
+      if (slashMatch[2] && slashMatch[2] !== "*") {
+        spec.resi = expandResiSpec([slashMatch[2]]);
+      }
+      if (slashMatch[3] && slashMatch[3] !== "*") {
+        const names = splitListArg(slashMatch[3]).map((s) => s.toUpperCase());
+        spec.atom = names.length === 1 ? names[0] : names;
+      }
+      return spec;
+    }
+
     // Named selection lookup (case-insensitive)
     const keyLower = tok.toLowerCase();
     const matchKey = Object.keys(ctx.namedSelections).find((k) => k.toLowerCase() === keyLower);
@@ -298,7 +317,9 @@ export function parseSelectionExpr(
       return residuesToSpec(ctx.namedSelections[matchKey].residues);
     }
 
-    throw new SelectionParseError(`Unknown selection term: '${tok}'`);
+    throw new SelectionParseError(
+      `Unknown selection term '${tok}'. Valid selectors: all, protein, hetatm, water, backbone, sidechain, chain <ID>, resi <range>, resn <name>, name <atom>, elem <sym>, within <d> of <sel>.`
+    );
   };
 
   const result = parseOr();
@@ -306,6 +327,117 @@ export function parseSelectionExpr(
     throw new SelectionParseError(`Unexpected trailing token: '${tokens[pos]}'`);
   }
   return result;
+}
+
+export function validateSelectionExpr(
+  expr: string,
+  ctx: SelectionContext = { namedSelections: {} }
+): { ok: true; spec: Record<string, any> } | { ok: false; error: string } {
+  try {
+    const spec = parseSelectionExpr(expr, ctx);
+    return { ok: true, spec };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "Invalid selection expression",
+    };
+  }
+}
+
+function stripOuterBalancedParens(raw: string): string {
+  let s = raw.trim();
+  while (s.startsWith("(") && s.endsWith(")")) {
+    let depth = 0;
+    let balanced = true;
+    for (let i = 0; i < s.length; i += 1) {
+      if (s[i] === "(") depth += 1;
+      else if (s[i] === ")") depth -= 1;
+      if (depth === 0 && i < s.length - 1) {
+        balanced = false;
+        break;
+      }
+    }
+    if (!balanced) break;
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+/**
+ * If an expression strictly selects a single chain ID (e.g. `chain A`, `(chain B)`, `/A`, `//C`),
+ * return that chain ID; otherwise return null.
+ */
+export function extractSingleChainTarget(expr: string): string | null {
+  const s = stripOuterBalancedParens(expr);
+  if (!s) return null;
+  const kwMatch = /^chains?\s+([A-Za-z0-9]{1,4})$/i.exec(s);
+  if (kwMatch) return kwMatch[1];
+  const slashMatch = /^\/{1,3}([A-Za-z0-9]{1,4})$/.exec(s);
+  if (slashMatch) return slashMatch[1];
+  return null;
+}
+
+/**
+ * Resolve object-prefixed expressions (`2I0F`, `2I0F and chain A`, `2I0F/A`, `/2I0F//B/10-20`)
+ * to the matching loaded session ID and inner selection expression.
+ */
+export function resolveObjectPrefixExpr(
+  rawExpr: string,
+  objects: Array<{ sessionId: string; name: string }>,
+  activeSessionId?: string
+): { targetSid: string | undefined; innerExpr: string; objName?: string } {
+  const trimmed = stripOuterBalancedParens(rawExpr);
+  if (!trimmed || trimmed.toLowerCase() === "all" || trimmed === "*") {
+    return { targetSid: activeSessionId, innerExpr: "all" };
+  }
+
+  const sorted = [...objects].sort((a, b) => b.name.length - a.name.length);
+  const lowTrimmed = trimmed.toLowerCase();
+
+  const exactObj = sorted.find((o) => o.name.toLowerCase() === lowTrimmed);
+  if (exactObj) {
+    return {
+      targetSid: exactObj.sessionId,
+      innerExpr: "all",
+      objName: exactObj.name,
+    };
+  }
+
+  const andMatch = /^\(?([^\s()]+)\)?\s+and\s+(.+)$/i.exec(trimmed);
+  if (andMatch) {
+    const objNameCand = andMatch[1].toLowerCase();
+    const prefixObj = sorted.find((o) => o.name.toLowerCase() === objNameCand);
+    if (prefixObj) {
+      return {
+        targetSid: prefixObj.sessionId,
+        innerExpr: andMatch[2].trim(),
+        objName: prefixObj.name,
+      };
+    }
+  }
+
+  const slashMatch = /^\/?([^/\s()]+)\/+([^\s]+?)(?:\s+and\s+(.+))?$/i.exec(trimmed);
+  if (slashMatch) {
+    const objNameCand = slashMatch[1].toLowerCase();
+    const slashObj = sorted.find((o) => o.name.toLowerCase() === objNameCand);
+    if (slashObj) {
+      const segs = slashMatch[2].split("/").filter(Boolean);
+      const clauses: string[] = [];
+      if (segs[0] && segs[0] !== "*") clauses.push(`chain ${segs[0]}`);
+      if (segs[1] && segs[1] !== "*") clauses.push(`resi ${segs[1]}`);
+      if (segs[2] && segs[2] !== "*") clauses.push(`name ${segs[2]}`);
+      if (slashMatch[3] && slashMatch[3].trim()) {
+        clauses.push(`(${slashMatch[3].trim()})`);
+      }
+      return {
+        targetSid: slashObj.sessionId,
+        innerExpr: clauses.length > 0 ? clauses.join(" and ") : "all",
+        objName: slashObj.name,
+      };
+    }
+  }
+
+  return { targetSid: activeSessionId, innerExpr: trimmed };
 }
 
 export function extractResidueKeysFromAtoms(atoms: any[]): ResidueKey[] {

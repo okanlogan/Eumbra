@@ -16,6 +16,7 @@ export const CONSOLE_COMMAND_NAMES: string[] = [
   "cls",
   "cnc",
   "color",
+  "colour",
   "contactmap",
   "count_atoms",
   "count_residues",
@@ -46,6 +47,7 @@ export const CONSOLE_COMMAND_NAMES: string[] = [
   "pymol_run",
   "ramachandran",
   "redo",
+  "reinitialize",
   "remove",
   "reset",
   "rms",
@@ -58,6 +60,7 @@ export const CONSOLE_COMMAND_NAMES: string[] = [
   "set_view",
   "show",
   "source",
+  "split_chains",
   "turn",
   "undo",
   "unlabel",
@@ -204,6 +207,14 @@ function buildCandidates(cmdRaw: string, hasCommaBefore: boolean, ctx: Autocompl
 
   if (cmd === "align" || cmd === "fit" || cmd === "rms" || cmd === "rms_cur") {
     return dedupPreserve(ctx.objectNames);
+  }
+
+  if (cmd === "split_chains" || cmd === "splitchains") {
+    return dedupPreserve(ctx.objectNames);
+  }
+
+  if (cmd === "delete" || cmd === "del") {
+    return dedupPreserve(["all", ...baseDynamic]);
   }
 
   if (cmd === "label") {

@@ -14,15 +14,24 @@ export type ParsedCommand =
   | { type: "remove_op"; op: "remove_solvent" | "remove_hydrogens" | "remove_ligands" }
   | { type: "remove_sel"; expr: string }
   | { type: "select"; name: string; expr: string }
+  | { type: "create"; name: string; expr: string }
   | { type: "extract"; name: string; expr: string }
+  | { type: "split_chains"; target?: string }
   | { type: "show"; rep: RepMethod | "waters" | "ligands"; expr: string }
   | { type: "hide"; rep: RepMethod | "waters" | "ligands"; expr: string }
   | { type: "as"; rep: RepMethod | "waters" | "ligands"; expr: string }
-  | { type: "color"; colorMethod: ColorMethod; solidColor?: string; expr: string }
+  | {
+      type: "color";
+      colorMethod: ColorMethod;
+      solidColor?: string;
+      expr: string;
+      autoChainHighlight?: boolean;
+    }
   | { type: "set_color"; name: string; rgb: [number, number, number] | string }
   | { type: "enable"; target: string }
   | { type: "disable"; target: string }
   | { type: "delete"; target: string }
+  | { type: "reinitialize" }
   | { type: "label"; expr: string; prop: CustomLabelProp }
   | { type: "unlabel"; expr?: string }
   | { type: "count_atoms"; expr?: string }
@@ -59,10 +68,11 @@ export const COMMAND_HELP_LINES = [
   "Eumbra Command Console — Supported Commands (Tab to autocomplete, 'help <cmd>' for details):",
   "  load <path> | fetch <pdb/uniprot> | save [path] | png [file] | docs",
   "  align / fit [mobile, target] | rms / rms_cur [obj1, obj2]",
-  "  select [name,] <expr> | create / extract <new_name>, <sel> | delete <obj|sel>",
+  "  select [name,] <expr> | create / extract <new>, <sel> | split_chains [obj] | delete <obj|sel|all> | reinitialize",
   "  show | hide | as <cartoon|sticks|surface|spheres|lines|ball_stick> [, <sel>]",
-  "  color <scheme|color> [, <target>] | set_color <name>, [r,g,b] | util.cbc | util.cnc",
+  "  color <scheme|color> [, <obj|obj and sel|obj/chain>] | set_color <name>, [r,g,b] | util.cbc | util.cnc",
   "  label <sel> [, <resn|resi|chain|name>] | unlabel | remove solvent|hydrogens|hetatm|<sel>",
+  "  orient [sel] | zoom [sel] | center [sel] | reset | undo | redo",
   "  turn / move <x|y|z>, <val> | rock | clip <slab|near|far>, <val> | get_view | set_view <arr>",
   "  dist [name,] <s1>, <s2> | measure sasa [sel] | count_atoms [sel] | count_residues [sel]",
   "  preset <cartoon|secstruct|surface|atoms|sticks|publication> | bg_color <color>",
@@ -77,6 +87,30 @@ export const COMMAND_TOPIC_HELP: Record<string, string[]> = {
   fit: ["Usage: fit [<mobile>, <target>]", "  Example: fit fold_2i0f_af_model_0, 2I0F"],
   rms: ["Usage: rms [<obj1>, <obj2>]", "  Computes optimal aligned CA RMSD without altering object coordinates."],
   rms_cur: ["Usage: rms_cur [<obj1>, <obj2>]", "  Computes current (in-place, unaligned) CA RMSD between two objects."],
+  orient: [
+    "Usage: orient [<obj | sel>]",
+    "  Aligns principal axes of visible/selected atoms via PCA (longest horizontal, 2nd vertical) with smooth tween.",
+  ],
+  zoom: [
+    "Usage: zoom [<obj | sel>]",
+    "  Preserves camera orientation and smoothly zooms to fit visible or selected atoms.",
+  ],
+  center: [
+    "Usage: center [<obj | sel>]",
+    "  Smoothly pans camera target to geometric center of visible/selected atoms without changing rotation or zoom.",
+  ],
+  reset: [
+    "Usage: reset",
+    "  Smoothly SLERPs camera back to the canonical front view framed to visible molecules.",
+  ],
+  undo: [
+    "Usage: undo",
+    "  Step backward through up to 50 unified workbench states (edits, representations, coloring, scenes).",
+  ],
+  redo: [
+    "Usage: redo",
+    "  Step forward through undone workbench states.",
+  ],
   turn: ["Usage: turn <x|y|z>, <degrees>", "  Rotate camera around screen axis. Example: turn y, 45"],
   move: ["Usage: move <x|y|z>, <amount>", "  Translate camera view. Example: move x, 10   |   move z, 25"],
   rock: ["Usage: rock", "  Toggle gentle continuous 3D rotation rock on/off."],
@@ -86,9 +120,16 @@ export const COMMAND_TOPIC_HELP: Record<string, string[]> = {
   set_color: ["Usage: set_color <name>, [r, g, b]", "  Define runtime color usable in 'color'. Supports 0-1 floats or 0-255 ints. Example: set_color bronze, [0.78, 0.55, 0.35]"],
   dist: ["Usage: dist [<name>,] <sel1>, <sel2>", "  Draw dashed Angstrom distance measurement. Example: dist d1, chain A and resi 10, chain B and resi 5"],
   distance: ["Usage: distance [<name>,] <sel1>, <sel2>", "  Alias for 'dist'."],
-  create: ["Usage: create <new_name>, <sel>", "  Copy matching residues into a new editable object. Example: create chainA, chain A"],
+  create: ["Usage: create <new_name>, <sel>", "  Copy matching residues into a new editable object. Example: create chainA, 2I0F and chain A"],
   extract: ["Usage: extract <new_name>, <sel>", "  Extract matching residues into a new editable object. Example: extract domA, resi 1-90"],
-  color: ["Usage: color <scheme|color_name|hex> [, <obj|sel>]", "  Schemes: chain, element, ss, ss_5state, bfactor, plddt, rainbow. Example: color ss_5state   |   color marine, 2I0F"],
+  split_chains: ["Usage: split_chains [obj]", "  Split every chain of an object into separate <obj>_chain_<X> objects. Example: split_chains 2I0F"],
+  delete: ["Usage: delete <all | * | object_name | selection_name>", "  Close an object, delete a named selection, or remove everything with 'delete all'."],
+  reinitialize: ["Usage: reinitialize", "  Remove all loaded objects, reset camera/view/background, and clear the console log."],
+  color: [
+    "Usage: color <scheme|color_name|hex> [, <obj|sel>]",
+    "  Schemes: chain, element, ss, ss_5state, bfactor, plddt, rainbow. Alias: colour.",
+    "  Targeting a single chain (e.g. 'color salmon, chain A', 'color blue, 2I0F and chain B', or 'colour chain A') creates/reuses <obj>_chain_<X>.",
+  ],
   preset: ["Usage: preset <cartoon|secstruct|surface|atoms|sticks|publication>", "  Apply 1-click visual preset. Example: preset secstruct"],
   alias: ["Usage: alias <shortcut>, <command>", "  Define console shortcut (or run bare 'alias' to list shortcuts). Example: alias cbc, util.cbc"],
   run: ["Usage: run <script.pml | script.py>", "  Execute .pml macro line-by-line or run .py script in Eumbra's Python environment."],
@@ -184,6 +225,10 @@ export function parseCommand(rawInput: string): ParsedCommand {
     throw new Error("Usage: mol list");
   }
   if (cmd === "reset") return { type: "reset" };
+  if (cmd === "reinitialize" || cmd === "reinit") return { type: "reinitialize" };
+  if (cmd === "split_chains" || cmd === "splitchains") {
+    return { type: "split_chains", target: rest ? rest.trim() : undefined };
+  }
   if (cmd === "undo") return { type: "undo" };
   if (cmd === "redo") return { type: "redo" };
   if (cmd === "rock") return { type: "rock" };
@@ -351,17 +396,18 @@ export function parseCommand(rawInput: string): ParsedCommand {
   }
 
   if (cmd === "extract" || cmd === "create") {
+    const opType: "create" | "extract" = cmd === "create" ? "create" : "extract";
     if (!rest) throw new Error(`Usage: ${cmd} <new_name>, <selection>`);
     const commaIdx = rest.indexOf(",");
     if (commaIdx !== -1) {
       const name = rest.slice(0, commaIdx).trim();
       const expr = rest.slice(commaIdx + 1).trim();
       if (!name || !expr) throw new Error(`Usage: ${cmd} <new_name>, <selection>`);
-      return { type: "extract", name, expr };
+      return { type: opType, name, expr };
     }
     const sub = rest.split(/\s+/);
     if (sub.length < 2) throw new Error(`Usage: ${cmd} <new_name>, <selection>`);
-    return { type: "extract", name: sub[0], expr: sub.slice(1).join(" ") };
+    return { type: opType, name: sub[0], expr: sub.slice(1).join(" ") };
   }
 
   if (cmd === "show" || cmd === "hide" || cmd === "as" || cmd === "show_as") {
@@ -399,6 +445,30 @@ export function parseCommand(rawInput: string): ParsedCommand {
     if (!rest) {
       throw new Error("Usage: color <chain|element|ss|ss_5state|bfactor|plddt|rainbow|color> [, <sel>]");
     }
+    const KNOWN_SCHEMES = new Set([
+      "chain",
+      "chains",
+      "cbc",
+      "element",
+      "elem",
+      "chonps",
+      "atomic",
+      "jmol",
+      "ss",
+      "secstruct",
+      "ss_5state",
+      "secstruct5",
+      "5state",
+      "ss_vmd",
+      "vmd_ss",
+      "vmd",
+      "bfactor",
+      "b",
+      "plddt",
+      "rainbow",
+      "spectrum",
+      "chainbow",
+    ]);
     const commaIdx = rest.indexOf(",");
     let colTok = "";
     let expr = "all";
@@ -408,6 +478,15 @@ export function parseCommand(rawInput: string): ParsedCommand {
     } else {
       const sub = rest.split(/\s+/);
       colTok = sub[0].toLowerCase();
+      if (
+        /^chains?\s+[A-Za-z0-9]{1,4}$/i.test(rest) ||
+        (!KNOWN_SCHEMES.has(colTok) &&
+          !resolvePymolColor(colTok) &&
+          (/\bchains?\s+[A-Za-z0-9]{1,4}$/i.test(rest) ||
+            /^\/?[^/\s]+\/+[A-Za-z0-9]{1,4}$/.test(rest)))
+      ) {
+        return { type: "color", colorMethod: "solid", expr: rest, autoChainHighlight: true };
+      }
       expr = sub.slice(1).join(" ").trim() || "all";
     }
     if (colTok === "chain" || colTok === "chains" || colTok === "cbc") {
@@ -450,7 +529,7 @@ export function parseCommand(rawInput: string): ParsedCommand {
   }
 
   if (cmd === "delete" || cmd === "del") {
-    if (!rest) throw new Error("Usage: delete <object_name | selection_name>");
+    if (!rest) throw new Error("Usage: delete <all | object_name | selection_name>");
     return { type: "delete", target: rest };
   }
 

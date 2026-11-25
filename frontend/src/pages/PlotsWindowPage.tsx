@@ -78,6 +78,10 @@ export default function PlotsWindowPage() {
         });
         setSessionVersion((v) => v + 1);
         void refreshSessions(msg.sid);
+      } else if (msg.type === "clear-all") {
+        setSessions([]);
+        setSessionId("");
+        setSessionVersion((v) => v + 1);
       }
     });
   }, [refreshSessions]);
