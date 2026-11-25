@@ -42,12 +42,15 @@ Repository: **https://github.com/okanlogan/Eumbra**
 
 ## Screenshots
 
-Place release screenshots in `docs/screenshots/` to display them here:
+![Eumbra — Fovea 3D Workbench](docs/screenshots/fovea_workbench.png)
 
-| Fovea 3D Workbench | Fovea Plots Window (2D / 3D Ramachandran & Profiles) |
-|---|---|
-| `docs/screenshots/workbench.png` | `docs/screenshots/plots_window.png` |
+| 2D Ramachandran | 3D Ramachandran Density |
+| :---: | :---: |
+| ![2D Ramachandran](docs/screenshots/ramachandran_2d.png) | ![3D Ramachandran](docs/screenshots/ramachandran_3d.png) |
 
+| Contact Map (Distance Matrix) | Residue Profiles (B-Factor & SASA) |
+| :---: | :---: |
+| ![Contact Map](docs/screenshots/contact_map.png) | ![Residue Profiles](docs/screenshots/residue_profiles.png) |
 ---
 
 ## Quick Start
