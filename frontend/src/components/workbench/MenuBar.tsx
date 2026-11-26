@@ -1,8 +1,9 @@
 import Dropdown, { type DropdownItem } from "./Dropdown";
-import type { PlotTabKind } from "../../types/api";
+import type { PlotTabKind, RecentSessionEntry } from "../../types/api";
 
 interface MenuBarProps {
   hasActive: boolean;
+  hasObjects: boolean;
   editable: boolean;
   canUndo: boolean;
   canRedo: boolean;
@@ -10,10 +11,17 @@ interface MenuBarProps {
   redoLabel?: string;
   hasSelection: boolean;
   showSeq: boolean;
+  sequenceMode?: "residues" | "chains";
+  onSetSequenceMode?: (mode: "residues" | "chains") => void;
   showConsole: boolean;
   showAxes: boolean;
   bgDark: boolean;
+  recentSessions: RecentSessionEntry[];
   onOpenFile: () => void;
+  onOpenSession: () => void;
+  onOpenRecentSession: (path: string) => void;
+  onSaveSession: () => void;
+  onSaveSessionAs: () => void;
   onRunScript: () => void;
   onSaveAs: (fmt?: "pdb" | "cif") => void;
   onCloseActive: () => void;
@@ -45,6 +53,7 @@ interface MenuBarProps {
 export default function MenuBar(props: MenuBarProps) {
   const {
     hasActive,
+    hasObjects,
     editable,
     canUndo,
     canRedo,
@@ -53,18 +62,41 @@ export default function MenuBar(props: MenuBarProps) {
     showConsole,
     showAxes,
     bgDark,
+    recentSessions,
   } = props;
 
   const menuBtnCls =
     "px-2.5 py-1 text-[12px] font-medium text-[#b0a195] hover:bg-[#2b231e] hover:text-[#f2eae4]";
 
+  const recentChildren: DropdownItem[] =
+    recentSessions.length > 0
+      ? recentSessions.map((entry) => ({
+          id: entry.path,
+          label: entry.exists ? entry.name : `${entry.name} (missing)`,
+          disabled: !entry.exists,
+          onClick: () => props.onOpenRecentSession(entry.path),
+        }))
+      : [{ label: "No recent sessions", disabled: true }];
+
   const fileItems: DropdownItem[] = [
     { label: "Open Structure...", shortcut: "Ctrl+O", onClick: props.onOpenFile },
-    { label: "Run Script (.pml / .py / .tcl)...", onClick: props.onRunScript },
+    { label: "Open Session (.eumbra)...", onClick: props.onOpenSession },
+    { label: "Recent Sessions", children: recentChildren },
+    {
+      label: "Save Session",
+      shortcut: "Ctrl+S",
+      disabled: !hasObjects,
+      onClick: props.onSaveSession,
+    },
+    {
+      label: "Save Session As...",
+      shortcut: "Ctrl+Shift+S",
+      disabled: !hasObjects,
+      onClick: props.onSaveSessionAs,
+    },
     { divider: true },
     {
       label: "Save Structure As...",
-      shortcut: "Ctrl+S",
       disabled: !hasActive,
       onClick: () => props.onSaveAs(),
     },
@@ -79,10 +111,12 @@ export default function MenuBar(props: MenuBarProps) {
       onClick: () => props.onSaveAs("pdb"),
     },
     {
-      label: "Crop Selection to New Object",
+      label: "Copy Selection to New Object",
       disabled: !hasActive || !editable || !hasSelection,
       onClick: props.onCropSelected,
     },
+    { divider: true },
+    { label: "Run Script (.pml / .py / .tcl)...", onClick: props.onRunScript },
     { divider: true },
     { label: "Close Active Object", disabled: !hasActive, danger: true, onClick: props.onCloseActive },
   ];
@@ -179,6 +213,17 @@ export default function MenuBar(props: MenuBarProps) {
       label: showSeq ? "Hide Sequence Strip (SEQ)" : "Show Sequence Strip (SEQ)",
       onClick: props.onToggleSeq,
     },
+    {
+      label: `${props.sequenceMode !== "chains" ? "✓ " : "   "}Sequence Mode → Residue Codes`,
+      disabled: !props.onSetSequenceMode,
+      onClick: () => props.onSetSequenceMode?.("residues"),
+    },
+    {
+      label: `${props.sequenceMode === "chains" ? "✓ " : "   "}Sequence Mode → Chain Identifiers`,
+      disabled: !props.onSetSequenceMode,
+      onClick: () => props.onSetSequenceMode?.("chains"),
+    },
+    { divider: true },
     {
       label: showConsole ? "Hide Command Console" : "Show Command Console",
       onClick: props.onToggleConsole,

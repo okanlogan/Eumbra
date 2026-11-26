@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.3.1"
 
 TOOL_IDS = (
     "usalign",
@@ -124,6 +124,7 @@ class AppConfig:
     use_pymol_rmsd: bool = False
     use_vmd_sasa: bool = False
     worker_count: int = 0  # 0 means auto: max(1, cpu_count - 1)
+    recent_sessions: list[str] = field(default_factory=list)
 
     def resolved_worker_count(self) -> int:
         if self.worker_count and self.worker_count > 0:
@@ -153,11 +154,21 @@ def load_config() -> AppConfig:
                 if k in merged_paths and isinstance(v, str):
                     merged_paths[k] = v
 
+        raw_recent = raw.get("recent_sessions")
+        recent_list: list[str] = []
+        if isinstance(raw_recent, list):
+            for entry in raw_recent:
+                if isinstance(entry, str) and entry.strip():
+                    recent_list.append(entry.strip())
+                    if len(recent_list) >= 5:
+                        break
+
         return AppConfig(
             tool_paths=merged_paths,
             use_pymol_rmsd=bool(raw.get("use_pymol_rmsd", False)),
             use_vmd_sasa=bool(raw.get("use_vmd_sasa", False)),
             worker_count=int(raw.get("worker_count", 0) or 0),
+            recent_sessions=recent_list,
         )
 
 
@@ -196,3 +207,31 @@ def update_config(
         if worker_count is not None:
             cfg.worker_count = max(0, int(worker_count))
         return save_config(cfg)
+
+
+def get_recent_sessions() -> list[dict[str, Any]]:
+    """Return up to 5 recent .eumbra session entries with existence metadata."""
+    with _CONFIG_LOCK:
+        cfg = load_config()
+        out: list[dict[str, Any]] = []
+        for raw_p in cfg.recent_sessions[:5]:
+            p = Path(raw_p)
+            out.append({"path": str(p), "name": p.name, "exists": p.is_file()})
+        return out
+
+
+def record_recent_session(session_path: Path | str) -> list[dict[str, Any]]:
+    """Prepend a session file path to recent_sessions (max 5) and persist config.json."""
+    resolved = str(Path(session_path).expanduser().resolve())
+    norm_target = os.path.normcase(resolved)
+    with _CONFIG_LOCK:
+        cfg = load_config()
+        deduped = [resolved]
+        for item in cfg.recent_sessions:
+            if os.path.normcase(str(Path(item))) != norm_target:
+                deduped.append(item)
+            if len(deduped) >= 5:
+                break
+        cfg.recent_sessions = deduped
+        save_config(cfg)
+        return get_recent_sessions()

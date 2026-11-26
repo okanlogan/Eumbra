@@ -248,3 +248,20 @@ export function diffSessionsForBackendSync(
     };
   });
 }
+
+/**
+ * Objects restored by undo/redo whose coordinates differ from the live ones must get a version the
+ * viewer has never seen for that session, or it keeps the stale 3D model (the snapshot's version can
+ * equal the live one: align bumps v -> v+1 while the undo snapshot still holds v).
+ */
+export function bumpRestoredVersions(
+  restored: WorkbenchObject[],
+  live: WorkbenchObject[]
+): WorkbenchObject[] {
+  const liveById = new Map(live.map((o) => [o.session.session_id, o]));
+  return restored.map((o) => {
+    const prev = liveById.get(o.session.session_id);
+    const dataChanged = prev === undefined || prev.session.data !== o.session.data;
+    return dataChanged ? { ...o, version: Math.max(o.version, prev?.version ?? 0) + 1 } : o;
+  });
+}

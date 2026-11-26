@@ -12,6 +12,7 @@ from ..engines.usalign import USALIGN_ENGINE
 from .jobs import ChainResult, PairResult
 from .matcher import StructurePair
 from .structure_io import load_structure
+from .topology import compute_subunit_topology
 
 
 def analyze_structure_pair(
@@ -32,6 +33,14 @@ def analyze_structure_pair(
     rmsd_res = compute_rmsd(model_loaded, native_loaded, mapped_pairs, work_dir, cfg)
     warnings.extend(rmsd_res.warnings)
 
+    try:
+        topology = compute_subunit_topology(
+            model_loaded.analysis_structure, native_loaded.analysis_structure, mapped_pairs
+        )
+    except Exception as exc:  # never fail a pair because of the schematic
+        topology = None
+        warnings.append(f"Subunit topology unavailable: {exc}")
+
     sasa_res = compute_sasa(model_loaded, native_loaded, work_dir, cfg)
     warnings.extend(sasa_res.warnings)
 
@@ -49,6 +58,8 @@ def analyze_structure_pair(
                 native_sasa=round(nat_sasa, 2) if nat_sasa is not None else None,
                 model_sasa=round(mod_sasa, 2) if mod_sasa is not None else None,
                 auto_paired=tm_ch.auto_paired,
+                tm_aligned_len=tm_ch.aligned_len,
+                tm_core_rmsd=round(tm_ch.core_rmsd, 3) if tm_ch.core_rmsd is not None else None,
             )
         )
 
@@ -87,4 +98,5 @@ def analyze_structure_pair(
         sasa_engine=sasa_res.engine_used,
         chain_mapping=chain_mapping,
         chains=chain_results,
+        topology=topology,
     )

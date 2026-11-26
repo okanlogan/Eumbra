@@ -12,6 +12,7 @@ import {
   slerpQuaternion,
 } from "./cameraMath";
 import { parseCommand } from "./commands";
+import { applyNonDestructiveColor } from "./layerStyling";
 import {
   extractSingleChainTarget,
   parseSelectionExpr,
@@ -472,6 +473,90 @@ export function runV030SelfTest(): string {
       redoColor.restored.objects[0].layers[0].solidColor === "#ff8888",
     "Redo re-applies solid salmon coloring"
   );
+
+  // 9. Non-destructive chain coloring preserves 5-chain parent (5FJV) without cutting atoms/layers
+  const pentamerObj: WorkbenchSnapshot["objects"][0] = {
+    session: {
+      ...dummySessA,
+      session_id: "sid-5fjv",
+      name: "5FJV",
+      counts: { atoms: 50, residues: 5, waters: 0, ligands: 0, hydrogens: 0 },
+      chains: ["A", "B", "C", "D", "E"].map((c) => ({
+        name: c,
+        residues: [{ seq: 1, icode: "", resn: "ALA", code: "A", het: false, water: false }],
+      })),
+    },
+    baseColor: "#26e626",
+    paletteIndex: 0,
+    visible: true,
+    labelMode: "none",
+    layers: [
+      {
+        id: "base-prot",
+        selection: "protein",
+        method: "cartoon",
+        colorMethod: "chain",
+        solidColor: "#26e626",
+        opacity: 1,
+        visible: true,
+      },
+    ],
+    version: 1,
+  };
+  let nextLayerSeq = 1;
+  const afterTealA = applyNonDestructiveColor(
+    pentamerObj,
+    "solid",
+    "#00bfa5",
+    "chain A",
+    () => `layer-${nextLayerSeq++}`
+  );
+  assert(afterTealA.session.chains.length === 5, "5FJV retains all 5 chains");
+  assert(
+    afterTealA.layers.length === 2 && afterTealA.layers[0].selection === "protein",
+    "Parent 'protein' layer must NOT be mutated with 'and not (chain A)'"
+  );
+  assert(
+    afterTealA.layers[1].selection === "chain A" && afterTealA.layers[1].solidColor === "#00bfa5",
+    "Scoped chain A teal layer added non-destructively"
+  );
+  const recoloredA = applyNonDestructiveColor(
+    afterTealA,
+    "solid",
+    "#ff8888",
+    "chain A",
+    () => `layer-${nextLayerSeq++}`
+  );
+  assert(
+    recoloredA.layers.length === 2 && recoloredA.layers[1].solidColor === "#ff8888",
+    "Re-coloring chain A updates existing scoped layer in place"
+  );
+
+  // Undo restores exact prior single-layer state
+  const snapPentBase = makeSnap("#000000", [pentamerObj]);
+  const snapPentTeal = makeSnap("#000000", [afterTealA]);
+  const pentHist = pushHistory(createEmptyHistory(), "Color chain A teal", snapPentBase);
+  const pentUndone = popUndo(pentHist, snapPentTeal);
+  assert(
+    pentUndone !== null &&
+      pentUndone.restored.objects[0].layers.length === 1 &&
+      pentUndone.restored.objects[0].session.chains.length === 5,
+    "Undo restores pre-color 5FJV layers cleanly"
+  );
+
+  // 10. Session console commands & autocomplete
+  const cmdSaveSess = parseCommand('save_session "C:/work/my complex.eumbra"');
+  assert(
+    cmdSaveSess.type === "save_session" && cmdSaveSess.path === "C:/work/my complex.eumbra",
+    "save_session command parses quoted path"
+  );
+  const cmdLoadSess = parseCommand("load_session C:/work/my.eumbra");
+  assert(
+    cmdLoadSess.type === "load_session" && cmdLoadSess.path === "C:/work/my.eumbra",
+    "load_session command parses path"
+  );
+  const acSess = completeConsoleInput("save_sess", 9, { objectNames: ["5FJV"], selectionNames: [] });
+  assert(acSess.nextInput === "save_session ", "autocomplete save_session");
 
   return "v030SelfTest: all assertions passed";
 }

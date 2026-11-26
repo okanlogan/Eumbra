@@ -39,6 +39,8 @@ export type ParsedCommand =
   | { type: "preset"; preset: VisualPreset }
   | { type: "png"; filename?: string }
   | { type: "save"; path?: string }
+  | { type: "save_session"; path?: string }
+  | { type: "load_session"; path: string }
   | { type: "bg_color"; color: string }
   | { type: "measure_sasa"; expr?: string }
   | { type: "measure_rmsd"; objA: string; objB: string }
@@ -61,16 +63,19 @@ export type ParsedCommand =
   | { type: "run_pymol"; path: string }
   | { type: "open_plot"; tab: "ramachandran" | "contact_map" | "profiles"; cutoff?: number }
   | { type: "reset" }
+  | { type: "alter"; expr: string; prop: "chain"; value: string }
+  | { type: "match_chains"; mobile?: string; target?: string }
   | { type: "undo" }
   | { type: "redo" };
 
 export const COMMAND_HELP_LINES = [
   "Eumbra Command Console — Supported Commands (Tab to autocomplete, 'help <cmd>' for details):",
-  "  load <path> | fetch <pdb/uniprot> | save [path] | png [file] | docs",
+  "  load <path> | fetch <pdb/uniprot> | save [path] | save_session [path] | load_session <path> | png [file] | docs",
   "  align / fit [mobile, target] | rms / rms_cur [obj1, obj2]",
   "  select [name,] <expr> | create / extract <new>, <sel> | split_chains [obj] | delete <obj|sel|all> | reinitialize",
+  "  alter <sel>, chain='X' | match_chains [mobile, target] (relabel chains to the optimal mapping)",
   "  show | hide | as <cartoon|sticks|surface|spheres|lines|ball_stick> [, <sel>]",
-  "  color <scheme|color> [, <obj|obj and sel|obj/chain>] | set_color <name>, [r,g,b] | util.cbc | util.cnc",
+  "  color <scheme|color> [, <obj chain X|obj and sel|obj/X|sel>] | set_color <name>, [r,g,b] | util.cbc | util.cnc",
   "  label <sel> [, <resn|resi|chain|name>] | unlabel | remove solvent|hydrogens|hetatm|<sel>",
   "  orient [sel] | zoom [sel] | center [sel] | reset | undo | redo",
   "  turn / move <x|y|z>, <val> | rock | clip <slab|near|far>, <val> | get_view | set_view <arr>",
@@ -82,10 +87,32 @@ export const COMMAND_HELP_LINES = [
 
 export const COMMAND_TOPIC_HELP: Record<string, string[]> = {
   load: ["Usage: load <path>", "  Example: load C:/structures/4L0P.pdb"],
+  save_session: [
+    "Usage: save_session [<path.eumbra>]",
+    "  Save full Workbench session (all objects, layers, custom colors, measurements, camera & console history).",
+  ],
+  load_session: [
+    "Usage: load_session <path.eumbra>",
+    "  Restore all molecules, styles, and camera view from a saved .eumbra session file (alias: open_session).",
+  ],
   fetch: ["Usage: fetch <4-char PDB ID or UniProt ID>", "  Example: fetch 2I0F   |   fetch P04637"],
   align: ["Usage: align [<mobile>, <target>]", "  Aligns mobile CA onto target CA in place (Undo supported). Also aliased as 'fit'."],
   fit: ["Usage: fit [<mobile>, <target>]", "  Example: fit fold_2i0f_af_model_0, 2I0F"],
-  rms: ["Usage: rms [<obj1>, <obj2>]", "  Computes optimal aligned CA RMSD without altering object coordinates."],
+  rms: [
+    "Usage: rms [<obj1>, <obj2>]",
+    "  Full-length CA RMSD after one optimal fit over ALL sequence-matched pairs (= PyMOL align cycles=0),",
+    "  plus PyMOL-style pruned RMSD (5 cycles, reject > 2x RMSD). Chains are paired by optimal mapping. Coordinates unchanged.",
+  ],
+  alter: [
+    "Usage: alter <sel>, chain='<new_id>'   (PyMOL-compatible; quotes ' or \" ; 1-4 letters/digits)",
+    "  Whole chain selected -> renamed in place; partial selection -> residues move into that chain.",
+    "  Examples: alter chain B, chain='Bnew' | alter sele, chain=\"Z\" | alter 5FJV and resi 1-20, chain='N'. Undo supported.",
+  ],
+  match_chains: [
+    "Usage: match_chains [<mobile>, <target>]   (aliases: fix_chains, remap_chains)",
+    "  Relabel the mobile's chain IDs to its optimal (superposition-based) partners in the target in ONE atomic,",
+    "  undoable step: swaps (A<->B) and cycles need no temporary IDs. Coordinates are unchanged.",
+  ],
   rms_cur: ["Usage: rms_cur [<obj1>, <obj2>]", "  Computes current (in-place, unaligned) CA RMSD between two objects."],
   orient: [
     "Usage: orient [<obj | sel>]",
@@ -120,15 +147,16 @@ export const COMMAND_TOPIC_HELP: Record<string, string[]> = {
   set_color: ["Usage: set_color <name>, [r, g, b]", "  Define runtime color usable in 'color'. Supports 0-1 floats or 0-255 ints. Example: set_color bronze, [0.78, 0.55, 0.35]"],
   dist: ["Usage: dist [<name>,] <sel1>, <sel2>", "  Draw dashed Angstrom distance measurement. Example: dist d1, chain A and resi 10, chain B and resi 5"],
   distance: ["Usage: distance [<name>,] <sel1>, <sel2>", "  Alias for 'dist'."],
-  create: ["Usage: create <new_name>, <sel>", "  Copy matching residues into a new editable object. Example: create chainA, 2I0F and chain A"],
-  extract: ["Usage: extract <new_name>, <sel>", "  Extract matching residues into a new editable object. Example: extract domA, resi 1-90"],
-  split_chains: ["Usage: split_chains [obj]", "  Split every chain of an object into separate <obj>_chain_<X> objects. Example: split_chains 2I0F"],
+  create: ["Usage: create <new_name>, <sel>", "  Copy matching residues into a new editable object non-destructively. Example: create chainA, 2I0F and chain A"],
+  extract: ["Usage: extract <new_name>, <sel>", "  Move matching residues into a new object (cuts atoms from source). Example: extract domA, resi 1-90"],
+  split_chains: ["Usage: split_chains [obj]", "  Copy every chain of an object into separate <obj>_chain_<X> objects. Example: split_chains 2I0F"],
   delete: ["Usage: delete <all | * | object_name | selection_name>", "  Close an object, delete a named selection, or remove everything with 'delete all'."],
   reinitialize: ["Usage: reinitialize", "  Remove all loaded objects, reset camera/view/background, and clear the console log."],
   color: [
-    "Usage: color <scheme|color_name|hex> [, <obj|sel>]",
-    "  Schemes: chain, element, ss, ss_5state, bfactor, plddt, rainbow. Alias: colour.",
-    "  Targeting a single chain (e.g. 'color salmon, chain A', 'color blue, 2I0F and chain B', or 'colour chain A') creates/reuses <obj>_chain_<X>.",
+    "Usage: color <scheme|color_name|hex> [, <obj | obj chain X | obj and <sel> | obj/X | sel>]",
+    "  Schemes: chain, element, ss, ss_5state, bfactor, plddt, rainbow. Alias: colour. Object omitted = active object.",
+    "  Coloring one chain creates/updates a copy object '<obj>_chain_<X>' (e.g. 'colour green, 5FJV chain A' -> 5FJV_chain_A).",
+    "  The parent keeps every atom; hide or delete the copy and the parent shows that chain again. Only 'extract' removes atoms.",
   ],
   preset: ["Usage: preset <cartoon|secstruct|surface|atoms|sticks|publication>", "  Apply 1-click visual preset. Example: preset secstruct"],
   alias: ["Usage: alias <shortcut>, <command>", "  Define console shortcut (or run bare 'alias' to list shortcuts). Example: alias cbc, util.cbc"],
@@ -607,6 +635,16 @@ export function parseCommand(rawInput: string): ParsedCommand {
     return { type: "save", path: rest ? stripOuterQuotes(rest) : undefined };
   }
 
+  if (cmd === "save_session") {
+    return { type: "save_session", path: rest ? stripOuterQuotes(rest) : undefined };
+  }
+
+  if (cmd === "load_session" || cmd === "open_session") {
+    const p = stripOuterQuotes(rest);
+    if (!p) throw new Error(`Usage: ${cmd} <path/to/workspace.eumbra>`);
+    return { type: "load_session", path: p };
+  }
+
   if (cmd === "bg_color" || cmd === "bg") {
     if (!rest) throw new Error("Usage: bg_color <black|white|#hex>");
     return { type: "bg_color", color: resolvePymolColor(rest) || rest };
@@ -658,6 +696,28 @@ export function parseCommand(rawInput: string): ParsedCommand {
       throw new Error("Usage: measure dist [<sel1>, <sel2>]");
     }
     throw new Error(`Unknown measure target '${sub}'. Use 'sasa', 'rmsd', or 'dist'.`);
+  }
+
+  if (cmd === "alter") {
+    const m = /^(.+?)\s*,\s*([A-Za-z_]+)\s*=\s*(.+)$/.exec(rest);
+    if (!m) throw new Error("Usage: alter <sel>, chain='<new_id>'");
+    const expr = m[1].trim();
+    const prop = m[2].trim().toLowerCase();
+    if (prop !== "chain") {
+      throw new Error(`alter: only chain='...' is supported (got '${m[2].trim()}')`);
+    }
+    const value = stripOuterQuotes(m[3].trim());
+    if (!/^[A-Za-z0-9]{1,4}$/.test(value)) {
+      throw new Error(`alter: invalid chain ID '${value}' (use 1-4 letters/digits)`);
+    }
+    return { type: "alter", expr, prop: "chain", value };
+  }
+
+  if (cmd === "match_chains" || cmd === "fix_chains" || cmd === "remap_chains") {
+    if (!rest) return { type: "match_chains" };
+    const args = splitTopCommaOrSpace(rest);
+    if (args.length !== 2) throw new Error(`Usage: ${cmd} <mobile>, <target>`);
+    return { type: "match_chains", mobile: args[0], target: args[1] };
   }
 
   if (cmd === "align" || cmd === "fit") {

@@ -196,6 +196,23 @@ export function getCustomColorNames(): string[] {
   return Object.keys(_CUSTOM_COLORS);
 }
 
+export function exportCustomColors(): Record<string, string> {
+  return { ..._CUSTOM_COLORS };
+}
+
+export function replaceCustomColors(map: Record<string, string> | undefined | null): void {
+  for (const k of Object.keys(_CUSTOM_COLORS)) {
+    delete _CUSTOM_COLORS[k];
+  }
+  if (!map) return;
+  for (const [k, v] of Object.entries(map)) {
+    const cleanKey = k.trim().toLowerCase().replace(/-/g, "_");
+    if (cleanKey && typeof v === "string" && v.trim()) {
+      _CUSTOM_COLORS[cleanKey] = v.trim();
+    }
+  }
+}
+
 export function resolvePymolColor(token: string): string | null {
   const clean = token.trim().toLowerCase().replace(/-/g, "_");
   if (!clean) return null;

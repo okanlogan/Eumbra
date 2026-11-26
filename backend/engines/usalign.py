@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
@@ -24,6 +24,8 @@ from ..core.structure_io import (
     StructureError,
     ensure_pdb,
     extract_single_chain_pdb,
+    coords_fit_pdb,
+    pdb_text_is_lossless,
 )
 from .base import Engine, register_engine, subprocess_hidden_kwargs
 
@@ -32,6 +34,11 @@ _RE_TM_REF = re.compile(
     re.IGNORECASE,
 )
 _RE_TM_ANY = re.compile(r"TM-score=\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
+_RE_ALIGNED = re.compile(r"Aligned length=\s*(\d+),\s*RMSD=\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
+
+# Multimer mode: -mm 1 aligns whole complexes with optimal chain assignment; -ter 1 uses every chain of
+# the first model only (Eumbra analyses first models; extra NMR/AF models never leak into the score).
+COMPLEX_ARGS = ("-mm", "1", "-ter", "1")
 
 
 @dataclass
@@ -40,6 +47,8 @@ class ChainTMInfo:
     native_chain: str
     tm_score: float
     auto_paired: bool = False
+    aligned_len: int = 0  # residues USalign structurally aligned for this chain pair
+    core_rmsd: float | None = None  # USalign RMSD over those aligned residues (not all residues)
 
 
 @dataclass
@@ -129,6 +138,32 @@ def apply_transform_to_structure(st: gemmi.Structure, t: np.ndarray, U: np.ndarr
                     new_vec = U @ vec + t
                     atom.pos = gemmi.Position(float(new_vec[0]), float(new_vec[1]), float(new_vec[2]))
     return out
+
+
+def recentered_for_pdb(loaded: LoadedStructure) -> tuple[LoadedStructure, np.ndarray]:
+    """USalign reads PDB text, whose columns lose precision outside -999.999..9999.999 A.
+
+    If the analysis structure is out of range, return a copy translated so its centroid is at the
+    origin, plus the shift ``s`` that was subtracted (``x_copy = x - s``). TM-scores and chain mapping
+    are translation-invariant; superposition matrices are corrected with ``correct_matrix_for_shifts``.
+    """
+    st = loaded.analysis_structure
+    if coords_fit_pdb(st):
+        return loaded, np.zeros(3)
+    xyz = np.array([a.pos.tolist() for m in st for ch in m for r in ch for a in r], dtype=float)
+    shift = np.round(xyz.mean(axis=0), 3)
+    moved = st.clone()
+    for m in moved:
+        for ch in m:
+            for r in ch:
+                for a in r:
+                    a.pos = gemmi.Position(a.pos.x - shift[0], a.pos.y - shift[1], a.pos.z - shift[2])
+    return replace(loaded, analysis_structure=moved), shift
+
+
+def correct_matrix_for_shifts(t: np.ndarray, U: np.ndarray, s_model: np.ndarray, s_native: np.ndarray) -> np.ndarray:
+    """USalign fitted (x_m - s_m) -> (x_n - s_n) as U x + t; return t' so that x_n = U x_m + t'."""
+    return t - U @ s_model + s_native
 
 
 class USalignEngine(Engine):
@@ -252,6 +287,26 @@ class USalignEngine(Engine):
             )
         return proc.stdout
 
+    def run_monomer_detail(
+        self,
+        exe: Path,
+        model_chain_pdb: Path,
+        native_chain_pdb: Path,
+        matrix_path: Path | None = None,
+    ) -> tuple[float, int, float | None]:
+        """Monomer USalign (model = Structure_1, native = Structure_2).
+
+        Returns (TM-score normalised by the native length, aligned length, RMSD over aligned residues).
+        """
+        cmd = [str(exe), str(model_chain_pdb), str(native_chain_pdb)]
+        if matrix_path is not None:
+            cmd.extend(["-m", str(matrix_path)])
+        stdout = self._run_usalign(cmd, timeout=90)
+        m = _RE_ALIGNED.search(stdout)
+        aligned = int(m.group(1)) if m else 0
+        core = float(m.group(2)) if m else None
+        return _parse_tm_norm_ref(stdout), aligned, core
+
     def run_monomer_tm(
         self,
         exe: Path,
@@ -260,11 +315,7 @@ class USalignEngine(Engine):
         matrix_path: Path | None = None,
     ) -> float:
         """Run monomer USalign (model as Structure_1, native as Structure_2)."""
-        cmd = [str(exe), str(model_chain_pdb), str(native_chain_pdb)]
-        if matrix_path is not None:
-            cmd.extend(["-m", str(matrix_path)])
-        stdout = self._run_usalign(cmd, timeout=90)
-        return _parse_tm_norm_ref(stdout)
+        return self.run_monomer_detail(exe, model_chain_pdb, native_chain_pdb, matrix_path)[0]
 
     def analyze_complex(
         self,
@@ -273,11 +324,16 @@ class USalignEngine(Engine):
         work_dir: Path,
         cfg: AppConfig | None = None,
     ) -> USalignResult:
-        """Compute Complex TM (-mm 1 -ter 0), chain mapping, Hungarian fallback, and Per-Chain TMs."""
+        """Compute Complex TM (-mm 1 -ter 1), chain mapping, Hungarian fallback, and Per-Chain TMs."""
         cfg = cfg or load_config()
         exe, _ = self.find_executable(cfg)
         if exe is None:
             raise RuntimeError("USalign binary not found. Install or configure it in Tool Manager.")
+
+        # TM-scores / chain mapping are translation-invariant: re-centre far-from-origin inputs so the
+        # PDB files USalign reads keep full 0.001 A precision.
+        model_loaded, _ = recentered_for_pdb(model_loaded)
+        native_loaded, _ = recentered_for_pdb(native_loaded)
 
         pdb_dir = work_dir / "usalign_pdb"
         m_bridge = ensure_pdb(model_loaded, pdb_dir, analysis_only=True, filename_prefix="m")
@@ -290,7 +346,7 @@ class USalignEngine(Engine):
             raise StructureError("Structure has no polymer chains for TM-score calculation")
 
         # Run complex alignment: model = Structure_1, native = Structure_2
-        cmd = [str(exe), str(m_bridge.pdb_path), str(n_bridge.pdb_path), "-mm", "1", "-ter", "0"]
+        cmd = [str(exe), str(m_bridge.pdb_path), str(n_bridge.pdb_path), *COMPLEX_ARGS]
         stdout = self._run_usalign(cmd, timeout=240)
         complex_tm = _parse_tm_norm_ref(stdout)
 
@@ -353,9 +409,18 @@ class USalignEngine(Engine):
         for m_pdb, n_pdb in mapped_pdb_pairs:
             m_orig = m_bridge.chain_map_to_orig[m_pdb]
             n_orig = n_bridge.chain_map_to_orig[n_pdb]
-            tm_val = self.run_monomer_tm(exe, get_m_chain_file(m_orig), get_n_chain_file(n_orig))
+            tm_val, aln_len, core = self.run_monomer_detail(
+                exe, get_m_chain_file(m_orig), get_n_chain_file(n_orig)
+            )
             chain_infos.append(
-                ChainTMInfo(model_chain=m_orig, native_chain=n_orig, tm_score=tm_val, auto_paired=False)
+                ChainTMInfo(
+                    model_chain=m_orig,
+                    native_chain=n_orig,
+                    tm_score=tm_val,
+                    auto_paired=False,
+                    aligned_len=aln_len,
+                    core_rmsd=core,
+                )
             )
 
         # Automatically pair any unmapped chains via Hungarian assignment on monomer TM matrix
@@ -371,11 +436,14 @@ class USalignEngine(Engine):
         ]
         if unmapped_m and unmapped_n:
             tm_matrix = np.zeros((len(unmapped_m), len(unmapped_n)), dtype=float)
+            details: dict[tuple[int, int], tuple[int, float | None]] = {}
             for i, m_orig in enumerate(unmapped_m):
                 for j, n_orig in enumerate(unmapped_n):
-                    tm_matrix[i, j] = self.run_monomer_tm(
+                    tm_v, aln_len, core = self.run_monomer_detail(
                         exe, get_m_chain_file(m_orig), get_n_chain_file(n_orig)
                     )
+                    tm_matrix[i, j] = tm_v
+                    details[(i, j)] = (aln_len, core)
             row_ind, col_ind = linear_sum_assignment(-tm_matrix)
             for r, c in zip(row_ind, col_ind):
                 chain_infos.append(
@@ -384,6 +452,8 @@ class USalignEngine(Engine):
                         native_chain=unmapped_n[c],
                         tm_score=float(tm_matrix[r, c]),
                         auto_paired=True,
+                        aligned_len=details[(r, c)][0],
+                        core_rmsd=details[(r, c)][1],
                     )
                 )
             warnings.append(
@@ -424,6 +494,9 @@ class USalignEngine(Engine):
         pdb_dir = work_dir / "viewer_sup"
         pdb_dir.mkdir(parents=True, exist_ok=True)
         matrix_path = pdb_dir / "matrix.txt"
+        original_model = model_loaded
+        model_loaded, s_model = recentered_for_pdb(model_loaded)
+        native_loaded_for_pdb, s_native = recentered_for_pdb(native_loaded)
 
         if mode == "chain":
             m_chains = [ch.name for ch in model_loaded.analysis_structure[0]]
@@ -431,26 +504,25 @@ class USalignEngine(Engine):
             m_ch = model_chain if model_chain in m_chains else m_chains[0]
             n_ch = native_chain if native_chain in n_chains else n_chains[0]
             mp = extract_single_chain_pdb(model_loaded.analysis_structure, m_ch, pdb_dir / f"m_{m_ch}.pdb")
-            np_ = extract_single_chain_pdb(native_loaded.analysis_structure, n_ch, pdb_dir / f"n_{n_ch}.pdb")
+            np_ = extract_single_chain_pdb(native_loaded_for_pdb.analysis_structure, n_ch, pdb_dir / f"n_{n_ch}.pdb")
             tm_val = self.run_monomer_tm(exe, mp, np_, matrix_path=matrix_path)
             used_desc = f"Chain {m_ch} -> {n_ch} (monomer TM={tm_val:.3f})"
         else:
             mb = ensure_pdb(model_loaded, pdb_dir, analysis_only=True, filename_prefix="m")
-            nb = ensure_pdb(native_loaded, pdb_dir, analysis_only=True, filename_prefix="n")
+            nb = ensure_pdb(native_loaded_for_pdb, pdb_dir, analysis_only=True, filename_prefix="n")
             stdout = self._run_usalign(
-                [str(exe), str(mb.pdb_path), str(nb.pdb_path), "-mm", "1", "-ter", "0", "-m", str(matrix_path)],
+                [str(exe), str(mb.pdb_path), str(nb.pdb_path), *COMPLEX_ARGS, "-m", str(matrix_path)],
                 timeout=240,
             )
             tm_val = _parse_tm_norm_ref(stdout)
             used_desc = f"Complex (TM={tm_val:.3f})"
 
         t, U = parse_rotation_matrix(matrix_path)
-        sup_model = apply_transform_to_structure(model_loaded.gemmi_structure, t, U)
+        t = correct_matrix_for_shifts(t, U, s_model, s_native)
+        sup_model = apply_transform_to_structure(original_model.gemmi_structure, t, U)
 
         def serialize_for_viewer(st: gemmi.Structure) -> tuple[str, str]:
-            atoms = sum(len(r) for c in st[0] for r in c)
-            multi = any(len(c.name.strip()) != 1 for c in st[0])
-            if not multi and atoms <= 99999:
+            if pdb_text_is_lossless(st):
                 return st.make_pdb_string(), "pdb"
             return st.make_mmcif_document().as_string(), "cif"
 

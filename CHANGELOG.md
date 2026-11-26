@@ -5,6 +5,26 @@ All notable changes to **Eumbra** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-11-26
+
+### Added
+- **`.eumbra` session files:** Save / Open / recent sessions (gzip or plain JSON, `schema_version` 1) with objects, layers, styling, camera, `derivedFrom` links and SEQ mode. Files are validated in an isolated staging store before the live scene is touched; missing files return `404`, corrupted ones `400`.
+- **SEQ Chains mode & `alter`:** PyMOL-style Residues | Chains toggle (also under Display → Sequence Mode) with click / Ctrl / Shift chain selection and a right-click menu (Rename, Copy as Object, Hide, Show). New undoable `alter <sel>, chain='X'` command ("Alter: modified N atoms.").
+- **Optimal oligomer chain mapping:** Workbench `align` / `fit` / `rms` / `rms_cur` pair chains by the globally optimal assignment (exhaustive up to 720, anchored Hungarian beyond) instead of by chain ID, and report PyMOL-equivalent pruned RMSD next to the full-length RMSD.
+- **2D subunit topology & corrected models:** Batch Analysis shows a Native vs Model chain-centroid diagram with *Topology Match* / *Chain IDs Swapped* / *Quaternary Mismatch* badges. One-click **Apply Chain Mapping** (console `match_chains`) and **Save `*_corrected.pdb`** in Batch and the Workbench superposition panel; swaps and cycles are relabelled atomically in one undoable step.
+- **CI smoke tests:** `eumbra.py --smoke-test` (headless asset/icon/API check) and `.github/workflows/ci.yml`, building and smoke-testing the frozen bundle on Windows, Linux and macOS arm64.
+- **Alignment forensics & stress tests:** `tools/alignment_forensics.py` plus accuracy and topology stress suites (permuted/rotated homotetramers, 6/8/12-mers, paralogs, chirality, +50,000 Å and 20k-atom cases).
+
+### Changed
+- **Non-destructive chain coloring:** coloring a single chain (including bare `colour chain A`) always goes to a linked `<parent>_chain_<X>` copy; the parent keeps every atom, and Z-fighting is suppressed only at render time while the copy is visible. Object scoping (`5FJV chain A`, `5FJV/A`) is case-insensitive.
+- **Cross-platform icons & transparent sidebar logo:** platform-specific `.ico` / `.icns` / `.png` icons resolved in dev and frozen builds, Windows AppUserModelID, and a transparent RGBA `eumbra-logo.png`.
+- Batch RMSD columns are labelled "(full)" alongside the USalign core RMSD.
+
+### Fixed
+- **Windows startup freeze:** removed blocking `SendMessageW` / WinForms icon calls from background threads and window handlers; the icon is passed to `webview.start` with a non-blocking fallback.
+- **Coordinate precision:** fits run in float64 on centred copies (Biopython is float32), and structures outside the PDB column range (−999.999…9999.999 Å) are never round-tripped through PDB text (mmCIF fallback; USalign inputs re-centred and the matrix corrected).
+- Undo of restored structures now reloads the viewer, chain copies no longer occlude the parent after `align`, and `sync-sessions` rejects empty or invalid structures.
+
 ## [0.3.0] - 2026-11-25
 
 ### Added

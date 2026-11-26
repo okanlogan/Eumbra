@@ -18,9 +18,12 @@ import {
   editorAlign,
   editorApplyOp,
   editorClearAllSessions,
+  describeRmsd,
+  editorApplyChainMapping,
   editorCrop,
   editorDeleteSession,
   editorDownloadBlob,
+  editorExtract,
   editorFromText,
   editorInterface,
   editorOpenPath,
@@ -32,13 +35,18 @@ import {
   editorSyncSessions,
   editorUploadFile,
   exportChartToPath,
+  exportWorkbenchSessionBlob,
+  fetchRecentSessions,
   fetchRemoteStructure,
+  openWorkbenchSession,
   readPmlScript,
   runPymolScript,
   runPythonScript,
   runVmdScript,
   saveCommandPdfToPath,
+  saveWorkbenchSession,
   superposePair,
+  uploadWorkbenchSession,
 } from "../lib/api";
 import {
   COMMAND_HELP_LINES,
@@ -46,10 +54,14 @@ import {
   parseCommand,
   splitCommandStatements,
 } from "../lib/commands";
+import { applyNonDestructiveColor } from "../lib/layerStyling";
+import { freeObjectName, normalizeSequenceMode } from "../lib/chainSelection";
 import {
   PYMOL_OBJECT_SOLID_PALETTE,
+  exportCustomColors,
   getPymolChainColor,
   registerCustomColor,
+  replaceCustomColors,
 } from "../lib/pymolColors";
 import {
   nativeOpenFiles,
@@ -59,6 +71,7 @@ import {
   triggerDataUrlDownload,
 } from "../lib/native";
 import {
+  chainCopyName,
   extractSingleChainTarget,
   parseSelectionExpr,
   residuesToSpec,
@@ -67,6 +80,7 @@ import {
 import { postWorkbenchSync, subscribeWorkbenchSync } from "../lib/workbenchSync";
 import {
   createEmptyHistory,
+  bumpRestoredVersions,
   diffSessionsForBackendSync,
   popRedo,
   popUndo,
@@ -78,12 +92,16 @@ import {
 import type {
   ColorMethod,
   EditorSessionSummary,
+  EumbraSessionPayload,
+  EumbraSessionRestoreResponse,
   LabelMode,
   MouseMode,
   NamedSelection,
   PlotTabKind,
+  RecentSessionEntry,
   RepMethod,
   ResidueKey,
+  SequenceMode,
   VisualPreset,
   WorkbenchObject,
   WorkbenchRepLayer,
@@ -289,11 +307,51 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
   const [searchParams] = useSearchParams();
   const jobId = searchParams.get("job_id");
   const pairId = searchParams.get("pair_id");
+  // ?corrected=1 (from Batch Analysis): relabel the model's chain IDs to the optimal native mapping
+  const correctedParam = searchParams.get("corrected") === "1";
+  const applyChainMappingRef = useRef<(mobileSid: string, targetSid: string) => Promise<unknown>>(async () => undefined);
 
   const viewerRef = useRef<WorkbenchViewerHandle | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const sessionInputRef = useRef<HTMLInputElement | null>(null);
   const logSeqRef = useRef(1);
   const colorCounterRef = useRef(0);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const [currentSessionPath, setCurrentSessionPath] = useState<string>("");
+  const currentSessionPathRef = useRef<string>("");
+  currentSessionPathRef.current = currentSessionPath;
+  const [recentSessions, setRecentSessions] = useState<RecentSessionEntry[]>([]);
+  const [consoleHistory, setConsoleHistory] = useState<string[]>([]);
+  const consoleHistoryRef = useRef<string[]>([]);
+  consoleHistoryRef.current = consoleHistory;
+  const [toast, setToast] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+
+  const showToast = useCallback((kind: "ok" | "err", text: string) => {
+    setToast({ kind, text });
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 4500);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    fetchRecentSessions()
+      .then((res) => {
+        if (active) setRecentSessions(res.recent_sessions || []);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
   const nextObjectStyle = useCallback((explicitColor?: string) => {
     const paletteIndex = colorCounterRef.current;
@@ -309,6 +367,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
   const [selections, setSelections] = useState<Record<string, NamedSelection>>({});
   const [mouseMode, setMouseMode] = useState<MouseMode>("rotate");
   const [showSeq, setShowSeq] = useState(true);
+  const [sequenceMode, setSequenceMode] = useState<SequenceMode>("residues");
   const [showConsole, setShowConsole] = useState(true);
   const [showAxes, setShowAxes] = useState(true);
   const [plotsOpen, setPlotsOpen] = useState(false);
@@ -456,12 +515,8 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       verb: "Undo" | "Redo",
       label: string
     ): Promise<void> => {
-      const prevDataById = new Map(prevObjs.map((o) => [o.session.session_id, o.session.data]));
-      const syncedObjects = restored.objects.map((o) => {
-        const prevData = prevDataById.get(o.session.session_id);
-        const dataChanged = prevData === undefined || prevData !== o.session.data;
-        return dataChanged ? { ...o, version: o.version + 1 } : o;
-      });
+      // Versions must exceed both the snapshot's and the live object's so the viewer reloads atoms.
+      const syncedObjects = bumpRestoredVersions(restored.objects, prevObjs);
       objectsRef.current = syncedObjects;
       selectionsRef.current = restored.selections;
       measurementsRef.current = restored.measurements;
@@ -743,27 +798,6 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
     [upsertLoadedSession]
   );
 
-  const maskSelectionOnObject = useCallback((sid: string, maskExpr: string) => {
-    const cleanMask = maskExpr.trim();
-    if (!cleanMask || cleanMask.toLowerCase() === "all") return;
-    const guardToken = `not (${cleanMask})`.toLowerCase();
-    const nextList = objectsRef.current.map((obj) => {
-      if (obj.session.session_id !== sid) return obj;
-      const nextLayers = obj.layers.map((l) => {
-        const s = l.selection.trim().toLowerCase();
-        if (!l.visible || s === "hetatm" || s === "water") return l;
-        if (s.includes(guardToken)) return l;
-        return {
-          ...l,
-          selection: `(${l.selection}) and not (${cleanMask})`,
-        };
-      });
-      return { ...obj, layers: nextLayers };
-    });
-    objectsRef.current = nextList;
-    setObjects(nextList);
-  }, []);
-
   const replaceSessionSummary = useCallback((updated: EditorSessionSummary) => {
     const next = objectsRef.current.map((obj) =>
       obj.session.session_id === updated.session_id
@@ -854,6 +888,9 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           pairSids: [natSess.session_id, modSess.session_id],
         }));
         appendLog("ok", `Superposed ${sup.pdb_id} (${sup.alignment_info})`);
+        if (correctedParam) {
+          await applyChainMappingRef.current(modSess.session_id, natSess.session_id);
+        }
       } catch (err) {
         appendLog("err", err instanceof Error ? err.message : "Superposition load failed");
       }
@@ -866,8 +903,232 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jobId, pairId, superposeState.mode, superposeState.chainIdx]);
 
+  const buildSessionPayload = useCallback((): EumbraSessionPayload => {
+    return {
+      schema_version: 1,
+      active_session_id: activeObjectRef.current?.session.session_id || "",
+      active_preset: activePresetRef.current,
+      bg_color: bgColorRef.current,
+      outline_mode: outlineModeRef.current,
+      show_seq: showSeq,
+      sequence_mode: sequenceMode,
+      show_console: showConsole,
+      show_axes: showAxes,
+      mouse_mode: mouseMode,
+      color_counter: colorCounterRef.current,
+      camera_view: viewerRef.current?.getView() || [],
+      custom_colors: exportCustomColors(),
+      aliases: { ...aliasesRef.current },
+      console_history: consoleHistoryRef.current.slice(0, 50),
+      selections: selectionsRef.current,
+      measurements: measurementsRef.current,
+      objects: objectsRef.current.map((o) => ({
+        session: o.session,
+        baseColor: o.baseColor,
+        paletteIndex: o.paletteIndex,
+        visible: o.visible,
+        labelMode: o.labelMode,
+        customLabels: o.customLabels || [],
+        layers: o.layers,
+        ...(o.derivedFrom ? { derivedFrom: { ...o.derivedFrom } } : {}),
+      })),
+    };
+  }, [mouseMode, sequenceMode, showAxes, showConsole, showSeq]);
+
+  const applyRestoredSession = useCallback(
+    (res: EumbraSessionRestoreResponse) => {
+      const s = res.session;
+      replaceCustomColors(s.custom_colors);
+      const restoredObjs: WorkbenchObject[] = (s.objects || []).map((o, idx) => ({
+        session: o.session,
+        baseColor: o.baseColor || PYMOL_OBJECT_SOLID_PALETTE[idx % PYMOL_OBJECT_SOLID_PALETTE.length],
+        paletteIndex: o.paletteIndex ?? idx,
+        visible: o.visible ?? true,
+        labelMode: o.labelMode || "none",
+        customLabels: o.customLabels || [],
+        layers:
+          o.layers && o.layers.length > 0
+            ? o.layers
+            : buildPresetLayers(
+                o.session,
+                s.active_preset || "pymol",
+                o.baseColor || "#26e626",
+                o.paletteIndex ?? idx
+              ),
+        version: 1,
+        ...(o.derivedFrom ? { derivedFrom: { ...o.derivedFrom } } : {}),
+      }));
+
+      objectsRef.current = restoredObjs;
+      const nextActive =
+        restoredObjs.find((o) => o.session.session_id === s.active_session_id) ||
+        restoredObjs[0] ||
+        null;
+      activeObjectRef.current = nextActive;
+      selectionsRef.current = s.selections || {};
+      measurementsRef.current = s.measurements || [];
+      bgColorRef.current = s.bg_color || "#000000";
+      outlineModeRef.current = Boolean(s.outline_mode);
+      activePresetRef.current = s.active_preset || "pymol";
+      colorCounterRef.current = s.color_counter ?? restoredObjs.length;
+      aliasesRef.current = s.aliases || {};
+      consoleHistoryRef.current = s.console_history || [];
+
+      historyRef.current = createEmptyHistory();
+      syncHistoryMeta();
+
+      setObjects(restoredObjs);
+      setActiveSessionId(nextActive?.session.session_id || "");
+      setSelections(s.selections || {});
+      setMeasurements(s.measurements || []);
+      setPendingMeasurePt(null);
+      setBgColor(s.bg_color || "#000000");
+      setOutlineMode(Boolean(s.outline_mode));
+      setActivePreset(s.active_preset || "pymol");
+      setShowSeq(s.show_seq ?? true);
+      setSequenceMode(normalizeSequenceMode(s.sequence_mode));
+      setShowConsole(s.show_console ?? true);
+      setShowAxes(s.show_axes ?? true);
+      setMouseMode(s.mouse_mode || "rotate");
+      setAliases(s.aliases || {});
+      setConsoleHistory(s.console_history || []);
+      setCurrentSessionPath(res.path || "");
+      if (res.recent_sessions) setRecentSessions(res.recent_sessions);
+
+      if (nextActive) {
+        postWorkbenchSync({
+          type: "active-session",
+          sid: nextActive.session.session_id,
+          name: nextActive.session.name,
+          editable: nextActive.session.editable,
+          version: nextActive.version,
+        });
+      } else {
+        postWorkbenchSync({ type: "clear-all" });
+      }
+
+      if (s.camera_view && s.camera_view.length >= 8) {
+        const cam = [...s.camera_view];
+        requestAnimationFrame(() => viewerRef.current?.animateView(cam, 500));
+      }
+
+      const label = res.path || res.filename || "session";
+      appendLog("ok", `Restored session '${label}' (${restoredObjs.length} object(s))`);
+      showToast("ok", `Restored session (${restoredObjs.length} object(s))`);
+    },
+    [appendLog, showToast, syncHistoryMeta]
+  );
+
+  const handleOpenSessionPath = useCallback(
+    async (path: string) => {
+      try {
+        const res = await openWorkbenchSession(path);
+        applyRestoredSession(res);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Failed to open .eumbra session";
+        appendLog("err", msg);
+        showToast("err", msg);
+      }
+    },
+    [appendLog, applyRestoredSession, showToast]
+  );
+
+  const handleOpenSessionPicker = useCallback(async () => {
+    const picked = await nativeOpenFiles(["Eumbra Session (*.eumbra)"]);
+    if (picked !== null) {
+      if (picked[0]) {
+        await handleOpenSessionPath(picked[0]);
+      }
+      return;
+    }
+    sessionInputRef.current?.click();
+  }, [handleOpenSessionPath]);
+
+  const handleUploadSessionFile = useCallback(
+    async (file: File) => {
+      try {
+        const res = await uploadWorkbenchSession(file);
+        applyRestoredSession(res);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Corrupted or invalid .eumbra session";
+        appendLog("err", msg);
+        showToast("err", msg);
+      }
+    },
+    [appendLog, applyRestoredSession, showToast]
+  );
+
+  const handleSaveSessionAs = useCallback(
+    async (explicitPath?: string) => {
+      if (objectsRef.current.length === 0) {
+        showToast("err", "Load at least one structure before saving a session.");
+        return;
+      }
+      const payload = buildSessionPayload();
+      const baseName =
+        activeObjectRef.current?.session.name ||
+        objectsRef.current[0]?.session.name ||
+        "eumbra_workspace";
+      const defaultName = `${baseName}.eumbra`;
+
+      if (explicitPath) {
+        try {
+          const res = await saveWorkbenchSession(explicitPath, payload);
+          setCurrentSessionPath(res.path);
+          setRecentSessions(res.recent_sessions);
+          appendLog("ok", `Saved session to ${res.path}`);
+          showToast("ok", `Session saved: ${res.path}`);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "Failed to save session";
+          appendLog("err", msg);
+          showToast("err", msg);
+        }
+        return;
+      }
+
+      const chosen = await nativeSaveFile(defaultName, ["Eumbra Session (*.eumbra)"]);
+      if (chosen === undefined) {
+        try {
+          const blob = await exportWorkbenchSessionBlob(payload);
+          triggerBlobDownload(blob, defaultName);
+          appendLog("ok", `Downloaded session ${defaultName}`);
+          showToast("ok", `Downloaded ${defaultName}`);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "Failed to export session";
+          appendLog("err", msg);
+          showToast("err", msg);
+        }
+      } else if (chosen) {
+        try {
+          const res = await saveWorkbenchSession(chosen, payload);
+          setCurrentSessionPath(res.path);
+          setRecentSessions(res.recent_sessions);
+          appendLog("ok", `Saved session to ${res.path}`);
+          showToast("ok", `Session saved: ${res.path}`);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "Failed to save session";
+          appendLog("err", msg);
+          showToast("err", msg);
+        }
+      }
+    },
+    [appendLog, buildSessionPayload, showToast]
+  );
+
+  const handleSaveSession = useCallback(
+    async (explicitPath?: string) => {
+      const target = explicitPath || currentSessionPathRef.current;
+      await handleSaveSessionAs(target || undefined);
+    },
+    [handleSaveSessionAs]
+  );
+
   const handleOpenPath = useCallback(
     async (path: string) => {
+      if (path.trim().toLowerCase().endsWith(".eumbra")) {
+        await handleOpenSessionPath(path);
+        return;
+      }
       try {
         const sess = await editorOpenPath(path);
         addLoadedSession(sess);
@@ -875,12 +1136,12 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         appendLog("err", err instanceof Error ? err.message : "Failed to open structure");
       }
     },
-    [addLoadedSession, appendLog]
+    [addLoadedSession, appendLog, handleOpenSessionPath]
   );
 
   const handleOpenPicker = useCallback(async () => {
     const picked = await nativeOpenFiles([
-      "Structures (*.pdb;*.ent;*.cif;*.mmcif;*.pdb.gz;*.cif.gz;*.ent.gz;*.sdf;*.mol2;*.gro;*.pdbqt;*.pqr;*.xyz)",
+      "Structures & Sessions (*.pdb;*.ent;*.cif;*.mmcif;*.pdb.gz;*.cif.gz;*.ent.gz;*.sdf;*.mol2;*.gro;*.pdbqt;*.pqr;*.xyz;*.eumbra)",
     ]);
     if (picked !== null) {
       for (const p of picked) {
@@ -893,6 +1154,10 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
 
   const handleUploadFile = useCallback(
     async (file: File) => {
+      if (file.name.trim().toLowerCase().endsWith(".eumbra")) {
+        await handleUploadSessionFile(file);
+        return;
+      }
       try {
         const sess = await editorUploadFile(file);
         addLoadedSession(sess);
@@ -900,7 +1165,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         appendLog("err", err instanceof Error ? err.message : "Failed to upload structure");
       }
     },
-    [addLoadedSession, appendLog]
+    [addLoadedSession, appendLog, handleUploadSessionFile]
   );
 
   const handleUploadFiles = useCallback(
@@ -993,6 +1258,69 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       }
     },
     [appendLog, captureCurrentSnapshot, recordUndoCheckpoint, replaceSessionSummary]
+  );
+
+  /** Relabel `mobileSid`'s chain IDs to its optimal partners in `targetSid` (one atomic, undoable step). */
+  const handleApplyChainMapping = useCallback(
+    async (mobileSid: string, targetSid: string) => {
+      const mob = objectsRef.current.find((o) => o.session.session_id === mobileSid);
+      const tgt = objectsRef.current.find((o) => o.session.session_id === targetSid);
+      if (!mob || !tgt) {
+        appendLog("err", "match_chains: both objects must be loaded");
+        return null;
+      }
+      try {
+        const beforeSnap = captureCurrentSnapshot();
+        const res = await editorApplyChainMapping(mobileSid, targetSid);
+        if (!res.changed) {
+          appendLog("info", `'${mob.session.name}' chain IDs already match '${tgt.session.name}'`);
+          return res;
+        }
+        recordUndoCheckpoint(`Match chains '${mob.session.name}' -> '${tgt.session.name}'`, beforeSnap);
+        replaceSessionSummary(res.mobile);
+        const moved = Object.entries(res.displaced || {})
+          .map(([a, b]) => `${a}->${b}`)
+          .join(", ");
+        appendLog(
+          "ok",
+          `Relabelled '${mob.session.name}' chains to match '${tgt.session.name}': ${res.description}${
+            moved ? ` (unmapped chain(s) moved out of the way: ${moved})` : ""
+          }`
+        );
+        return res;
+      } catch (err) {
+        appendLog("err", err instanceof Error ? err.message : "Chain mapping failed");
+        return null;
+      }
+    },
+    [appendLog, captureCurrentSnapshot, recordUndoCheckpoint, replaceSessionSummary]
+  );
+  applyChainMappingRef.current = handleApplyChainMapping;
+
+  /** Save an object as `<name>_corrected.pdb` (native dialog in the desktop app, download in a browser). */
+  const handleSaveCorrected = useCallback(
+    async (sid: string) => {
+      const obj = objectsRef.current.find((o) => o.session.session_id === sid);
+      if (!obj) return;
+      const base = obj.session.name.replace(/_corrected$/i, "");
+      const defaultName = `${base}_corrected.pdb`;
+      const chosen = await nativeSaveFile(defaultName, ["PDB Structure (*.pdb)", "mmCIF Structure (*.cif)"]);
+      try {
+        if (chosen === undefined) {
+          const blob = await editorDownloadBlob(sid, "pdb");
+          triggerBlobDownload(blob, defaultName);
+          appendLog("ok", `Downloaded ${defaultName}`);
+        } else if (chosen) {
+          const fmt = /\.(cif|mmcif)$/i.test(chosen) ? "cif" : "pdb";
+          const res = await editorSave(sid, chosen, fmt);
+          appendLog("ok", `Saved corrected model to ${res.path} (${res.format.toUpperCase()})`);
+          if (res.warnings?.length) appendLog("warn", res.warnings.join(" | "));
+        }
+      } catch (err) {
+        appendLog("err", err instanceof Error ? err.message : "Save failed");
+      }
+    },
+    [appendLog]
   );
 
   const handleUndo = useCallback(async () => {
@@ -1141,9 +1469,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         replaceSessionSummary(res.mobile);
         appendLog(
           "ok",
-          `Aligned '${mobObj.session.name}' onto '${tgtObj.session.name}': Cα RMSD = ${res.rmsd.toFixed(
-            3
-          )} Å (${res.aligned_ca_count} Cα, pairs: ${res.chain_pairs.join("; ")})`
+          `Aligned '${mobObj.session.name}' onto '${tgtObj.session.name}': ${describeRmsd(res.rmsd, res.aligned_ca_count, res)}; chain pairs ${res.chain_pairs.join("; ")}`
         );
         requestAnimationFrame(() => viewerRef.current?.zoomTo());
       } catch (err) {
@@ -1432,76 +1758,11 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       if (!opts?.skipHistory) {
         recordUndoCheckpoint(`Color ${solidColor || colorMethod}`);
       }
-      const normExpr = expr.trim().toLowerCase();
-      const applyToList = (prev: WorkbenchObject[]) =>
-        prev.map((obj) => {
-          if (obj.session.session_id !== sid) return obj;
-          const nextSolid = solidColor || obj.baseColor;
-          if (!normExpr || normExpr === "all") {
-            const polyLayers = obj.layers.filter((l) => {
-              const s = l.selection.trim().toLowerCase();
-              return s !== "hetatm" && s !== "water";
-            });
-            const updateAll = polyLayers.length === 0;
-            const nextBase = colorMethod === "solid" && solidColor ? solidColor : obj.baseColor;
-            return {
-              ...obj,
-              baseColor: nextBase,
-              layers: obj.layers.map((l) => {
-                const s = l.selection.trim().toLowerCase();
-                if (!updateAll && (s === "hetatm" || s === "water")) return l;
-                return { ...l, colorMethod, solidColor: nextSolid };
-              }),
-            };
-          }
-
-          const polyLayer = obj.layers.find((l) => {
-            const s = l.selection.trim().toLowerCase();
-            return s !== "hetatm" && s !== "water";
-          });
-          const targetMethod: RepMethod = polyLayer?.method || obj.layers[0]?.method || "cartoon";
-          const existingIdx = obj.layers.findIndex(
-            (l) => l.selection.trim().toLowerCase() === normExpr && l.method === targetMethod
-          );
-          if (existingIdx >= 0) {
-            return {
-              ...obj,
-              layers: obj.layers.map((l, idx) =>
-                idx === existingIdx
-                  ? { ...l, colorMethod, solidColor: nextSolid, visible: true }
-                  : l
-              ),
-            };
-          }
-
-          const baseLayers =
-            targetMethod === "surface"
-              ? obj.layers.map((l) => {
-                  const lSel = l.selection.trim().toLowerCase();
-                  if (l.method === "surface" && (lSel === "all" || lSel === "protein")) {
-                    return { ...l, selection: `(${l.selection}) and not (${expr})` };
-                  }
-                  return l;
-                })
-              : obj.layers;
-
-          return {
-            ...obj,
-            layers: [
-              ...baseLayers,
-              {
-                id: newLayerId(),
-                selection: expr,
-                method: targetMethod,
-                colorMethod,
-                solidColor: nextSolid,
-                opacity: 1,
-                visible: true,
-              },
-            ],
-          };
-        });
-      const updated = applyToList(objectsRef.current);
+      const updated = objectsRef.current.map((obj) =>
+        obj.session.session_id === sid
+          ? applyNonDestructiveColor(obj, colorMethod, solidColor, expr, newLayerId)
+          : obj
+      );
       objectsRef.current = updated;
       setObjects(updated);
     },
@@ -1550,6 +1811,8 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       colorCounterRef.current = 0;
       setObjects([]);
       setActiveSessionId("");
+      setCurrentSessionPath("");
+      currentSessionPathRef.current = "";
       setSelections({});
       setMeasurements([]);
       setPendingMeasurePt(null);
@@ -1829,9 +2092,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
             const res = await editorRmsd(o1.session.session_id, o2.session.session_id);
             appendLog(
               "ok",
-              `RMS(${o1.session.name}, ${o2.session.name}) = ${res.rmsd.toFixed(
-                3
-              )} Å (${res.aligned_ca} Cα, pairs: ${res.chain_pairs.join("; ")})`
+              `RMS(${o1.session.name}, ${o2.session.name}): ${describeRmsd(res.rmsd, res.aligned_ca, res)}; chain pairs ${res.chain_pairs.join("; ")}`
             );
             return;
           }
@@ -1879,6 +2140,16 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
             if (!viewerRef.current) throw new Error("3D viewer not ready");
             const { targetSid, innerExpr } = resolveTargetAndExpr(parsed.expr);
             if (!targetSid) throw new Error("No active structure loaded");
+            // Objects are matched by name when upserting, so reusing a name would silently replace
+            // that object (e.g. `create 5FJV, chain A` would swap the parent for a one-chain crop).
+            const clash = liveObjects.find(
+              (o) => o.session.name.toLowerCase() === parsed.name.trim().toLowerCase()
+            );
+            if (clash) {
+              throw new Error(
+                `Object '${clash.session.name}' already exists. Choose another name or 'delete ${clash.session.name}' first.`
+              );
+            }
             assertValidSelection(innerExpr);
             const namedExact = Object.values(liveSelections).find(
               (s) => s.name.toLowerCase() === innerExpr.toLowerCase()
@@ -1890,15 +2161,20 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
               throw new Error(`Selection '${parsed.expr}' matched 0 residues`);
             }
             const beforeSnap = captureCurrentSnapshot();
-            const newSess = await editorCrop(targetSid, keys, parsed.name);
-            upsertLoadedSession(newSess, { skipHistory: true });
-            if (parsed.type === "extract" && innerExpr.trim().toLowerCase() !== "all") {
-              maskSelectionOnObject(targetSid, innerExpr);
+            if (parsed.type === "extract") {
+              const res = await editorExtract(targetSid, keys, parsed.name);
+              replaceSessionSummary(res.source);
+              upsertLoadedSession(res.extracted, { skipHistory: true });
+              recordUndoCheckpoint(`Extract '${parsed.name}'`, beforeSnap);
+              appendLog(
+                "ok",
+                `Extracted '${parsed.name}' (${keys.length} residue(s) removed from '${res.source.name}')`
+              );
+            } else {
+              const newSess = await editorCrop(targetSid, keys, parsed.name);
+              upsertLoadedSession(newSess, { skipHistory: true });
+              recordUndoCheckpoint(`Create '${parsed.name}'`, beforeSnap);
             }
-            recordUndoCheckpoint(
-              `${parsed.type === "extract" ? "Extract" : "Create"} '${parsed.name}'`,
-              beforeSnap
-            );
             return;
           }
 
@@ -1980,7 +2256,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
 
             const targetObj = objectsRef.current.find((o) => o.session.session_id === targetSid);
             const singleChain = extractSingleChainTarget(innerExpr);
-            if (singleChain && targetObj && targetObj.session.editable) {
+            if (singleChain && targetObj) {
               const matchedChain =
                 targetObj.session.chains.find((c) => c.name === singleChain) ||
                 targetObj.session.chains.find(
@@ -2000,80 +2276,110 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
               const effSolid: string | undefined = parsed.autoChainHighlight
                 ? getPymolChainColor(actualChain, targetObj.paletteIndex + 1)
                 : parsed.solidColor;
+              const colorDesc = effSolid || effMethod;
+              const scopeNote = objName ? "" : " (active object)";
 
-              if (
-                targetObj.session.name
-                  .toLowerCase()
-                  .endsWith(`_chain_${actualChain.toLowerCase()}`)
-              ) {
+              // Every chain color (`color green, chain A`, bare `colour chain A`, `5FJV/A`, ...) goes to
+              // a `<obj>_chain_<X>` copy object. The only in-place case is when the target already IS
+              // that chain object (a linked copy, or a split_chains child named `<obj>_chain_<X>`).
+              const alreadyChainObject =
+                targetObj.derivedFrom?.chain === actualChain ||
+                (targetObj.session.chains.length === 1 &&
+                  targetObj.session.name.toLowerCase().endsWith(`_chain_${actualChain}`.toLowerCase()));
+              if (alreadyChainObject) {
                 handleColorLayers(targetObj.session.session_id, effMethod, effSolid, "all");
-                appendLog("ok", `Colored '${targetObj.session.name}' by ${effSolid || effMethod}`);
-                return;
-              }
-
-              const childName = `${targetObj.session.name}_chain_${actualChain}`;
-              const existingChild = objectsRef.current.find(
-                (o) => o.session.name.toLowerCase() === childName.toLowerCase()
-              );
-              if (existingChild) {
-                const beforeSnap = captureCurrentSnapshot();
-                const visUpdated = objectsRef.current.map((o) =>
-                  o.session.session_id === existingChild.session.session_id
-                    ? { ...o, visible: true }
-                    : o
-                );
-                objectsRef.current = visUpdated;
-                setObjects(visUpdated);
-                handleColorLayers(
-                  existingChild.session.session_id,
-                  effMethod,
-                  effSolid,
-                  "all",
-                  { skipHistory: true }
-                );
-                maskSelectionOnObject(targetObj.session.session_id, `chain ${actualChain}`);
-                setActiveSessionId(existingChild.session.session_id);
-                recordUndoCheckpoint(
-                  `Color ${childName} (${effSolid || effMethod})`,
-                  beforeSnap
-                );
                 appendLog(
                   "ok",
-                  `Colored '${existingChild.session.name}' by ${effSolid || effMethod}`
+                  `Colored chain object '${targetObj.session.name}'${scopeNote} by ${colorDesc}`
+                );
+                return;
+              }
+              if (!targetObj.session.editable) {
+                // View-only formats (SDF/MOL2/...) cannot be cropped into a copy; style the chain instead.
+                handleColorLayers(targetObj.session.session_id, effMethod, effSolid, `chain ${actualChain}`);
+                appendLog(
+                  "warn",
+                  `'${targetObj.session.name}' is view-only, so no '${chainCopyName(
+                    targetObj.session.name,
+                    actualChain
+                  )}' copy was made; colored chain ${actualChain} in place by ${colorDesc}`
                 );
                 return;
               }
 
-              const chainResidues: ResidueKey[] = matchedChain.residues.map((r) => ({
+              // Non-destructive chain copy: the parent keeps every atom; `<parent>_chain_<X>` is a
+              // separate object. Only `extract` ever removes atoms from the parent.
+              const copyName = chainCopyName(targetObj.session.name, actualChain);
+              const parentAtoms = targetObj.session.counts.atoms;
+              const existingCopy = objectsRef.current.find(
+                (o) => o.session.name.toLowerCase() === copyName.toLowerCase()
+              );
+              const beforeSnap = captureCurrentSnapshot();
+              if (existingCopy) {
+                const link = existingCopy.derivedFrom || {
+                  parentSid: targetObj.session.session_id,
+                  parentName: targetObj.session.name,
+                  chain: actualChain,
+                };
+                const next = objectsRef.current.map((o) =>
+                  o.session.session_id === existingCopy.session.session_id
+                    ? {
+                        ...applyNonDestructiveColor(o, effMethod, effSolid, "all", newLayerId),
+                        visible: true,
+                        derivedFrom: link,
+                      }
+                    : o
+                );
+                objectsRef.current = next;
+                setObjects(next);
+                recordUndoCheckpoint(`Color '${copyName}'`, beforeSnap);
+                appendLog(
+                  "ok",
+                  `Updated '${copyName}' to ${colorDesc} (target '${targetObj.session.name}'${scopeNote}; parent intact: ${parentAtoms} atoms, ${targetObj.session.chains.length} chains)`
+                );
+                return;
+              }
+
+              const residues: ResidueKey[] = matchedChain.residues.map((r) => ({
                 chain: actualChain,
                 seq: r.seq,
-                icode: r.icode,
+                icode: r.icode || "",
               }));
-              if (chainResidues.length === 0) {
-                throw new Error(`Chain '${actualChain}' has 0 residues`);
+              if (residues.length === 0) {
+                throw new Error(`Chain '${actualChain}' of '${targetObj.session.name}' has no residues`);
               }
-              const beforeSnap = captureCurrentSnapshot();
-              const fallbackColor = effSolid || getPymolChainColor(actualChain, targetObj.paletteIndex);
-              const childSess = await editorCrop(
-                targetObj.session.session_id,
-                chainResidues,
-                childName
-              );
-              upsertLoadedSession(childSess, {
-                explicitColor: fallbackColor,
+              const copySess = await editorCrop(targetObj.session.session_id, residues, copyName);
+              upsertLoadedSession(copySess, {
+                explicitColor: effSolid,
                 colorMethod: effMethod,
                 solidColor: effSolid,
                 silent: true,
                 skipHistory: true,
               });
-              maskSelectionOnObject(targetObj.session.session_id, `chain ${actualChain}`);
-              recordUndoCheckpoint(
-                `Color ${childSess.name} (${effSolid || effMethod})`,
-                beforeSnap
+              const linked = objectsRef.current.map((o) =>
+                o.session.session_id === copySess.session_id
+                  ? {
+                      ...o,
+                      derivedFrom: {
+                        parentSid: targetObj.session.session_id,
+                        parentName: targetObj.session.name,
+                        chain: actualChain,
+                      },
+                    }
+                  : o
               );
+              objectsRef.current = linked;
+              setObjects(linked);
+              // Keep the parent active so follow-up `color X, chain B` keeps targeting it.
+              const parentNow = linked.find((o) => o.session.session_id === targetObj.session.session_id);
+              if (parentNow) {
+                activeObjectRef.current = parentNow;
+                setActiveSessionId(parentNow.session.session_id);
+              }
+              recordUndoCheckpoint(`Color chain copy '${copyName}'`, beforeSnap);
               appendLog(
                 "ok",
-                `Created '${childSess.name}' and colored by ${effSolid || effMethod}`
+                `Created '${copyName}' (${copySess.counts.atoms} atoms) colored ${colorDesc} from '${targetObj.session.name}'${scopeNote}; parent intact: ${parentAtoms} atoms, ${targetObj.session.chains.length} chains`
               );
               return;
             }
@@ -2085,6 +2391,48 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                 objName ? objName + (innerExpr === "all" ? "" : ` and ${innerExpr}`) : parsed.expr
               }' by ${parsed.solidColor || parsed.colorMethod}`
             );
+            return;
+          }
+
+          case "alter": {
+            const { targetSid, innerExpr } = resolveTargetAndExpr(parsed.expr);
+            if (!targetSid) throw new Error("No active structure loaded");
+            const targetObj = liveObjects.find((o) => o.session.session_id === targetSid);
+            if (!targetObj?.session.editable) {
+              throw new Error(`alter: '${targetObj?.session.name ?? "object"}' is view-only`);
+            }
+            const named = Object.values(liveSelections).find(
+              (sel) => sel.name.toLowerCase() === innerExpr.toLowerCase()
+            );
+            let keys: ResidueKey[];
+            if (named) {
+              keys = named.residues;
+            } else {
+              if (!viewerRef.current) throw new Error("3D viewer not ready");
+              assertValidSelection(innerExpr);
+              keys = viewerRef.current.resolveSelection(innerExpr, targetSid);
+            }
+            if (keys.length === 0) throw new Error(`alter: selection '${parsed.expr}' matched 0 residues`);
+            const beforeSnap = captureCurrentSnapshot();
+            const updated = await editorApplyOp(targetSid, {
+              op: "alter_chain",
+              residues: keys,
+              new: parsed.value,
+            });
+            recordUndoCheckpoint(`Alter chain='${parsed.value}'`, beforeSnap);
+            const { op_info: opInfo, ...summary } = updated;
+            replaceSessionSummary(summary);
+            if (named) {
+              // residue keys of the selection now point at the old chain ID
+              setSelections((prev) => ({ ...prev, [named.name]: { ...named, residues: [] } }));
+            }
+            appendLog("ok", `Alter: modified ${opInfo?.atoms ?? 0} atoms.`);
+            return;
+          }
+
+          case "match_chains": {
+            const [mob, tgt] = resolvePairObjects(parsed.mobile, parsed.target);
+            await handleApplyChainMapping(mob.session.session_id, tgt.session.session_id);
             return;
           }
 
@@ -2247,6 +2595,14 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
             await handleSaveAs(undefined, parsed.path);
             return;
 
+          case "save_session":
+            await handleSaveSession(parsed.path);
+            return;
+
+          case "load_session":
+            await handleOpenSessionPath(parsed.path);
+            return;
+
           case "bg_color":
             recordUndoCheckpoint(`Background ${parsed.color}`);
             bgColorRef.current = parsed.color;
@@ -2273,9 +2629,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
             const res = await editorRmsd(o1.session.session_id, o2.session.session_id);
             appendLog(
               "ok",
-              `RMSD(${o1.session.name}, ${o2.session.name}) = ${res.rmsd.toFixed(
-                3
-              )} Å (${res.aligned_ca} Cα, pairs: ${res.chain_pairs.join("; ")})`
+              `RMSD(${o1.session.name}, ${o2.session.name}): ${describeRmsd(res.rmsd, res.aligned_ca, res)}; chain pairs ${res.chain_pairs.join("; ")}`
             );
             return;
           }
@@ -2486,16 +2840,18 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       handleDeleteAll,
       handleHideRep,
       handleOpenPath,
+      handleOpenSessionPath,
       handleRedo,
       handleReinitialize,
       handleSaveAs,
       handleSavePng,
+      handleSaveSession,
       handleSelectExpr,
       handleShowRep,
       handleUndo,
-      maskSelectionOnObject,
       openPlotDrawer,
       recordUndoCheckpoint,
+      replaceSessionSummary,
       runEditOp,
       runScriptByPath,
       upsertLoadedSession,
@@ -2587,7 +2943,11 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         handleOpenPicker();
       } else if ((e.ctrlKey || e.metaKey) && keyLower === "s") {
         e.preventDefault();
-        handleSaveAs();
+        if (e.shiftKey) {
+          void handleSaveSessionAs();
+        } else {
+          void handleSaveSession();
+        }
       } else if (e.key === "Delete") {
         if (activeObject?.session.editable && activeSele.length > 0) {
           e.preventDefault();
@@ -2608,7 +2968,8 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
     activeSele.length,
     handleDeleteSelected,
     handleOpenPicker,
-    handleSaveAs,
+    handleSaveSession,
+    handleSaveSessionAs,
     isActive,
   ]);
 
@@ -2659,7 +3020,13 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-[#161210] text-[#f2eae4]">
       <MenuBar
+        sequenceMode={sequenceMode}
+        onSetSequenceMode={(mode) => {
+          setSequenceMode(mode);
+          setShowSeq(true);
+        }}
         hasActive={Boolean(activeObject)}
+        hasObjects={objects.length > 0}
         editable={Boolean(activeObject?.session.editable)}
         canUndo={historyMeta.canUndo}
         canRedo={historyMeta.canRedo}
@@ -2670,7 +3037,12 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         showConsole={showConsole}
         showAxes={showAxes}
         bgDark={bgColor !== "#ffffff" && bgColor !== "#f8fafc"}
+        recentSessions={recentSessions}
         onOpenFile={handleOpenPicker}
+        onOpenSession={() => void handleOpenSessionPicker()}
+        onOpenRecentSession={(p) => void handleOpenSessionPath(p)}
+        onSaveSession={() => void handleSaveSession()}
+        onSaveSessionAs={() => void handleSaveSessionAs()}
         onRunScript={() => void handleRunScriptPicker()}
         onSaveAs={(fmt) => handleSaveAs(fmt)}
         onCloseActive={() => activeObject && handleCloseObject(activeObject.session.session_id)}
@@ -2875,11 +3247,73 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
             e.target.value = "";
           }}
         />
+        <input
+          ref={sessionInputRef}
+          type="file"
+          accept=".eumbra"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) {
+              void handleUploadSessionFile(f);
+            }
+            e.target.value = "";
+          }}
+        />
       </div>
+
+      {toast && (
+        <div
+          data-testid="workbench-toast"
+          className={`flex items-center justify-between border-b px-3 py-1 text-[11px] font-medium ${
+            toast.kind === "err"
+              ? "border-[#b84a39] bg-[#3a1814] text-[#f2eae4]"
+              : "border-[#c68b59]/60 bg-[#2b231e] text-[#f2eae4]"
+          }`}
+        >
+          <span>{toast.text}</span>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            className="ml-3 text-[10px] text-[#b0a195] hover:text-[#f2eae4]"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Top SEQ Strip */}
       {showSeq && (
         <SequenceStrip
+          sequenceMode={sequenceMode}
+          onChangeSequenceMode={setSequenceMode}
+          onChainAction={(action, chainIds) => {
+            const obj = activeObjectRef.current;
+            if (!obj || chainIds.length === 0) return;
+            const name = obj.session.name;
+            if (action === "rename") {
+              setModal({ kind: "rename_chain", sid: obj.session.session_id, oldChain: chainIds[0], newChain: "" });
+              return;
+            }
+            const run = async () => {
+              for (const ch of chainIds) {
+                if (action === "copy") {
+                  const copyName = freeObjectName(
+                    `${name}_chain_${ch}`,
+                    objectsRef.current.map((o) => o.session.name)
+                  );
+                  await execSingleRef.current(`create ${copyName}, ${name} and chain ${ch}`);
+                } else if (action === "hide") {
+                  for (const rep of ["cartoon", "sticks", "spheres", "lines", "surface"]) {
+                    await execSingleRef.current(`hide ${rep}, ${name} and chain ${ch}`);
+                  }
+                } else if (action === "show") {
+                  await execSingleRef.current(`show cartoon, ${name} and chain ${ch}`);
+                }
+              }
+            };
+            void run();
+          }}
           objectName={activeObject?.session.name || ""}
           editable={Boolean(activeObject?.session.editable)}
           chains={activeObject?.session.chains || []}
@@ -2996,6 +3430,11 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
             onReinitialize={() => {
               void handleReinitialize();
             }}
+            lastRecentSession={recentSessions.find((r) => r.exists) || null}
+            onResumeLastSession={() => {
+              const latest = recentSessions.find((r) => r.exists);
+              if (latest) void handleOpenSessionPath(latest.path);
+            }}
           />
 
           {showConsole && (
@@ -3022,6 +3461,8 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                 objectNames={objects.map((o) => o.session.name)}
                 selectionNames={Object.keys(selections)}
                 aliasNames={Object.keys(aliases)}
+                commandHistory={consoleHistory}
+                onCommandHistoryChange={setConsoleHistory}
                 onHint={(text) => appendLog("info", text)}
                 onExecute={handleExecuteCommand}
                 onClear={() => setLogs([])}
@@ -3060,6 +3501,14 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
             activeSessionId={activeObject?.session.session_id || ""}
             selections={selections}
             superposeState={superposeState}
+            onMatchChains={() => {
+              const [natSid, modSid] = superposeState.pairSids;
+              if (natSid && modSid) void handleApplyChainMapping(modSid, natSid);
+            }}
+            onSaveCorrected={() => {
+              const modSid = superposeState.pairSids[1];
+              if (modSid) void handleSaveCorrected(modSid);
+            }}
             onSuperposeModeChange={(mode) =>
               setSuperposeState((prev) => ({ ...prev, mode }))
             }

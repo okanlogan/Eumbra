@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import sys
 from pathlib import Path
 from PyInstaller.compat import is_darwin, is_linux, is_win
@@ -19,6 +20,21 @@ if str(ROOT) not in sys.path:
 
 from backend.config import APP_VERSION  # noqa: E402
 
+assets_dir = ROOT / "packaging" / "assets"
+required_icons = (
+    assets_dir / "eumbra_icon.png",
+    assets_dir / "eumbra.ico",
+    assets_dir / "eumbra.icns",
+    ROOT / "frontend" / "public" / "favicon.png",
+    ROOT / "frontend" / "public" / "eumbra-logo.png",
+)
+if any(not p.is_file() for p in required_icons):
+    _build_spec = importlib.util.spec_from_file_location("eumbra_build", SPEC_DIR / "build.py")
+    if _build_spec and _build_spec.loader:
+        _build_mod = importlib.util.module_from_spec(_build_spec)
+        _build_spec.loader.exec_module(_build_mod)
+        _build_mod.ensure_icons(ROOT)
+
 frontend_dist = ROOT / "frontend" / "dist"
 if not (frontend_dist / "index.html").exists():
     raise SystemExit("frontend/dist/index.html missing — run 'npm --prefix frontend run build' first.")
@@ -27,6 +43,9 @@ datas = [
     (str(ROOT / "backend" / "engines" / "scripts"), "backend/engines/scripts"),
     (str(frontend_dist), "frontend/dist"),
 ]
+
+if assets_dir.exists():
+    datas.append((str(assets_dir), "packaging/assets"))
 
 if (ROOT / "bin").exists():
     datas.append((str(ROOT / "bin"), "bin"))
@@ -114,6 +133,12 @@ a = Analysis(
 
 pyz = PYZ(a.pure)
 
+exe_icon = (
+    str(assets_dir / "eumbra.ico")
+    if is_win and (assets_dir / "eumbra.ico").is_file()
+    else (str(assets_dir / "eumbra.icns") if is_darwin and (assets_dir / "eumbra.icns").is_file() else None)
+)
+
 exe = EXE(
     pyz,
     a.scripts,
@@ -126,6 +151,7 @@ exe = EXE(
     upx=False,
     console=False,
     disable_windowed_traceback=False,
+    icon=exe_icon,
 )
 
 coll = COLLECT(
@@ -142,6 +168,7 @@ if is_darwin:
     app = BUNDLE(
         coll,
         name="Eumbra.app",
+        icon=str(assets_dir / "eumbra.icns") if (assets_dir / "eumbra.icns").is_file() else None,
         bundle_identifier="org.eumbra.desktop",
         version=APP_VERSION,
     )

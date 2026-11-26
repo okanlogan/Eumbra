@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..core.editor import SESSIONS, EditorError, SessionNotFoundError
 from ..core.structure_io import StructureError
@@ -36,11 +36,14 @@ class EditOpRequest(BaseModel):
         "delete_chains",
         "rename_chain",
         "delete_residues",
+        "relabel_chains",
+        "alter_chain",
     ]
     chains: list[str] | None = None
     old: str | None = None
     new: str | None = None
     residues: list[dict[str, Any]] | None = None
+    mapping: dict[str, str] | None = None
 
 
 class CropRequest(BaseModel):
@@ -54,7 +57,7 @@ class SaveRequest(BaseModel):
 
 
 class InterfaceRequest(BaseModel):
-    cutoff: float = 4.5
+    cutoff: float = Field(default=4.5, gt=0.0, le=30.0)
 
 
 class SasaRequest(BaseModel):
@@ -165,6 +168,20 @@ def editor_align(req: AlignRequest):
         raise _handle_err(exc) from exc
 
 
+class ApplyMappingRequest(BaseModel):
+    mobile_sid: str
+    target_sid: str
+
+
+@router.post("/apply-chain-mapping")
+def editor_apply_chain_mapping(req: ApplyMappingRequest):
+    """Relabel the mobile's chain IDs to its optimal partners in the target (undoable)."""
+    try:
+        return SESSIONS.apply_chain_mapping(req.mobile_sid, req.target_sid)
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
 @router.get("/{sid}")
 def editor_get(sid: str):
     try:
@@ -192,6 +209,7 @@ def editor_op(sid: str, req: EditOpRequest):
             old_chain=req.old,
             new_chain=req.new,
             residues=req.residues,
+            mapping=req.mapping,
         )
     except Exception as exc:
         raise _handle_err(exc) from exc
@@ -201,6 +219,14 @@ def editor_op(sid: str, req: EditOpRequest):
 def editor_crop(sid: str, req: CropRequest):
     try:
         return SESSIONS.crop(sid, req.residues, new_name=req.name)
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
+@router.post("/{sid}/extract")
+def editor_extract(sid: str, req: CropRequest):
+    try:
+        return SESSIONS.extract(sid, req.residues, new_name=req.name)
     except Exception as exc:
         raise _handle_err(exc) from exc
 

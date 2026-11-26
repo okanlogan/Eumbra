@@ -1,6 +1,9 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { chainResidueKeys, fullySelectedChains, nextChainSelection } from "../../lib/chainSelection";
 import { getPymolChainColor } from "../../lib/pymolColors";
-import type { EditorChain, ResidueKey } from "../../types/api";
+import type { EditorChain, ResidueKey, SequenceMode } from "../../types/api";
+
+export type ChainTokenAction = "rename" | "copy" | "hide" | "show";
 
 export interface SequenceObjectOption {
   sessionId: string;
@@ -23,6 +26,9 @@ interface SequenceStripProps {
   onDeleteSelected: () => void;
   onCropSelected: () => void;
   onClearSelection: () => void;
+  sequenceMode?: SequenceMode;
+  onChangeSequenceMode?: (mode: SequenceMode) => void;
+  onChainAction?: (action: ChainTokenAction, chains: string[]) => void;
 }
 
 function keyStr(chain: string, seq: number, icode: string): string {
@@ -43,9 +49,25 @@ export default function SequenceStrip({
   onDeleteSelected,
   onCropSelected,
   onClearSelection,
+  sequenceMode = "residues",
+  onChangeSequenceMode,
+  onChainAction,
 }: SequenceStripProps) {
   const [dragStart, setDragStart] = useState<{ chain: string; index: number } | null>(null);
   const lastClickRef = useRef<{ chain: string; index: number } | null>(null);
+  const chainAnchorRef = useRef<string | null>(null);
+  const [chainMenu, setChainMenu] = useState<{ x: number; y: number; chains: string[] } | null>(null);
+
+  useEffect(() => {
+    if (!chainMenu) return;
+    const close = () => setChainMenu(null);
+    window.addEventListener("mousedown", close);
+    window.addEventListener("keydown", close);
+    return () => {
+      window.removeEventListener("mousedown", close);
+      window.removeEventListener("keydown", close);
+    };
+  }, [chainMenu]);
 
   const selectedSet = useMemo(() => {
     const s = new Set<string>();
@@ -114,6 +136,52 @@ export default function SequenceStrip({
     selectRange(chainObj, dragStart.index, idx, false);
   };
 
+  const chainOrder = chains.map((c) => c.name);
+  const selectedChains = fullySelectedChains(chains, selectedResidues);
+
+  const handleChainClick = (e: React.MouseEvent, chainId: string) => {
+    e.preventDefault();
+    const next = nextChainSelection(
+      selectedChains,
+      chainId,
+      chainOrder,
+      { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey },
+      chainAnchorRef.current
+    );
+    chainAnchorRef.current = next.anchor;
+    onChangeSelection(chainResidueKeys(chains, next.selection));
+  };
+
+  const handleChainContext = (e: React.MouseEvent, chainId: string) => {
+    e.preventDefault();
+    let target = selectedChains;
+    if (!selectedChains.includes(chainId)) {
+      target = [chainId];
+      chainAnchorRef.current = chainId;
+      onChangeSelection(chainResidueKeys(chains, target));
+    }
+    setChainMenu({ x: e.clientX, y: e.clientY, chains: target });
+  };
+
+  const modeToggle = onChangeSequenceMode ? (
+    <span className="inline-flex overflow-hidden rounded border border-[#362b24]" data-testid="seq-mode-toggle">
+      {(["residues", "chains"] as SequenceMode[]).map((m) => (
+        <button
+          key={m}
+          type="button"
+          data-testid={`seq-mode-${m}`}
+          onClick={() => onChangeSequenceMode(m)}
+          title={m === "residues" ? "Show residue codes" : "Show PyMOL-style chain identifiers"}
+          className={`px-1.5 py-0.5 text-[10px] font-semibold ${
+            sequenceMode === m ? "bg-[#8c5a32] text-[#f2eae4]" : "bg-[#201a16] text-[#b0a195] hover:text-[#f2eae4]"
+          }`}
+        >
+          {m === "residues" ? "Residues" : "Chains"}
+        </button>
+      ))}
+    </span>
+  ) : null;
+
   if (objects.length === 0) {
     return (
       <div
@@ -135,6 +203,7 @@ export default function SequenceStrip({
       <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-[10px] text-[#7c6d62]">
         <div className="flex items-center gap-1.5">
           <span>SEQ:</span>
+          {modeToggle}
           {activeObjMeta && (
             <span
               className="inline-block h-2 w-2 shrink-0 rounded-full border border-white/20"
@@ -158,7 +227,9 @@ export default function SequenceStrip({
             <span className="font-semibold text-[#f2eae4]">{objectName}</span>
           )}
           <span className="text-[#7c6d62]">
-            (click / drag / Shift+click / Ctrl+click to select)
+            {sequenceMode === "chains"
+              ? "(click chain / Ctrl+click add / Shift+click range / right-click menu)"
+              : "(click / drag / Shift+click / Ctrl+click to select)"}
           </span>
         </div>
 
@@ -180,10 +251,10 @@ export default function SequenceStrip({
               type="button"
               disabled={!editable}
               onClick={onCropSelected}
-              title="Crop selection to a new object"
+              title="Copy selected residues into a new object (keeps parent intact)"
               className="border border-[#362b24] bg-[#201a16] px-1.5 py-0.5 text-[10px] font-medium text-[#f2eae4] hover:border-[#c68b59] disabled:opacity-40"
             >
-              Crop
+              Copy to Object
             </button>
             <button
               type="button"
@@ -197,7 +268,67 @@ export default function SequenceStrip({
         )}
       </div>
 
-      {chains.length === 0 ? (
+      {chains.length > 0 && sequenceMode === "chains" ? (
+        <div className="flex flex-wrap items-center gap-1 py-0.5" data-testid="seq-chain-tokens">
+          <span className="mr-1 text-[11px] font-bold text-[#b0a195]">/{objectName}//</span>
+          {chains.map((ch) => {
+            const color = getPymolChainColor(ch.name, colorByChain ? paletteIndex : 0);
+            const isSel = selectedChains.includes(ch.name);
+            const poly = ch.residues.filter((r) => !r.het && !r.water).length;
+            const other = ch.residues.length - poly;
+            return (
+              <button
+                key={ch.name}
+                type="button"
+                data-testid={`seq-chain-token-${ch.name}`}
+                data-selected={isSel ? "true" : "false"}
+                title={`Chain ${ch.name}: ${poly} residue(s)${other ? ` + ${other} het/water` : ""} — click to select, right-click for actions`}
+                onMouseDown={(e) => e.button === 0 && handleChainClick(e, ch.name)}
+                onContextMenu={(e) => handleChainContext(e, ch.name)}
+                className={`min-w-[26px] rounded border px-1.5 py-0.5 text-center text-[11px] font-bold leading-4 ${
+                  isSel ? "border-[#f2eae4] text-[#0e0b0a]" : "border-transparent text-[#0e0b0a] opacity-85 hover:opacity-100"
+                }`}
+                style={{ backgroundColor: color, boxShadow: isSel ? "0 0 0 2px rgba(242,234,228,0.55)" : undefined }}
+              >
+                {ch.name}
+              </button>
+            );
+          })}
+          {chainMenu && onChainAction && (
+            <div
+              data-testid="seq-chain-menu"
+              onMouseDown={(e) => e.stopPropagation()}
+              className="fixed z-50 min-w-[190px] rounded border border-[#362b24] bg-[#161210] py-1 font-sans text-[11px] text-[#f2eae4] shadow-xl"
+              style={{ left: chainMenu.x, top: chainMenu.y }}
+            >
+              <div className="px-3 pb-1 text-[10px] text-[#7c6d62]">Chain {chainMenu.chains.join(", ")}</div>
+              {(
+                [
+                  ["rename", "Rename Chain…", !editable || chainMenu.chains.length !== 1],
+                  ["copy", "Copy Chain as Object", !editable],
+                  ["hide", "Hide", false],
+                  ["show", "Show", false],
+                ] as Array<[ChainTokenAction, string, boolean]>
+              ).map(([action, label, disabled]) => (
+                <button
+                  key={action}
+                  type="button"
+                  disabled={disabled}
+                  data-testid={`seq-chain-menu-${action}`}
+                  onClick={() => {
+                    const target = chainMenu.chains;
+                    setChainMenu(null);
+                    onChainAction(action, target);
+                  }}
+                  className="block w-full px-3 py-1 text-left hover:bg-[#8c5a32] disabled:opacity-40 disabled:hover:bg-transparent"
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : chains.length === 0 ? (
         <div className="py-1 text-[10px] text-[#7c6d62]">
           No polymer sequence rows in {objectName} (view-only format).
         </div>

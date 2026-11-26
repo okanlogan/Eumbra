@@ -18,6 +18,7 @@ import {
 } from "../../lib/pymolColors";
 import {
   extractResidueKeysFromAtoms,
+  occludedChainsFor,
   parseSelectionExpr,
   residuesToSpec,
   type SelectionContext,
@@ -50,6 +51,7 @@ export interface WorkbenchViewerHandle {
   clip: (mode: "slab" | "near" | "far", value: number) => void;
   getView: () => number[];
   setView: (vals: number[]) => void;
+  animateView: (vals: number[], durationMs?: number) => void;
   setBackground: (hex: string) => void;
   resize: () => void;
   resolveSelection: (expr: string, sessionId?: string) => ResidueKey[];
@@ -92,6 +94,8 @@ interface WorkbenchViewerProps {
   onSaveHighResPng?: () => void;
   onDeleteAll?: () => void;
   onReinitialize?: () => void;
+  lastRecentSession?: { name: string; path: string } | null;
+  onResumeLastSession?: () => void;
 }
 
 function plddtColor(atom: any): string {
@@ -208,6 +212,22 @@ function rotateVecByQuat(
 
 const SMALL_MOL_FORMATS = new Set(["sdf", "mol2", "pdbqt", "gro", "xyz"]);
 
+/**
+ * True when `copyModel`'s chain `chain` occupies the same coordinates as the parent's chain (the copy
+ * has not been moved relative to the parent). Compares atom counts plus a few sampled CA positions.
+ */
+function chainCoincides(parentModel: any, copyModel: any, chain: string): boolean {
+  const pa = parentModel.selectedAtoms({ chain, atom: "CA" }) as any[];
+  const ca = copyModel.selectedAtoms({ chain, atom: "CA" }) as any[];
+  if (pa.length === 0 || pa.length !== ca.length) return false;
+  const idx = [0, Math.floor(pa.length / 2), pa.length - 1];
+  return idx.every((i) => {
+    const a = pa[i];
+    const b = ca[i];
+    return Math.abs(a.x - b.x) + Math.abs(a.y - b.y) + Math.abs(a.z - b.z) < 0.01;
+  });
+}
+
 function clearAtomStyleKeys(
   glModel: any,
   selSpec: Record<string, any>,
@@ -255,6 +275,8 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
       onSaveHighResPng,
       onDeleteAll,
       onReinitialize,
+      lastRecentSession,
+      onResumeLastSession,
     },
     ref
   ) {
@@ -733,6 +755,23 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
             obj.session.session_id === activeSessionId
         );
 
+        const visibleSurfaceLayers = obj.layers.filter((l) => l.visible && l.method === "surface");
+        // Render-time only: chains drawn by a visible chain copy (e.g. `5FJV_chain_A`) are skipped
+        // on the parent to avoid Z-fighting. The parent's atoms/data are never modified. A chain is
+        // skipped only while the copy still sits exactly on it (after `align` moves either object,
+        // both are drawn so nothing ever disappears from where it really is).
+        const occluded = occludedChainsFor(obj.session.session_id, objects).filter((ch) => {
+          const copy = objects.find(
+            (o) =>
+              o.visible &&
+              o.derivedFrom?.parentSid === obj.session.session_id &&
+              o.derivedFrom.chain === ch
+          );
+          const copyModel = copy ? glModelsRef.current.get(copy.session.session_id)?.glModel : null;
+          return copyModel ? chainCoincides(glModel, copyModel, ch) : false;
+        });
+        const occludedSpec = occluded.length > 0 ? { chain: occluded } : null;
+
         for (const layer of obj.layers) {
           if (!layer.visible) continue;
           let selSpec: Record<string, any> = {};
@@ -746,6 +785,24 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
           const colProps = buildLayerColorProps(layer, obj);
 
           if (layer.method === "surface") {
+            const surfIdx = visibleSurfaceLayers.findIndex((sl) => sl.id === layer.id);
+            const laterSurfSpecs: Record<string, any>[] = [];
+            if (surfIdx >= 0) {
+              for (const later of visibleSurfaceLayers.slice(surfIdx + 1)) {
+                try {
+                  laterSurfSpecs.push(parseSelectionExpr(later.selection, selCtx));
+                } catch {
+                  // ignore malformed later layer
+                }
+              }
+            }
+            const surfExclusions = [
+              ...laterSurfSpecs.map((ls) => ({ not: ls })),
+              ...(occludedSpec ? [{ not: occludedSpec }] : []),
+            ];
+            const effectiveSurfSpec =
+              surfExclusions.length > 0 ? { and: [selSpec, ...surfExclusions] } : selSpec;
+
             const surfType =
               obj.session.counts.atoms > 25000
                 ? $3Dmol.SurfaceType.VDW
@@ -757,8 +814,8 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
             viewer.addSurface(
               surfType,
               surfStyle,
-              { model: glModel, ...selSpec },
-              undefined,
+              { model: glModel, ...effectiveSurfSpec },
+              { model: glModel },
               undefined,
               () => {
                 if (renderGenRef.current === gen && viewerRef.current) {
@@ -839,6 +896,10 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
               true
             );
           }
+        }
+
+        if (occludedSpec) {
+          glModel.setStyle(occludedSpec, {});
         }
 
         // Labels
@@ -1070,6 +1131,20 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         viewer.render();
         updateGizmoFromView(viewer.getView?.());
       },
+      animateView(vals: number[], durationMs = 450) {
+        if (!Array.isArray(vals) || vals.length < 8) return;
+        const target: View8 = [
+          Number(vals[0] || 0),
+          Number(vals[1] || 0),
+          Number(vals[2] || 0),
+          Number(vals[3] || 0),
+          Number(vals[4] ?? 0),
+          Number(vals[5] ?? 0),
+          Number(vals[6] ?? 0),
+          Number(vals[7] ?? 1),
+        ];
+        animateToView(target, { durationMs });
+      },
       setBackground(hex: string) {
         const viewer = viewerRef.current;
         if (!viewer) return;
@@ -1283,9 +1358,22 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
             <div className="border border-[#362b24] bg-[#161210]/90 px-5 py-4 text-center text-xs text-[#b0a195]">
               <div className="font-semibold text-[#f2eae4]">Eumbra — Fovea 3D Workbench</div>
               <div className="mt-1 text-[#b0a195]">
-                Drop a structure (.pdb, .cif, .gz, .sdf, .mol2, .gro), click{" "}
+                Drop a structure (.pdb, .cif, .gz, .sdf, .mol2, .gro) or `.eumbra` session, click{" "}
                 <span className="text-[#d9a06c]">Open File</span>, or fetch by PDB / UniProt ID.
               </div>
+              {lastRecentSession && onResumeLastSession && (
+                <div className="pointer-events-auto mt-3 flex justify-center">
+                  <button
+                    type="button"
+                    data-testid="resume-last-session-btn"
+                    onClick={onResumeLastSession}
+                    title={lastRecentSession.path}
+                    className="border border-[#c68b59]/60 bg-[#2b231e] px-3 py-1.5 text-[11px] font-semibold text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#3a2e26]"
+                  >
+                    Resume Last Session ({lastRecentSession.name})
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         )}

@@ -30,6 +30,40 @@ class StructureError(Exception):
     """Raised when a structure file is empty, corrupted, or unparseable."""
 
 
+# PDB fixed columns hold coordinates as %8.3f: anything outside [-999.999, 9999.999] loses decimals
+# (gemmi squeezes e.g. -50000.5 into 8 chars, i.e. 0.1 A precision). Use mmCIF for such structures.
+PDB_COORD_MIN = -999.9995
+PDB_COORD_MAX = 9999.9995
+
+
+def coords_fit_pdb(st: gemmi.Structure) -> bool:
+    """True when every coordinate of every model can be written to PDB at full 0.001 A precision."""
+    for model in st:
+        for ch in model:
+            for res in ch:
+                for a in res:
+                    p = a.pos
+                    if not (
+                        PDB_COORD_MIN < p.x < PDB_COORD_MAX
+                        and PDB_COORD_MIN < p.y < PDB_COORD_MAX
+                        and PDB_COORD_MIN < p.z < PDB_COORD_MAX
+                    ):
+                        return False
+    return True
+
+
+def pdb_text_is_lossless(st: gemmi.Structure, max_atoms: int = 99999) -> bool:
+    """PDB text is a faithful serialization: 1-char chain IDs, <= 99,999 atoms, coordinates in range."""
+    if len(st) == 0:
+        return True
+    model = st[0]
+    if any(len(ch.name.strip()) != 1 for ch in model):
+        return False
+    if sum(len(res) for ch in model for res in ch) > max_atoms:
+        return False
+    return coords_fit_pdb(st)
+
+
 @dataclass
 class LoadedStructure:
     """Container for a sanitized and parsed macromolecular structure."""
@@ -460,9 +494,7 @@ def prepare_mmcif(st: gemmi.Structure, name: str) -> gemmi.cif.Document:
 
 def to_biopython(st: gemmi.Structure, struct_id: str = "struct") -> BioStructure:
     """Convert a gemmi Structure (model 0) to a Biopython Structure."""
-    total_atoms = sum(len(res) for ch in st[0] for res in ch)
-    multi_char = any(len(ch.name) != 1 for ch in st[0])
-    if not multi_char and total_atoms <= 99999:
+    if pdb_text_is_lossless(st):
         pdb_text = st.make_pdb_string()
         parser = PDBParser(QUIET=True)
         return parser.get_structure(struct_id, io.StringIO(pdb_text))

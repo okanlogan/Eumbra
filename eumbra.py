@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
+import inspect
 import io
 import json
 import math
 import multiprocessing
+import os
+import re
 import socket
 import sys
 import threading
@@ -19,7 +23,46 @@ import uvicorn
 import webview
 
 from backend.app import create_app
-from backend.config import APP_VERSION
+from backend.config import APP_VERSION, get_resource_root, is_frozen
+from backend.platform_support import (
+    apply_windows_icon_async,
+    icon_paths,
+    missing_bundle_assets,
+    platform_icon_path,
+    runtime_window_icon,
+    set_windows_app_user_model_id,
+)
+
+MAIN_WINDOW_TITLE = "Eumbra — Fovea 3D Workbench"
+PLOTS_WINDOW_TITLE = "Eumbra — Fovea Plots"
+
+
+def _resolve_runtime_icons() -> Path | None:
+    """Return the window icon for this platform, generating icons from eumbra_icon.jpg in dev if needed."""
+    res_root = get_resource_root()
+    icons = icon_paths(res_root)
+    src_jpg = icons["png"].parent / "eumbra_icon.jpg"
+
+    if not is_frozen() and src_jpg.is_file() and any(not p.is_file() for p in icons.values()):
+        build_script = res_root / "packaging" / "build.py"
+        if build_script.is_file():
+            try:
+                spec = importlib.util.spec_from_file_location("eumbra_build", build_script)
+                if spec and spec.loader:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    mod.ensure_icons(res_root)
+            except Exception:
+                pass
+
+    return runtime_window_icon(root=res_root)
+
+
+def _webview_start_supports_icon() -> bool:
+    try:
+        return "icon" in inspect.signature(webview.start).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def _ensure_std_streams() -> None:
@@ -46,8 +89,9 @@ def _dialog_enum(name: str, legacy_name: str):
 class DesktopCoordinator:
     """Coordinates the main Workbench window and dedicated Plots child window."""
 
-    def __init__(self, base_url: str) -> None:
+    def __init__(self, base_url: str, win_ico_path: Path | None = None) -> None:
         self.base_url = base_url.rstrip("/")
+        self.win_ico_path = win_ico_path
         self.main_window: webview.Window | None = None
         self.plots_window: webview.Window | None = None
         self._smoke_folder: str | None = None
@@ -93,7 +137,7 @@ class DesktopCoordinator:
 
             plots_api = JsApi(self)
             pw = webview.create_window(
-                "Eumbra — Fovea Plots",
+                PLOTS_WINDOW_TITLE,
                 plots_url,
                 js_api=plots_api,
                 width=1180,
@@ -106,6 +150,9 @@ class DesktopCoordinator:
                 return False
             plots_api.bind_window(pw)
             pw.events.closed += self._on_plots_closed
+            if self.win_ico_path is not None:
+                # Non-blocking fallback only (pywebview without start(icon=)); never touches WinForms objects.
+                apply_windows_icon_async(PLOTS_WINDOW_TITLE, self.win_ico_path)
             self.plots_window = pw
             return True
 
@@ -267,25 +314,111 @@ def _build_smoke_structures(out_dir: Path) -> tuple[Path, Path, int]:
     return p_pdb, p_cif, atom_count
 
 
-def main() -> int:
-    _ensure_std_streams()
+def run_smoke_test(timeout: float = 20.0) -> int:
+    """Headless packaging check: assets present, embedded server serves UI + API, clean shutdown.
 
-    parser = argparse.ArgumentParser(prog="eumbra.py", description="Launch Eumbra Desktop Workbench")
+    Never creates a GUI window. Prints a JSON report and returns 0 on success, 1 on failure.
+    """
+    report: dict = {
+        "version": APP_VERSION,
+        "platform": sys.platform,
+        "frozen": is_frozen(),
+        "resource_root": str(get_resource_root()),
+        "native_icon": str(platform_icon_path()),
+        "missing_assets": missing_bundle_assets(),
+        "checks": {},
+        "error": None,
+    }
+    ok = not report["missing_assets"]
+    server = None
+    thread = None
+    try:
+        port = _find_free_port()
+        report["port"] = port
+        server, thread = _start_backend(port)
+        _wait_for_health(port, timeout=timeout)
+        base = f"http://127.0.0.1:{port}"
+        with httpx.Client(base_url=base, timeout=5.0, trust_env=False) as client:
+            root = client.get("/")
+            report["checks"]["GET /"] = root.status_code
+            ok = ok and root.status_code == 200 and "<html" in root.text.lower()
+
+            # Vite emits relative (`./assets/...`) or absolute (`/assets/...`) bundle URLs.
+            m = re.search(r'src="\.?(/assets/[^"]+\.js)"', root.text)
+            if m:
+                asset = client.get(m.group(1))
+                report["checks"][f"GET {m.group(1)}"] = asset.status_code
+                ok = ok and asset.status_code == 200
+            else:
+                report["checks"]["frontend_js_asset"] = "not referenced in index.html"
+                ok = False
+
+            for path in ("/api/health", "/api/sessions/recent"):
+                r = client.get(path)
+                report["checks"][f"GET {path}"] = r.status_code
+                ok = ok and r.status_code == 200
+    except Exception as exc:
+        report["error"] = f"{type(exc).__name__}: {exc}"
+        ok = False
+    finally:
+        if server is not None:
+            server.should_exit = True
+        if thread is not None:
+            thread.join(timeout=10.0)
+            report["clean_shutdown"] = not thread.is_alive()
+            ok = ok and not thread.is_alive()
+
+    report["ok"] = ok
+    text = json.dumps(report, indent=2)
+    print(text, flush=True)
+    report_path = os.environ.get("EUMBRA_SMOKE_REPORT", "").strip()
+    if report_path:
+        try:
+            Path(report_path).write_text(text + "\n", encoding="utf-8")
+        except OSError:
+            pass
+    return 0 if ok else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    _ensure_std_streams()
+    argv = list(sys.argv[1:] if argv is None else argv)
+
+    # Checked before argparse: macOS Finder/LaunchServices may append `-psn_*` flags.
+    if "--smoke-test" in argv:
+        return run_smoke_test()
+
+    parser = argparse.ArgumentParser(
+        prog="eumbra.py", description="Launch Eumbra Desktop Workbench", allow_abbrev=False
+    )
     parser.add_argument("--version", action="version", version=f"Eumbra {APP_VERSION}")
     parser.add_argument("--dev", action="store_true", help="Point window at Vite dev server (localhost:5173)")
     parser.add_argument("--smoke", action="store_true", help="Run automated GUI smoke check and exit")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--smoke-test", action="store_true", help="Headless server/asset check (no GUI window); exits 0 on success"
+    )
+    args, _unknown = parser.parse_known_args(argv)
+
+    # Must run before any window exists so the taskbar uses Eumbra's identity (win32 only).
+    set_windows_app_user_model_id()
+    window_icon = _resolve_runtime_icons()
+    start_has_icon = _webview_start_supports_icon()
+    # Only for pywebview builds without start(icon=). pywebview 6.x WinForms sets Form.Icon from
+    # start(icon=...) on the UI thread itself, so no cross-thread WinForms/Win32 calls are made here.
+    fallback_ico = (
+        window_icon if (sys.platform == "win32" and not start_has_icon) else None
+    )
 
     port = 8000 if args.dev else _find_free_port()
     server, _thread = _start_backend(port)
     _wait_for_health(port)
 
     target_url = "http://localhost:5173" if args.dev else f"http://127.0.0.1:{port}/"
-    coord = DesktopCoordinator(target_url)
+    coord = DesktopCoordinator(target_url, win_ico_path=fallback_ico)
     api = JsApi(coord)
 
     window = webview.create_window(
-        "Eumbra — Fovea 3D Workbench",
+        MAIN_WINDOW_TITLE,
         target_url,
         js_api=api,
         width=1500,
@@ -296,6 +429,8 @@ def main() -> int:
     api.bind_window(window)
     coord.main_window = window
     window.events.closed += coord.close_plots_window
+    if fallback_ico is not None:
+        apply_windows_icon_async(MAIN_WINDOW_TITLE, fallback_ico)
 
     if args.smoke:
         def _on_loaded() -> None:
@@ -742,7 +877,10 @@ def main() -> int:
         window.events.loaded += _on_loaded
 
     try:
-        webview.start(debug=args.dev)
+        if window_icon is not None and start_has_icon:
+            webview.start(debug=args.dev, icon=str(window_icon))
+        else:
+            webview.start(debug=args.dev)
     finally:
         server.should_exit = True
 

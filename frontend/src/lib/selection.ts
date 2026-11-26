@@ -416,6 +416,21 @@ export function resolveObjectPrefixExpr(
     }
   }
 
+  // `<obj> <sel>` without `and` (e.g. `5FJV chain A`, `5fjv Chain a`): only when the first
+  // token is exactly a loaded object name, so plain expressions are never reinterpreted.
+  const spaceMatch = /^([^\s()]+)\s+(?!and\b)(.+)$/i.exec(trimmed);
+  if (spaceMatch) {
+    const objNameCand = spaceMatch[1].toLowerCase();
+    const spaceObj = sorted.find((o) => o.name.toLowerCase() === objNameCand);
+    if (spaceObj) {
+      return {
+        targetSid: spaceObj.sessionId,
+        innerExpr: spaceMatch[2].trim(),
+        objName: spaceObj.name,
+      };
+    }
+  }
+
   const slashMatch = /^\/?([^/\s()]+)\/+([^\s]+?)(?:\s+and\s+(.+))?$/i.exec(trimmed);
   if (slashMatch) {
     const objNameCand = slashMatch[1].toLowerCase();
@@ -454,4 +469,26 @@ export function extractResidueKeysFromAtoms(atoms: any[]): ResidueKey[] {
     }
   }
   return out;
+}
+
+/** Canonical name of the non-destructive chain copy object, e.g. `5FJV_chain_A`. */
+export function chainCopyName(parentName: string, chain: string): string {
+  return `${parentName}_chain_${chain}`;
+}
+
+/**
+ * Chains of `parentSid` that must be skipped at render time because a visible chain copy
+ * (`derivedFrom.parentSid === parentSid`) is drawing them. Hidden or deleted copies never occlude.
+ */
+export function occludedChainsFor(
+  parentSid: string,
+  objects: Array<{ visible: boolean; derivedFrom?: { parentSid: string; chain: string } }>
+): string[] {
+  const out = new Set<string>();
+  for (const o of objects) {
+    if (o.visible && o.derivedFrom && o.derivedFrom.parentSid === parentSid) {
+      out.add(o.derivedFrom.chain);
+    }
+  }
+  return Array.from(out).sort();
 }

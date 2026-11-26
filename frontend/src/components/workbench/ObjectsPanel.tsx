@@ -22,6 +22,10 @@ interface ObjectsPanelProps {
     info: string;
   };
   onSuperposeModeChange: (mode: "complex" | "chain") => void;
+  /** Relabel the superposed model's chain IDs to the optimal native mapping (undoable). */
+  onMatchChains?: () => void;
+  /** Save the (corrected) model as <name>_corrected.pdb. */
+  onSaveCorrected?: () => void;
   onSuperposeChainIdxChange: (idx: number) => void;
   onSelectActive: (sid: string) => void;
   onToggleVisible: (sid: string) => void;
@@ -55,6 +59,8 @@ export default function ObjectsPanel({
   activeSessionId,
   selections,
   superposeState,
+  onMatchChains,
+  onSaveCorrected,
   onSuperposeModeChange,
   onSuperposeChainIdxChange,
   onSelectActive,
@@ -116,6 +122,32 @@ export default function ObjectsPanel({
               Single-Chain
             </button>
           </div>
+          {(onMatchChains || onSaveCorrected) && (
+            <div className="flex items-center gap-1">
+              {onMatchChains && (
+                <button
+                  type="button"
+                  data-testid="superpose-match-chains"
+                  onClick={onMatchChains}
+                  title="Relabel the model's chain IDs to the optimal native mapping in one atomic, undoable step (swaps like A<->B need no temporary IDs; coordinates unchanged)"
+                  className="flex-1 border border-[#362b24] bg-[#201a16] px-1.5 py-0.5 text-[10px] font-medium text-[#f2eae4] hover:border-[#c68b59]"
+                >
+                  Apply Chain Mapping
+                </button>
+              )}
+              {onSaveCorrected && (
+                <button
+                  type="button"
+                  data-testid="superpose-save-corrected"
+                  onClick={onSaveCorrected}
+                  title="Save the model as <name>_corrected.pdb"
+                  className="flex-1 border border-[#362b24] bg-[#201a16] px-1.5 py-0.5 text-[10px] font-medium text-[#f2eae4] hover:border-[#c68b59]"
+                >
+                  Save Corrected…
+                </button>
+              )}
+            </div>
+          )}
           {superposeState.mode === "chain" && superposeState.chains.length > 0 && (
             <select
               value={superposeState.chainIdx}

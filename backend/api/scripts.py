@@ -145,6 +145,8 @@ def read_pml_script(req: ScriptPathRequest):
 @router.post("/run-python")
 def run_python_script(req: RunPythonRequest):
     script_path = _resolve_existing_file(req.path)
+    if script_path.suffix.lower() != ".py":
+        raise HTTPException(status_code=400, detail=f"Not a Python script (.py): {script_path.name}")
     work_dir = get_jobs_dir() / "_scripts" / uuid.uuid4().hex[:12]
     work_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()

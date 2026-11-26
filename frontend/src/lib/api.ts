@@ -5,8 +5,11 @@ import type {
   ConvertFileResult,
   EditorSessionBrief,
   EditorSessionSummary,
+  EumbraSessionPayload,
+  EumbraSessionRestoreResponse,
   ExternalScriptResponse,
   RamachandranResponse,
+  RecentSessionEntry,
   ResidueKey,
   ResidueProfilesResponse,
   ScriptPythonResponse,
@@ -88,6 +91,47 @@ export async function startBatch(payload: {
 
 export async function fetchJob(jobId: string): Promise<BatchJob> {
   return requestJson(`/api/jobs/${encodeURIComponent(jobId)}`);
+}
+
+/** Relabel the mobile's chain IDs to its optimal partners in the target (undoable on the backend). */
+export async function editorApplyChainMapping(
+  mobile_sid: string,
+  target_sid: string
+): Promise<{
+  mobile: EditorSessionSummary;
+  mapping: Record<string, string>;
+  changed: boolean;
+  description: string;
+  displaced: Record<string, string>;
+}> {
+  return requestJson("/api/editor/apply-chain-mapping", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mobile_sid, target_sid }),
+  });
+}
+
+/** Batch pair: model with chain IDs relabelled to the optimal native mapping (optionally written to disk). */
+export async function fetchCorrectedModel(payload: {
+  job_id: string;
+  pair_id: string;
+  output_path?: string;
+  format?: "pdb" | "cif";
+}): Promise<{
+  name: string;
+  filename: string;
+  format: string;
+  data: string;
+  mapping: Record<string, string>;
+  description: string;
+  displaced: Record<string, string>;
+  path: string | null;
+}> {
+  return requestJson("/api/viewer/corrected-model", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function superposePair(payload: {
@@ -269,13 +313,16 @@ export async function editorApplyOp(
       | "keep_standard_aa"
       | "delete_chains"
       | "rename_chain"
-      | "delete_residues";
+      | "delete_residues"
+      | "relabel_chains"
+      | "alter_chain";
     chains?: string[];
     old?: string;
     new?: string;
     residues?: ResidueKey[];
+    mapping?: Record<string, string>;
   }
-): Promise<EditorSessionSummary> {
+): Promise<EditorSessionSummary & { op_info?: { atoms?: number; description?: string; displaced?: Record<string, string> } }> {
   return requestJson(`/api/editor/${encodeURIComponent(sid)}/op`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -289,6 +336,18 @@ export async function editorCrop(
   name?: string
 ): Promise<EditorSessionSummary> {
   return requestJson(`/api/editor/${encodeURIComponent(sid)}/crop`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ residues, name }),
+  });
+}
+
+export async function editorExtract(
+  sid: string,
+  residues: ResidueKey[],
+  name?: string
+): Promise<{ extracted: EditorSessionSummary; source: EditorSessionSummary }> {
+  return requestJson(`/api/editor/${encodeURIComponent(sid)}/extract`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ residues, name }),
@@ -354,10 +413,25 @@ export async function editorSasa(
   });
 }
 
+/** PyMOL `align`-equivalent outlier-rejected RMSD returned alongside the full-length value. */
+export interface PrunedRmsdInfo {
+  pruned_rmsd?: number;
+  pruned_ca?: number;
+  pruned_cycles?: number;
+}
+
+/** Console wording shared by rms / align / measure rmsd: always say which RMSD is which. */
+export function describeRmsd(rmsd: number, nCa: number, info: PrunedRmsdInfo): string {
+  const full = `full-length Cα RMSD = ${rmsd.toFixed(3)} Å (${nCa} Cα, all sequence-matched pairs)`;
+  if (info.pruned_rmsd === undefined || info.pruned_ca === undefined) return full;
+  const pct = nCa > 0 ? Math.round((100 * info.pruned_ca) / nCa) : 0;
+  return `${full} | PyMOL-style pruned = ${info.pruned_rmsd.toFixed(3)} Å (${info.pruned_ca}/${nCa} Cα kept, ${pct}%)`;
+}
+
 export async function editorRmsd(
   sid_a: string,
   sid_b: string
-): Promise<{ rmsd: number; aligned_ca: number; chain_pairs: string[] }> {
+): Promise<{ rmsd: number; aligned_ca: number; chain_pairs: string[] } & PrunedRmsdInfo> {
   return requestJson("/api/editor/rmsd", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -373,7 +447,7 @@ export async function editorAlign(
   rmsd: number;
   aligned_ca_count: number;
   chain_pairs: string[];
-}> {
+} & PrunedRmsdInfo> {
   return requestJson("/api/editor/align", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -465,5 +539,60 @@ export async function runPymolScript(path: string): Promise<ExternalScriptRespon
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ path }),
+  });
+}
+
+export async function fetchRecentSessions(): Promise<{ recent_sessions: RecentSessionEntry[] }> {
+  return requestJson("/api/sessions/recent");
+}
+
+export async function saveWorkbenchSession(
+  path: string,
+  session: EumbraSessionPayload,
+  compress = true
+): Promise<{ status: string; path: string; bytes: number; recent_sessions: RecentSessionEntry[] }> {
+  return requestJson("/api/sessions/save", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path, session, compress }),
+  });
+}
+
+export async function exportWorkbenchSessionBlob(
+  session: EumbraSessionPayload,
+  compress = true
+): Promise<Blob> {
+  const resp = await fetch("/api/sessions/export-bytes", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session, compress }),
+  });
+  if (!resp.ok) {
+    let detail = `Session export failed: HTTP ${resp.status}`;
+    try {
+      const err = await resp.json();
+      if (err?.detail) detail = String(err.detail);
+    } catch {
+      // ignore json parse error
+    }
+    throw new Error(detail);
+  }
+  return await resp.blob();
+}
+
+export async function openWorkbenchSession(path: string): Promise<EumbraSessionRestoreResponse> {
+  return requestJson("/api/sessions/open", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path }),
+  });
+}
+
+export async function uploadWorkbenchSession(file: File): Promise<EumbraSessionRestoreResponse> {
+  const form = new FormData();
+  form.append("file", file);
+  return requestJson("/api/sessions/upload", {
+    method: "POST",
+    body: form,
   });
 }

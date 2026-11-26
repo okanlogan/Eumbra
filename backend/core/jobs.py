@@ -26,6 +26,10 @@ class ChainResult:
     native_sasa: float | None = None
     model_sasa: float | None = None
     auto_paired: bool = False
+    # USalign structural core for this chain pair: residues aligned and their RMSD (aligned subset only;
+    # `rmsd` above is over ALL sequence-equivalent C-alpha pairs after an independent Kabsch fit).
+    tm_aligned_len: int = 0
+    tm_core_rmsd: float | None = None
 
 
 @dataclass
@@ -62,6 +66,8 @@ class PairResult:
 
     chain_mapping: str = ""
     chains: list[ChainResult] = field(default_factory=list)
+    # 2D chain-centroid schematic (core/topology.py): status, swaps, native/model projected centroids
+    topology: dict[str, Any] | None = None
     elapsed_sec: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:

@@ -29,6 +29,9 @@ export interface ChainResult {
   native_sasa: number | null;
   model_sasa: number | null;
   auto_paired: boolean;
+  /** Residues USalign aligned structurally for this chain pair, and their RMSD (Å). */
+  tm_aligned_len?: number;
+  tm_core_rmsd?: number | null;
 }
 
 export interface PairResult {
@@ -59,7 +62,24 @@ export interface PairResult {
   chain_mapping: string;
   chains: ChainResult[];
   elapsed_sec: number;
+  topology?: SubunitTopology | null;
 }
+
+/** 2D chain-centroid schematic of Native vs Model after complex superposition (backend core/topology.py). */
+export interface SubunitTopology {
+  status: "topology_match" | "chain_ids_swapped" | "quaternary_mismatch";
+  label: string;
+  swaps: string;
+  threshold: number;
+  max_offset: number | null;
+  complex_rmsd?: number;
+  rmsd_limit?: number;
+  min_separation: number;
+  native_topology: Array<{ chain: string; x: number; y: number }>;
+  model_topology: Array<{ chain: string; mapped_to: string | null; x: number; y: number; offset: number | null }>;
+}
+
+export type SequenceMode = "residues" | "chains";
 
 export interface BatchJob {
   job_id: string;
@@ -197,6 +217,15 @@ export interface WorkbenchObject {
   customLabels?: CustomLabelRule[];
   layers: WorkbenchRepLayer[];
   version: number; // increments when geometry/coordinates update
+  /** Set on non-destructive chain copies (e.g. `5FJV_chain_A`). The parent keeps every atom;
+   * while this copy is visible the viewer skips drawing that chain of the parent (render-time only). */
+  derivedFrom?: DerivedChainLink;
+}
+
+export interface DerivedChainLink {
+  parentSid: string;
+  parentName: string;
+  chain: string;
 }
 
 export interface NamedSelection {
@@ -330,4 +359,58 @@ export interface ExternalScriptResponse {
   stdout: string;
   stderr: string;
   elapsed_sec: number;
+}
+
+export interface RecentSessionEntry {
+  path: string;
+  name: string;
+  exists: boolean;
+}
+
+export interface EumbraSessionPayload {
+  magic?: string;
+  schema_version: number;
+  app_version?: string;
+  saved_at?: string;
+  active_session_id: string;
+  active_preset: VisualPreset;
+  bg_color: string;
+  outline_mode: boolean;
+  show_seq: boolean;
+  /** SEQ strip display: residue letters or PyMOL-style chain identifiers (default "residues"). */
+  sequence_mode?: SequenceMode;
+  show_console: boolean;
+  show_axes: boolean;
+  mouse_mode: MouseMode;
+  color_counter: number;
+  camera_view: number[];
+  custom_colors: Record<string, string>;
+  aliases: Record<string, string>;
+  console_history: string[];
+  selections: Record<string, NamedSelection>;
+  measurements: Array<{
+    name?: string;
+    a: { x: number; y: number; z: number; label: string };
+    b: { x: number; y: number; z: number; label: string };
+    distance: number;
+  }>;
+  objects: Array<{
+    session: EditorSessionSummary;
+    baseColor: string;
+    paletteIndex: number;
+    visible: boolean;
+    labelMode: LabelMode;
+    customLabels?: CustomLabelRule[];
+    layers: WorkbenchRepLayer[];
+    version?: number;
+    derivedFrom?: DerivedChainLink;
+  }>;
+}
+
+export interface EumbraSessionRestoreResponse {
+  status: string;
+  path: string;
+  filename?: string;
+  session: EumbraSessionPayload;
+  recent_sessions: RecentSessionEntry[];
 }

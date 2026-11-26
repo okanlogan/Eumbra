@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import io
 import os
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -33,6 +35,116 @@ def resolve_release_archive_name(tag: str, platform: str = sys.platform) -> str:
     if platform == "darwin":
         return f"Eumbra-{clean_tag}-macos-arm64.zip"
     return f"Eumbra-{clean_tag}-{platform}.zip"
+
+
+def _write_icns_from_png_chunks(img, out_path: Path) -> None:
+    """Write a PNG-compressed Apple .icns bundle cleanly on non-macOS hosts."""
+    chunks: list[bytes] = []
+    for ostype, size in (
+        (b"icp4", 16),
+        (b"icp5", 32),
+        (b"icp6", 64),
+        (b"ic07", 128),
+        (b"ic08", 256),
+        (b"ic09", 512),
+        (b"ic10", 1024),
+    ):
+        resized = img.resize((size, size))
+        buf = io.BytesIO()
+        resized.save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+        chunks.append(ostype + struct.pack(">I", 8 + len(png_bytes)) + png_bytes)
+    body = b"".join(chunks)
+    out_path.write_bytes(b"icns" + struct.pack(">I", 8 + len(body)) + body)
+
+
+def make_transparent_logo(rgba, size: int = 256, lo: float = 12.0, hi: float = 48.0):
+    """Key out the flat dark backdrop of the icon artwork into a transparent RGBA logo.
+
+    The backdrop colour is the median of the border pixels. Every pixel close to it becomes
+    transparent (including the backdrop enclosed by the outer ring); pixels in the [lo, hi]
+    colour-distance band get partial alpha and are colour-decontaminated, so anti-aliased
+    edges show no dark fringe. The result is cropped to the artwork and padded to a square.
+    """
+    import numpy as np
+    from PIL import Image
+
+    arr = np.asarray(rgba.convert("RGB"), dtype=np.float32)
+    border = np.concatenate([arr[0, :], arr[-1, :], arr[:, 0], arr[:, -1]], axis=0)
+    bg = np.median(border, axis=0)
+    dist = np.sqrt(((arr - bg) ** 2).sum(axis=2))
+    alpha = np.clip((dist - lo) / (hi - lo), 0.0, 1.0)
+
+    safe_a = np.maximum(alpha, 1e-3)[..., None]
+    rgb = np.clip((arr - bg * (1.0 - alpha[..., None])) / safe_a, 0.0, 255.0)
+    out = np.dstack([rgb, alpha * 255.0]).round().astype(np.uint8)
+    out[alpha <= 0.0] = 0  # fully transparent pixels carry no colour
+
+    img = Image.fromarray(out, mode="RGBA")
+    bbox = img.getchannel("A").point(lambda v: 255 if v > 8 else 0).getbbox()
+    if bbox:
+        img = img.crop(bbox)
+    side = int(max(img.size) * 1.06) + 2
+    canvas = Image.new("RGBA", (side, side), (0, 0, 0, 0))
+    canvas.paste(img, ((side - img.size[0]) // 2, (side - img.size[1]) // 2))
+    resampling = getattr(Image, "Resampling", Image).LANCZOS
+    return canvas.resize((size, size), resampling)
+
+
+def ensure_icons(root: Path = ROOT) -> dict[str, Path]:
+    """Generate .png, .ico, .icns, favicon.png and the transparent sidebar logo from eumbra_icon.jpg."""
+    from PIL import Image
+
+    assets_dir = root / "packaging" / "assets"
+    src_jpg = assets_dir / "eumbra_icon.jpg"
+    if not src_jpg.is_file():
+        raise FileNotFoundError(f"Source icon missing: {src_jpg}")
+
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    png_path = assets_dir / "eumbra_icon.png"
+    ico_path = assets_dir / "eumbra.ico"
+    icns_path = assets_dir / "eumbra.icns"
+    public_dir = root / "frontend" / "public"
+    public_dir.mkdir(parents=True, exist_ok=True)
+    favicon_path = public_dir / "favicon.png"
+    logo_path = public_dir / "eumbra-logo.png"
+
+    resampling = getattr(Image, "Resampling", Image).LANCZOS
+    with Image.open(src_jpg) as raw_img:
+        rgba = raw_img.convert("RGBA")
+        w, h = rgba.size
+        if w != h:
+            side = min(w, h)
+            left = (w - side) // 2
+            top = (h - side) // 2
+            rgba = rgba.crop((left, top, left + side, top + side))
+
+        rgba_512 = rgba.resize((512, 512), resampling)
+        rgba_512.save(png_path, format="PNG")
+
+        rgba_256 = rgba.resize((256, 256), resampling)
+        rgba_256.save(
+            ico_path,
+            format="ICO",
+            sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
+        )
+        rgba_256.save(favicon_path, format="PNG")
+
+        make_transparent_logo(rgba).save(logo_path, format="PNG")
+
+        rgba_1024 = rgba.resize((1024, 1024), resampling)
+        try:
+            rgba_1024.save(icns_path, format="ICNS")
+        except Exception:
+            _write_icns_from_png_chunks(rgba_1024, icns_path)
+
+    return {
+        "png": png_path,
+        "ico": ico_path,
+        "icns": icns_path,
+        "favicon": favicon_path,
+        "logo": logo_path,
+    }
 
 
 def _find_npm() -> str | None:
@@ -94,7 +206,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Skip npm build when frontend/dist/index.html is already prepared",
     )
+    parser.add_argument(
+        "--icons-only",
+        action="store_true",
+        help="Generate cross-platform application icons and exit",
+    )
     args = parser.parse_args(argv)
+
+    print("[0/4] Generating cross-platform icons from packaging/assets/eumbra_icon.jpg...")
+    ensure_icons(ROOT)
+    if args.icons_only:
+        return 0
 
     frontend_dir = ROOT / "frontend"
     old_pdf = ROOT / "docs" / "Cherry_Command_Reference.pdf"

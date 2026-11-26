@@ -1,12 +1,13 @@
 {
   "name": "eumbra-frontend",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node scripts/selftest.mjs"
   },
   "dependencies": {
     "3dmol": "^2.4.2",

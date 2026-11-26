@@ -13,6 +13,9 @@ jobs:
   build:
     name: Build (${{ matrix.asset_label }})
     runs-on: ${{ matrix.os }}
+    env:
+      EUMBRA_DATA_DIR: ${{ github.workspace }}/.ci_data
+      PYTHONUTF8: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -20,16 +23,19 @@ jobs:
           - os: windows-latest
             asset_label: win64
             archive_glob: release/Eumbra-*-win64.zip
+            frozen_exe: dist/Eumbra/Eumbra.exe
           - os: ubuntu-latest
             asset_label: linux-x64
             archive_glob: release/Eumbra-*-linux-x64.tar.gz
-          - os: macos-latest
+            frozen_exe: dist/Eumbra/Eumbra
+          - os: macos-latest # Apple Silicon (arm64)
             asset_label: macos-arm64
             archive_glob: release/Eumbra-*-macos-arm64.zip
+            frozen_exe: dist/Eumbra.app/Contents/MacOS/Eumbra
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Determine release tag
         id: meta
@@ -43,14 +49,14 @@ jobs:
           fi
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
-          node-version: "20"
+          node-version: "22"
           cache: "npm"
           cache-dependency-path: frontend/package-lock.json
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: "pip"
@@ -59,7 +65,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++ libgl1 libegl1 libxkbcommon-x11-0 libxcb-cursor0 libgtk-3-0
+          sudo apt-get install -y g++ xvfb libgl1 libegl1 libxkbcommon-x11-0 libxcb-cursor0 libgtk-3-0
 
       - name: Install Python dependencies
         shell: bash
@@ -82,11 +88,33 @@ jobs:
       - name: Run backend & frontend self-tests
         run: pytest backend/tests -q
 
+      - name: Headless smoke test (source)
+        shell: bash
+        run: python eumbra.py --smoke-test
+
       - name: Package standalone release archive
         run: python packaging/build.py --skip-frontend --tag ${{ steps.meta.outputs.tag }}
 
+      - name: Headless smoke test (frozen binary)
+        shell: bash
+        env:
+          EUMBRA_SMOKE_REPORT: ${{ github.workspace }}/smoke_test_frozen.json
+        run: |
+          exe="${{ matrix.frozen_exe }}"
+          test -x "$exe" || { echo "Missing frozen binary: $exe"; exit 1; }
+          set +e
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            xvfb-run -a "$exe" --smoke-test
+          else
+            "$exe" --smoke-test
+          fi
+          code=$?
+          set -e
+          cat "$EUMBRA_SMOKE_REPORT" || true
+          exit $code
+
       - name: Upload platform release artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: eumbra-${{ matrix.asset_label }}
           path: ${{ matrix.archive_glob }}
@@ -100,7 +128,7 @@ jobs:
 
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           path: release-assets
           merge-multiple: true

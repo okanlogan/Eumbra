@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test & smoke (${{ matrix.asset_label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset_label: win64
+            frozen_exe: dist/Eumbra/Eumbra.exe
+          - os: ubuntu-latest
+            asset_label: linux-x64
+            frozen_exe: dist/Eumbra/Eumbra
+          - os: macos-latest # Apple Silicon (arm64)
+            asset_label: macos-arm64
+            frozen_exe: dist/Eumbra.app/Contents/MacOS/Eumbra
+
+    env:
+      EUMBRA_DATA_DIR: ${{ github.workspace }}/.ci_data
+      PYTHONUTF8: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Linux desktop runtime dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ xvfb libgl1 libegl1 libxkbcommon-x11-0 libxcb-cursor0 libgtk-3-0
+
+      - name: Install Python dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            pip install qtpy PyQt6 PyQt6-WebEngine
+          fi
+
+      - name: Compile native USalign binary
+        run: |
+          python -c "from backend.engines.usalign import USALIGN_ENGINE; status = USALIGN_ENGINE.install(print); assert status.found, f'USalign install failed: {status}'"
+
+      - name: Build React frontend
+        run: |
+          npm --prefix frontend ci
+          npm --prefix frontend run build
+
+      - name: Run pytest
+        run: pytest backend/tests -q
+
+      - name: Headless smoke test (source)
+        shell: bash
+        run: python eumbra.py --smoke-test
+
+      - name: Build PyInstaller bundle
+        run: python packaging/build.py --skip-frontend --tag v0.0.0-ci
+
+      - name: Headless smoke test (frozen binary)
+        shell: bash
+        env:
+          EUMBRA_SMOKE_REPORT: ${{ github.workspace }}/smoke_test_frozen.json
+        run: |
+          exe="${{ matrix.frozen_exe }}"
+          test -x "$exe" || { echo "Missing frozen binary: $exe"; exit 1; }
+          set +e
+          if [[ "${RUNNER_OS}" == "Linux" ]]; then
+            xvfb-run -a "$exe" --smoke-test
+          else
+            "$exe" --smoke-test
+          fi
+          code=$?
+          set -e
+          # console=False Windows builds have no stdout; the report file is the source of truth.
+          cat "$EUMBRA_SMOKE_REPORT" || true
+          exit $code
+
+      - name: Upload smoke report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: smoke-report-${{ matrix.asset_label }}
+          path: smoke_test_frozen.json
+          if-no-files-found: ignore

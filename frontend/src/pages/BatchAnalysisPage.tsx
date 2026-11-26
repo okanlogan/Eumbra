@@ -15,10 +15,12 @@ import {
   Upload,
 } from "lucide-react";
 import ChartsPanel from "../components/ChartsPanel";
+import SubunitTopologyDiagram from "../components/SubunitTopologyDiagram";
 import {
   exportDataAsBlob,
   exportDataToPath,
   fetchHealth,
+  fetchCorrectedModel,
   fetchJob,
   startBatch,
   uploadFiles,
@@ -95,6 +97,27 @@ export default function BatchAnalysisPage() {
   const [errorMsg, setErrorMsg] = useState("");
   const [exportNote, setExportNote] = useState("");
   const [expandedPairs, setExpandedPairs] = useState<Record<string, boolean>>({});
+  const [correctedNote, setCorrectedNote] = useState<Record<string, string>>({});
+
+  const handleSaveCorrected = async (row: PairResult) => {
+    if (!job) return;
+    const base = (row.model_path.split(/[\\/]/).pop() || "model").replace(/(\.(cif|mmcif|pdb|ent))?(\.gz)?$/i, "");
+    const defaultName = `${base}_corrected.pdb`;
+    try {
+      const chosen = await nativeSaveFile(defaultName, ["PDB Structure (*.pdb)", "mmCIF Structure (*.cif)"]);
+      if (chosen === null || chosen === "") return; // dialog cancelled
+      if (chosen === undefined) {
+        const res = await fetchCorrectedModel({ job_id: job.job_id, pair_id: row.pair_id, format: "pdb" });
+        triggerBlobDownload(new Blob([res.data], { type: "chemical/x-pdb" }), res.filename);
+        setCorrectedNote((p) => ({ ...p, [row.pair_id]: `Downloaded ${res.filename} (${res.description})` }));
+      } else {
+        const res = await fetchCorrectedModel({ job_id: job.job_id, pair_id: row.pair_id, output_path: chosen });
+        setCorrectedNote((p) => ({ ...p, [row.pair_id]: `Saved ${res.path} (${res.description})` }));
+      }
+    } catch (err) {
+      setCorrectedNote((p) => ({ ...p, [row.pair_id]: err instanceof Error ? `Error: ${err.message}` : "Error" }));
+    }
+  };
   const [sortKey, setSortKey] = useState<SortKey>("pdb_id");
   const [sortAsc, setSortAsc] = useState(true);
   const [sampleAvailable, setSampleAvailable] = useState(false);
@@ -510,7 +533,12 @@ export default function BatchAnalysisPage() {
             </div>
           </div>
           <div className="rounded-xl border border-[#362b24] bg-[#161210] p-4">
-            <div className="text-xs font-medium text-[#b0a195]">Mean Complex RMSD</div>
+            <div
+              className="text-xs font-medium text-[#b0a195]"
+              title="Full-length Cα RMSD over every sequence-matched residue of the mapped chains, one optimal rigid fit (no outlier pruning; PyMOL align ... cycles=0). Flexible tails/domains raise it even when the core fits well."
+            >
+              Mean Complex RMSD (full-length)
+            </div>
             <div className="mt-1 text-2xl font-bold tabular-nums text-sky-400">
               {kpis.meanRmsd !== null ? `${kpis.meanRmsd.toFixed(2)} Å` : "—"}
             </div>
@@ -538,8 +566,8 @@ export default function BatchAnalysisPage() {
                       ["chain_count", "Chains"],
                       ["per_chain_tm_mean", "Per-Chain TM"],
                       ["complex_tm", "Complex TM"],
-                      ["per_chain_rmsd_mean", "Per-Chain RMSD"],
-                      ["complex_rmsd", "Complex RMSD"],
+                      ["per_chain_rmsd_mean", "Per-Chain RMSD (full)"],
+                      ["complex_rmsd", "Complex RMSD (full)"],
                       ["native_complex_sasa", "Complex SASA (N/M)"],
                       ["native_interface_sasa", "Interface SASA"],
                     ] as Array<[SortKey, string]>
@@ -697,13 +725,61 @@ export default function BatchAnalysisPage() {
                                             </span>
                                           )}
                                         </span>
-                                        <span className="text-[#b0a195]">
+                                        <span
+                                          className="text-[#b0a195]"
+                                          title={`Full RMSD: all ${ch.aligned_ca} sequence-matched Cα pairs of this chain pair after its own optimal rigid fit (no pruning; PyMOL align cycles=0). USalign core: only the residues USalign aligned structurally, and their RMSD. A large gap between the two means flexible tails, hinges or moved domains, not a mapping error.`}
+                                        >
                                           TM <strong className="text-emerald-400">{ch.tm_score?.toFixed(3)}</strong>{" "}
-                                          • RMSD <strong className="text-sky-300">{ch.rmsd?.toFixed(2)} Å</strong>
+                                          • Full RMSD <strong className="text-sky-300">{ch.rmsd?.toFixed(2)} Å</strong>
+                                          {ch.tm_aligned_len ? (
+                                            <span className="ml-1 text-[10px] text-[#8a7b70]">
+                                              (USalign core {ch.tm_aligned_len} res @ {ch.tm_core_rmsd?.toFixed(2)} Å)
+                                            </span>
+                                          ) : null}
                                         </span>
                                       </div>
                                     ))}
                                   </div>
+                                  {row.status === "ok" && (
+                                    <div className="mt-3 flex flex-wrap items-start gap-3">
+                                      {row.topology ? (
+                                        <SubunitTopologyDiagram topology={row.topology} />
+                                      ) : (
+                                        <div className="text-[11px] text-[#7c6d62]">Topology schematic unavailable for this pair.</div>
+                                      )}
+                                      <div className="flex min-w-[220px] flex-col gap-1.5 text-[11px]">
+                                        <div className="font-semibold uppercase tracking-wide text-[#b0a195]">Chain-ID Correction</div>
+                                        <div className="text-[#7c6d62]">
+                                          Mapping {row.chain_mapping || "—"}. Relabels the model&apos;s chains to the
+                                          native IDs in one step (swaps handled atomically; coordinates and HETATMs unchanged).
+                                        </div>
+                                        <button
+                                          type="button"
+                                          data-testid={`save-corrected-${row.pair_id}`}
+                                          onClick={() => void handleSaveCorrected(row)}
+                                          className="inline-flex items-center justify-center gap-1 rounded border border-[#362b24] bg-[#201a16] px-2 py-1 font-medium text-[#f2eae4] hover:border-[#c68b59]"
+                                        >
+                                          Save Corrected Model (*_corrected.pdb)…
+                                        </button>
+                                        <button
+                                          type="button"
+                                          data-testid={`open-corrected-${row.pair_id}`}
+                                          onClick={() =>
+                                            navigate(
+                                              `/?job_id=${encodeURIComponent(job!.job_id)}&pair_id=${encodeURIComponent(row.pair_id)}&corrected=1`
+                                            )
+                                          }
+                                          className="inline-flex items-center justify-center gap-1 rounded bg-[#8c5a32] px-2 py-1 font-semibold text-[#f2eae4] hover:bg-[#9e6639]"
+                                        >
+                                          <Box className="h-3 w-3" />
+                                          Open Corrected in Fovea 3D
+                                        </button>
+                                        {correctedNote[row.pair_id] && (
+                                          <div className="text-[10px] text-emerald-300">{correctedNote[row.pair_id]}</div>
+                                        )}
+                                      </div>
+                                    </div>
+                                  )}
                                 </div>
                               </td>
                             </tr>

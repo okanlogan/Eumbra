@@ -1,0 +1,376 @@
+"""Serialization, validation, and atomic restore for .eumbra Workbench session files."""
+
+from __future__ import annotations
+
+import gzip
+import json
+import math
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from .editor import EditorError, EditorSessionStore
+from ..config import APP_VERSION
+
+SESSION_MAGIC = "EUMBRA_SESSION"
+SESSION_SCHEMA_VERSION = 1
+
+_VALID_COLOR_METHODS = frozenset(
+    {"chain", "element", "ss", "ss_vmd", "bfactor", "plddt", "rainbow", "solid"}
+)
+_VALID_REP_METHODS = frozenset(
+    {"cartoon", "stick", "ball_stick", "line", "sphere", "surface"}
+)
+_VALID_PRESETS = frozenset(
+    {"pymol", "vmd", "surface", "atoms_vdw", "licorice", "publication"}
+)
+
+
+class SessionFileError(ValueError):
+    """Raised when a .eumbra session file is invalid, corrupted, or unsupported."""
+
+
+def _normalize_layers(raw_layers: Any, fallback_color: str) -> list[dict[str, Any]]:
+    if not isinstance(raw_layers, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw_layers:
+        if not isinstance(item, dict):
+            continue
+        method = str(item.get("method") or "cartoon")
+        if method not in _VALID_REP_METHODS:
+            method = "cartoon"
+        color_method = str(item.get("colorMethod") or "chain")
+        if color_method not in _VALID_COLOR_METHODS:
+            color_method = "chain"
+        try:
+            opacity = float(item.get("opacity", 1.0))
+        except (TypeError, ValueError):
+            opacity = 1.0
+        opacity = max(0.0, min(1.0, opacity)) if math.isfinite(opacity) else 1.0
+        out.append(
+            {
+                "id": str(item.get("id") or f"layer_{uuid.uuid4().hex[:8]}"),
+                "selection": str(item.get("selection") or "protein"),
+                "method": method,
+                "colorMethod": color_method,
+                "solidColor": str(item.get("solidColor") or fallback_color or "#26e626"),
+                "opacity": opacity,
+                "visible": bool(item.get("visible", True)),
+            }
+        )
+    return out
+
+
+def validate_session_payload(raw: Any) -> dict[str, Any]:
+    """Validate and normalize a decoded Workbench .eumbra JSON payload."""
+    if not isinstance(raw, dict):
+        raise SessionFileError("Invalid .eumbra session payload: expected JSON object")
+
+    schema_ver = raw.get("schema_version")
+    if schema_ver != SESSION_SCHEMA_VERSION:
+        raise SessionFileError(
+            f"Unsupported .eumbra schema_version '{schema_ver}'; expected {SESSION_SCHEMA_VERSION}"
+        )
+
+    raw_objects = raw.get("objects")
+    if not isinstance(raw_objects, list):
+        raise SessionFileError("Invalid .eumbra session: 'objects' must be a list")
+
+    norm_objects: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_objects):
+        if not isinstance(item, dict):
+            raise SessionFileError(f"Invalid object entry at index {idx}")
+        sess = item.get("session") if isinstance(item.get("session"), dict) else item
+        data_str = sess.get("data")
+        if not isinstance(data_str, str) or not data_str.strip():
+            raise SessionFileError(f"Object entry {idx} is missing molecular coordinate data")
+        sid = str(sess.get("session_id") or "").strip() or uuid.uuid4().hex[:12]
+        name = str(sess.get("name") or f"object_{idx + 1}").strip() or f"object_{idx + 1}"
+        fmt = str(sess.get("format") or "pdb").strip().lstrip(".").lower() or "pdb"
+        editable = bool(sess.get("editable", True))
+        edited = bool(sess.get("edited", False))
+        source_path = str(sess.get("source_path") or "")
+        warnings = (
+            [str(w) for w in sess.get("warnings", [])]
+            if isinstance(sess.get("warnings"), list)
+            else []
+        )
+        history = (
+            [str(h) for h in sess.get("history", [])]
+            if isinstance(sess.get("history"), list)
+            else []
+        )
+        base_color = str(item.get("baseColor") or "#26e626")
+        try:
+            palette_idx = max(0, int(item.get("paletteIndex", idx)))
+        except (TypeError, ValueError):
+            palette_idx = idx
+        label_mode = str(item.get("labelMode") or "none")
+        if label_mode not in {"none", "residue", "atom"}:
+            label_mode = "none"
+
+        raw_custom_labels = item.get("customLabels")
+        custom_labels: list[dict[str, Any]] = []
+        if isinstance(raw_custom_labels, list):
+            for lbl in raw_custom_labels:
+                if isinstance(lbl, dict) and lbl.get("selection"):
+                    prop = str(lbl.get("prop") or "resn_resi")
+                    if prop not in {"resn", "resi", "chain", "name", "resn_resi"}:
+                        prop = "resn_resi"
+                    custom_labels.append(
+                        {
+                            "id": str(lbl.get("id") or f"lbl_{uuid.uuid4().hex[:8]}"),
+                            "selection": str(lbl["selection"]),
+                            "prop": prop,
+                        }
+                    )
+
+        derived_from: dict[str, str] | None = None
+        raw_derived = item.get("derivedFrom")
+        if isinstance(raw_derived, dict):
+            d_parent = str(raw_derived.get("parentSid") or "").strip()
+            d_chain = str(raw_derived.get("chain") or "").strip()
+            if d_parent and d_chain:
+                derived_from = {
+                    "parentSid": d_parent,
+                    "parentName": str(raw_derived.get("parentName") or ""),
+                    "chain": d_chain,
+                }
+
+        norm_objects.append(
+            {
+                "session_id": sid,
+                "name": name,
+                "format": fmt,
+                "editable": editable,
+                "edited": edited,
+                "source_path": source_path,
+                "data": data_str,
+                "warnings": warnings,
+                "history": history,
+                "visible": bool(item.get("visible", True)),
+                "baseColor": base_color,
+                "paletteIndex": palette_idx,
+                "labelMode": label_mode,
+                "customLabels": custom_labels,
+                "layers": _normalize_layers(item.get("layers"), base_color),
+                "derivedFrom": derived_from,
+            }
+        )
+
+    raw_selections = raw.get("selections")
+    norm_selections: dict[str, Any] = {}
+    if isinstance(raw_selections, dict):
+        for k, sel in raw_selections.items():
+            if not isinstance(sel, dict):
+                continue
+            raw_res = sel.get("residues") if isinstance(sel.get("residues"), list) else []
+            res_list: list[dict[str, Any]] = []
+            for r in raw_res:
+                if isinstance(r, dict) and "seq" in r:
+                    try:
+                        res_list.append(
+                            {
+                                "chain": str(r.get("chain") or "A"),
+                                "seq": int(r["seq"]),
+                                "icode": str(r.get("icode") or ""),
+                            }
+                        )
+                    except (TypeError, ValueError):
+                        continue
+            norm_selections[str(k)] = {
+                "name": str(sel.get("name") or k),
+                "expr": str(sel.get("expr") or ""),
+                "residues": res_list,
+                "visible": bool(sel.get("visible", True)),
+            }
+
+    raw_measurements = raw.get("measurements")
+    norm_measurements: list[dict[str, Any]] = []
+    if isinstance(raw_measurements, list):
+        for m in raw_measurements:
+            if not isinstance(m, dict):
+                continue
+            pt_a = m.get("a")
+            pt_b = m.get("b")
+            if not isinstance(pt_a, dict) or not isinstance(pt_b, dict):
+                continue
+            try:
+                norm_measurements.append(
+                    {
+                        **({"name": str(m["name"])} if m.get("name") else {}),
+                        "a": {
+                            "x": float(pt_a["x"]),
+                            "y": float(pt_a["y"]),
+                            "z": float(pt_a["z"]),
+                            "label": str(pt_a.get("label") or "A"),
+                        },
+                        "b": {
+                            "x": float(pt_b["x"]),
+                            "y": float(pt_b["y"]),
+                            "z": float(pt_b["z"]),
+                            "label": str(pt_b.get("label") or "B"),
+                        },
+                        "distance": float(m["distance"]),
+                    }
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+
+    raw_cam = raw.get("camera_view")
+    camera_view: list[float] = []
+    if isinstance(raw_cam, list) and len(raw_cam) >= 8:
+        try:
+            vals = [float(x) for x in raw_cam[:8]]
+            if all(math.isfinite(x) for x in vals):
+                camera_view = vals
+        except (TypeError, ValueError):
+            camera_view = []
+
+    raw_custom_colors = raw.get("custom_colors")
+    custom_colors: dict[str, str] = {}
+    if isinstance(raw_custom_colors, dict):
+        for k, v in raw_custom_colors.items():
+            if isinstance(k, str) and isinstance(v, str) and v.strip():
+                custom_colors[k.strip().lower()] = v.strip()
+
+    raw_aliases = raw.get("aliases")
+    aliases: dict[str, str] = {}
+    if isinstance(raw_aliases, dict):
+        for k, v in raw_aliases.items():
+            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                aliases[k.strip().lower()] = v.strip()
+
+    raw_hist = raw.get("console_history")
+    console_history: list[str] = []
+    if isinstance(raw_hist, list):
+        console_history = [str(item) for item in raw_hist if isinstance(item, str) and item.strip()][:50]
+
+    active_preset = str(raw.get("active_preset") or "pymol")
+    if active_preset not in _VALID_PRESETS:
+        active_preset = "pymol"
+    mouse_mode = str(raw.get("mouse_mode") or "rotate")
+    if mouse_mode not in {"rotate", "pick", "measure"}:
+        mouse_mode = "rotate"
+
+    try:
+        color_counter = max(len(norm_objects), int(raw.get("color_counter", len(norm_objects))))
+    except (TypeError, ValueError):
+        color_counter = len(norm_objects)
+
+    return {
+        "magic": SESSION_MAGIC,
+        "schema_version": SESSION_SCHEMA_VERSION,
+        "app_version": str(raw.get("app_version") or APP_VERSION),
+        "saved_at": str(raw.get("saved_at") or datetime.now(timezone.utc).isoformat()),
+        "active_session_id": str(raw.get("active_session_id") or ""),
+        "active_preset": active_preset,
+        "bg_color": str(raw.get("bg_color") or "#000000"),
+        "outline_mode": bool(raw.get("outline_mode", False)),
+        "show_seq": bool(raw.get("show_seq", True)),
+        "sequence_mode": "chains" if str(raw.get("sequence_mode") or "").lower() == "chains" else "residues",
+        "show_console": bool(raw.get("show_console", True)),
+        "show_axes": bool(raw.get("show_axes", True)),
+        "mouse_mode": mouse_mode,
+        "color_counter": color_counter,
+        "camera_view": camera_view,
+        "custom_colors": custom_colors,
+        "aliases": aliases,
+        "console_history": console_history,
+        "selections": norm_selections,
+        "measurements": norm_measurements,
+        "objects": norm_objects,
+    }
+
+
+def encode_session_bytes(payload: dict[str, Any], compress: bool = True) -> bytes:
+    """Validate and encode a Workbench session dictionary into gzipped or plain JSON bytes."""
+    normalized = validate_session_payload({**payload, "schema_version": payload.get("schema_version", SESSION_SCHEMA_VERSION)})
+    normalized["magic"] = SESSION_MAGIC
+    normalized["app_version"] = APP_VERSION
+    normalized["saved_at"] = datetime.now(timezone.utc).isoformat()
+    raw_json = json.dumps(normalized, indent=2).encode("utf-8")
+    if compress:
+        return gzip.compress(raw_json, compresslevel=6)
+    return raw_json
+
+
+def decode_session_bytes(raw_bytes: bytes) -> dict[str, Any]:
+    """Decode and validate a `.eumbra` session archive (supports gzipped or raw JSON)."""
+    if not raw_bytes:
+        raise SessionFileError("Session file is empty")
+    text_bytes = raw_bytes
+    if raw_bytes[:2] == b"\x1f\x8b":
+        try:
+            text_bytes = gzip.decompress(raw_bytes)
+        except Exception as exc:
+            raise SessionFileError(f"Corrupted .eumbra gzip archive: {exc}") from exc
+    try:
+        decoded = json.loads(text_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SessionFileError(f"Invalid .eumbra session JSON: {exc}") from exc
+    return validate_session_payload(decoded)
+
+
+def stage_and_restore_session(raw_bytes: bytes, target_store: EditorSessionStore) -> dict[str, Any]:
+    """
+    Validate `.eumbra` bytes and stage all molecules into an isolated store first.
+    `target_store` is replaced ONLY after every structure parses cleanly.
+    """
+    payload = decode_session_bytes(raw_bytes)
+    sync_items = [
+        {
+            "session_id": obj["session_id"],
+            "name": obj["name"],
+            "editable": obj["editable"],
+            "edited": obj["edited"],
+            "source_path": obj["source_path"],
+            "format": obj["format"],
+            "data": obj["data"],
+            "warnings": obj["warnings"],
+            "history": obj["history"],
+        }
+        for obj in payload["objects"]
+    ]
+
+    staging = EditorSessionStore()
+    try:
+        staging.sync_sessions(sync_items)
+        for obj in payload["objects"]:
+            staged_summary = staging.get_summary(obj["session_id"])
+            if obj["editable"]:
+                atom_count = int(staged_summary.get("counts", {}).get("atoms", 0))
+                if atom_count <= 0:
+                    raise SessionFileError(
+                        f"Structure '{obj['name']}' yielded 0 atoms (corrupted or invalid structure data)"
+                    )
+            elif not str(staged_summary.get("data") or "").strip():
+                raise SessionFileError(f"Structure '{obj['name']}' has empty payload data")
+        target_store.sync_sessions(sync_items)
+    except EditorError as exc:
+        raise SessionFileError(f"Failed to restore structure from session: {exc}") from exc
+
+    restored_objects: list[dict[str, Any]] = []
+    for obj in payload["objects"]:
+        summary = target_store.get_summary(obj["session_id"])
+        restored_objects.append(
+            {
+                "session": summary,
+                "baseColor": obj["baseColor"],
+                "paletteIndex": obj["paletteIndex"],
+                "visible": obj["visible"],
+                "labelMode": obj["labelMode"],
+                "customLabels": obj["customLabels"],
+                "layers": obj["layers"],
+                "version": 1,
+                **({"derivedFrom": obj["derivedFrom"]} if obj.get("derivedFrom") else {}),
+            }
+        )
+
+    payload["objects"] = restored_objects
+    if not any(o["session"]["session_id"] == payload["active_session_id"] for o in restored_objects):
+        payload["active_session_id"] = (
+            restored_objects[0]["session"]["session_id"] if restored_objects else ""
+        )
+    return payload

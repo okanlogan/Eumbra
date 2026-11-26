@@ -48,3 +48,6 @@ smoke_result.json
 Thumbs.db
 .vscode/
 .idea/
+
+# Local Claude Code / agent settings (launch.json for preview servers, etc.)
+.claude/

@@ -9,8 +9,11 @@ from fastapi import APIRouter, File, HTTPException, UploadFile
 from pydantic import BaseModel
 
 from ..config import get_jobs_dir, load_config
+from ..core.chain_relabel import ChainRelabelError, describe_mapping, relabel_chains_atomic
 from ..core.jobs import JOB_MANAGER
 from ..core.structure_io import (
+    prepare_mmcif,
+    pdb_text_is_lossless,
     StructureError,
     classify_viewer_file,
     load_structure,
@@ -62,9 +65,7 @@ def _serialize_loaded_for_viewer(path: Path) -> dict:
 
     loaded = load_structure(path)
     st = loaded.gemmi_structure
-    atoms = sum(len(r) for c in st[0] for r in c)
-    multi = any(len(c.name.strip()) != 1 for c in st[0])
-    if not multi and atoms <= 99999:
+    if pdb_text_is_lossless(st):
         data = st.make_pdb_string()
         fmt = "pdb"
     else:
@@ -156,3 +157,70 @@ async def upload_local_structure(file: UploadFile = File(...)):
         return _serialize_loaded_for_viewer(tmp_path)
     except StructureError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+class CorrectedModelRequest(BaseModel):
+    job_id: str
+    pair_id: str
+    output_path: str | None = None
+    format: Literal["pdb", "cif"] | None = None
+
+
+@router.post("/corrected-model")
+def corrected_model(req: CorrectedModelRequest):
+    """Relabel the model's chain IDs to the optimal native mapping in one atomic step.
+
+    Coordinates, HETATMs and residue order are unchanged; swaps/cycles (A<->B, A->B->C->A) are
+    handled simultaneously. Returns the corrected text and, with ``output_path``, writes it to disk.
+    """
+    job = JOB_MANAGER.get_job(req.job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    pair_res = JOB_MANAGER.get_pair(req.job_id, req.pair_id)
+    if not pair_res:
+        raise HTTPException(status_code=404, detail="Pair not found")
+    if not pair_res.chains:
+        raise HTTPException(status_code=400, detail="Pair has no chain mapping (analysis failed?)")
+    mapping = {c.model_chain: c.native_chain for c in pair_res.chains}
+    try:
+        loaded = load_structure(Path(pair_res.model_path))
+        st = loaded.gemmi_structure.clone()
+        displaced = relabel_chains_atomic(st, mapping)
+    except (StructureError, ChainRelabelError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    stem = Path(pair_res.model_path).name
+    for suffix in (".gz", ".cif", ".mmcif", ".pdb", ".ent"):
+        if stem.lower().endswith(suffix):
+            stem = stem[: -len(suffix)]
+    out_path = Path(req.output_path) if req.output_path else None
+    fmt = req.format
+    if fmt is None and out_path is not None:
+        fmt = "cif" if out_path.suffix.lower() in (".cif", ".mmcif") else "pdb"
+    if fmt is None:
+        fmt = "pdb" if pdb_text_is_lossless(st) else "cif"
+    if fmt == "pdb" and not pdb_text_is_lossless(st):
+        fmt = "cif"  # chain IDs / atom count / coordinates do not fit PDB columns
+    st.setup_entities()
+    text = st.make_pdb_string() if fmt == "pdb" else prepare_mmcif(st, f"{stem}_corrected").as_string()
+    filename = f"{stem}_corrected.{fmt}"
+    written = None
+    if out_path is not None:
+        if out_path.exists() and out_path.is_dir():
+            out_path = out_path / filename
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(text, encoding="utf-8")
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=f"Cannot write {out_path}: {exc}") from exc
+        written = str(out_path)
+    return {
+        "name": f"{stem}_corrected",
+        "filename": filename,
+        "format": fmt,
+        "data": text,
+        "mapping": mapping,
+        "description": describe_mapping(mapping) or "already matches native IDs",
+        "displaced": displaced,
+        "path": written,
+    }

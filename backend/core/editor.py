@@ -11,13 +11,21 @@ from typing import Any, Literal
 
 import gemmi
 import numpy as np
-from Bio.PDB import Superimposer
 from Bio.PDB.SASA import ShrakeRupley
 
 from ..config import get_jobs_dir
-from ..engines.rmsd import _aligned_ca_pairs
+from .chain_relabel import CHAIN_ID_RE, ChainRelabelError, describe_mapping, relabel_chains_atomic
+from .superpose import (
+    apply_transform,
+    iterative_pruned_fit,
+    kabsch,
+    optimal_chain_mapping,
+    rmsd,
+)
 from .plots import compute_secondary_structure_5state
 from .structure_io import (
+    coords_fit_pdb,
+    pdb_text_is_lossless,
     StructureError,
     _normalize_chains_for_pdb,
     classify_viewer_file,
@@ -31,6 +39,19 @@ from .structure_io import (
 
 MAX_UNDO = 30
 _RE_CHAIN_NAME = re.compile(r"^[A-Za-z0-9]{1,4}$")
+
+
+def _ca_xyz(atoms: list[Any]) -> np.ndarray:
+    return np.asarray([a.get_coord() for a in atoms], dtype=np.float64)
+
+
+def _pruned_info(pr: Any) -> dict[str, Any]:
+    """PyMOL `align`-equivalent outlier-rejected RMSD (5 cycles, reject d > 2 x RMSD) for reference."""
+    return {
+        "pruned_rmsd": round(float(pr.rmsd), 4),
+        "pruned_ca": int(pr.retained),
+        "pruned_cycles": int(pr.cycles),
+    }
 
 
 class EditorError(Exception):
@@ -214,6 +235,9 @@ class EditorSessionStore:
 
                 if len(st) > 1:
                     del st[1:]
+                if len(st) == 0 or sum(len(res) for ch in st[0] for res in ch) == 0:
+                    # Never swap a corrupt/empty snapshot into the live store.
+                    raise EditorError(f"Structure '{name}' has 0 atoms (corrupted or invalid data)")
                 st.name = name
                 self._refresh_entities(st)
 
@@ -330,6 +354,7 @@ class EditorSessionStore:
         old_chain: str | None = None,
         new_chain: str | None = None,
         residues: list[dict[str, Any]] | None = None,
+        mapping: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             sess = self._get(session_id)
@@ -337,6 +362,7 @@ class EditorSessionStore:
             if len(st) == 0:
                 raise EditorError("Structure contains no models")
             model = st[0]
+            op_info: dict[str, Any] = {}
 
             if op == "remove_solvent":
                 self._push_undo(sess, "Remove Solvent")
@@ -446,12 +472,80 @@ class EditorSessionStore:
                 self._refresh_entities(st)
                 label = f"Delete {matched} residue(s)"
 
+            elif op == "relabel_chains":
+                # Simultaneous chain-ID relabel (swaps / cycles in one atomic, undoable step)
+                if not mapping:
+                    raise EditorError("No chain mapping provided")
+                probe = st.clone()
+                try:
+                    displaced = relabel_chains_atomic(probe, mapping)
+                except ChainRelabelError as exc:
+                    raise EditorError(str(exc)) from exc
+                desc = describe_mapping(mapping) or "no change"
+                self._push_undo(sess, f"Relabel chains {desc}")
+                relabel_chains_atomic(st, mapping)
+                self._refresh_entities(st)
+                label = f"Relabel chains {desc}"
+                op_info = {"mapping": dict(mapping), "displaced": displaced, "description": desc}
+
+            elif op == "alter_chain":
+                new_id = (new_chain or "").strip()
+                if not CHAIN_ID_RE.match(new_id):
+                    raise EditorError(f"Invalid chain ID '{new_id}'. Must be 1-4 alphanumeric characters.")
+                if not residues:
+                    raise EditorError("alter: selection matched no residues")
+                keys = {_residue_key_tuple(item) for item in residues}
+                selected: dict[str, list[int]] = {}
+                for ch in model:
+                    for idx, res in enumerate(ch):
+                        if (ch.name, res.seqid.num, _res_icode(res)) in keys:
+                            selected.setdefault(ch.name, []).append(idx)
+                if not selected:
+                    raise EditorError("alter: selection matched no residues")
+                movers = {c: idxs for c, idxs in selected.items() if c != new_id}
+                if not movers:
+                    raise EditorError(f"alter: selected residues are already in chain '{new_id}'")
+                n_atoms = sum(len(model[c][i]) for c, idxs in movers.items() for i in idxs)
+                existing = {ch.name for ch in model}
+                whole = [c for c, idxs in movers.items() if len(idxs) == len(model[c])]
+                label = f"Alter chain -> '{new_id}' ({n_atoms} atoms)"
+                if len(movers) == 1 and whole and new_id not in existing:
+                    # Whole chain renamed: keep its position/order (PyMOL alter chain='X').
+                    self._push_undo(sess, label)
+                    st.rename_chain(whole[0], new_id)
+                else:
+                    target_ids: set[tuple[int, str]] = set()
+                    if new_id in existing:
+                        target_ids = {(r.seqid.num, _res_icode(r)) for r in model[new_id]}
+                    for c, idxs in movers.items():
+                        for i in idxs:
+                            r = model[c][i]
+                            k = (r.seqid.num, _res_icode(r))
+                            if k in target_ids:
+                                raise EditorError(
+                                    f"alter: residue {k[0]}{k[1]} already exists in chain '{new_id}' "
+                                    "(renumber first or choose another chain ID)"
+                                )
+                            target_ids.add(k)
+                    self._push_undo(sess, label)
+                    if new_id not in existing:
+                        model.add_chain(gemmi.Chain(new_id))
+                    for c, idxs in movers.items():
+                        for i in idxs:
+                            model[new_id].add_residue(model[c][i])
+                        src = model[c]
+                        for i in sorted(idxs, reverse=True):
+                            del src[i]
+                    st.remove_empty_chains()
+                self._refresh_entities(st)
+                op_info = {"atoms": n_atoms, "chain": new_id}
+
             else:
                 raise EditorError(f"Unknown edit operation: {op}")
 
             sess.history.append(label)
             sess.edited = True
-            return self._serialize(sess)
+            return {**self._serialize(sess), "op_info": op_info}
 
     def crop(
         self,
@@ -519,6 +613,103 @@ class EditorSessionStore:
             )
             self._sessions[new_sid] = new_sess
             return self._serialize(new_sess)
+
+    def extract(
+        self,
+        session_id: str,
+        residues: list[dict[str, Any]],
+        new_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Copy matching residues into a new session and remove them from the source structure."""
+        with self._lock:
+            src = self._get(session_id)
+            st = self._require_editable(src)
+            if not residues:
+                raise EditorError("No residues selected to extract")
+            if len(st) == 0:
+                raise EditorError("Source structure contains no models")
+
+            target_keys = {_residue_key_tuple(item) for item in residues}
+            src_model = st[0]
+            total_res = sum(len(ch) for ch in src_model)
+            matched = sum(
+                1
+                for ch in src_model
+                for res in ch
+                if (ch.name, res.seqid.num, _res_icode(res)) in target_keys
+            )
+            if matched == 0:
+                raise EditorError("Extract selection matched 0 residues")
+            if matched >= total_res:
+                raise EditorError(
+                    "Selection matches the entire structure; use 'create' to copy instead of 'extract'"
+                )
+
+            extracted_st = st.clone()
+            ext_model = extracted_st[0]
+            for ch in ext_model:
+                for idx in range(len(ch) - 1, -1, -1):
+                    res = ch[idx]
+                    if (ch.name, res.seqid.num, _res_icode(res)) not in target_keys:
+                        del ch[idx]
+            self._refresh_entities(extracted_st)
+            if len(extracted_st) == 0 or sum(len(r) for c in extracted_st[0] for r in c) == 0:
+                raise EditorError("Extracted structure has 0 atoms")
+
+            ext_name = safe_block_name(new_name or f"{src.name}_extract")
+            extracted_st.name = ext_name
+            history_entry = f"Extracted {matched} residue(s) from {src.name}"
+
+            self._push_undo(src, f"Extract {matched} residue(s) -> {ext_name}")
+            for ch in src_model:
+                for idx in range(len(ch) - 1, -1, -1):
+                    res = ch[idx]
+                    if (ch.name, res.seqid.num, _res_icode(res)) in target_keys:
+                        del ch[idx]
+            self._refresh_entities(st)
+            src.history.append(f"Extracted {matched} residue(s) to {ext_name}")
+            src.edited = True
+
+            existing = (
+                next(
+                    (
+                        s
+                        for s in self._sessions.values()
+                        if s.session_id != session_id and s.name.lower() == ext_name.lower()
+                    ),
+                    None,
+                )
+                if new_name
+                else None
+            )
+            if existing is not None:
+                existing.name = ext_name
+                existing.editable = True
+                existing.source_path = src.source_path
+                existing.structure = extracted_st
+                existing.undo_stack.clear()
+                existing.redo_stack.clear()
+                existing.history.append(history_entry)
+                existing.edited = True
+                child_payload = self._serialize(existing)
+            else:
+                new_sid = uuid.uuid4().hex[:12]
+                child_sess = EditorSession(
+                    session_id=new_sid,
+                    name=ext_name,
+                    editable=True,
+                    source_path=src.source_path,
+                    structure=extracted_st,
+                    history=[history_entry],
+                    edited=True,
+                )
+                self._sessions[new_sid] = child_sess
+                child_payload = self._serialize(child_sess)
+
+            return {
+                "extracted": child_payload,
+                "source": self._serialize(src),
+            }
 
     def split_chains(self, session_id: str) -> list[dict[str, Any]]:
         """Split each chain of an editable structure into its own named session."""
@@ -633,6 +824,11 @@ class EditorSessionStore:
                 return doc.as_string().encode("utf-8"), "cif", []
 
             pdb_st, _, _, warnings = _normalize_chains_for_pdb(sess.structure)
+            if not coords_fit_pdb(pdb_st):
+                warnings = list(warnings) + [
+                    "Coordinates fall outside the PDB format range (-999.999..9999.999 Å) and were written "
+                    "with reduced precision; save as mmCIF (.cif) to keep full precision."
+                ]
             return pdb_st.make_pdb_string().encode("utf-8"), "pdb", warnings
 
     def save_to_path(
@@ -644,8 +840,13 @@ class EditorSessionStore:
         raw_bytes, used_fmt, warnings = self.export_bytes(
             session_id, fmt=fmt, filename_hint=output_path.name
         )
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_bytes(raw_bytes)
+        if output_path.exists() and output_path.is_dir():
+            raise EditorError(f"Output path is a directory, not a file: {output_path}")
+        try:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_bytes(raw_bytes)
+        except OSError as exc:
+            raise EditorError(f"Cannot write '{output_path}': {exc}") from exc
         return {
             "status": "ok",
             "path": str(output_path),
@@ -740,9 +941,22 @@ class EditorSessionStore:
             }
 
     def _pair_aligned_cas(
-        self, st_a_src: gemmi.Structure, st_b_src: gemmi.Structure, error_verb: str
-    ) -> tuple[list[Any], list[Any], list[tuple[str, str]]]:
-        """Prepare protein-only copies, pair chains by ID then order, and return aligned CA atoms."""
+        self,
+        st_a_src: gemmi.Structure,
+        st_b_src: gemmi.Structure,
+        error_verb: str,
+        *,
+        fit: bool = True,
+    ) -> tuple[list[Any], list[Any], list[tuple[str, str]], tuple[np.ndarray, np.ndarray]]:
+        """Prepare protein-only copies, find the optimal chain mapping, and return paired CA atoms.
+
+        Returns ``(atoms_a, atoms_b, pairs, (shift_a, shift_b))``: atom coordinates of A are translated
+        by ``-shift_a`` and of B by ``-shift_b`` (identical shifts when ``fit=False``).
+
+        Chains are paired by globally optimal assignment (``core.superpose.optimal_chain_mapping``),
+        not by chain ID, so relabelled/permuted subunits of homo- and hetero-oligomers superpose onto
+        their true partners. ``fit=False`` maps chains in place (for ``rms_cur``).
+        """
         st_a = st_a_src.clone()
         st_b = st_b_src.clone()
         for s in (st_a, st_b):
@@ -753,40 +967,40 @@ class EditorSessionStore:
             s.remove_ligands_and_waters()
             s.remove_empty_chains()
 
-        if len(st_a) == 0 or len(st_b) == 0:
+        if len(st_a) == 0 or len(st_b) == 0 or len(st_a[0]) == 0 or len(st_b[0]) == 0:
             raise EditorError(f"Structures have no polymer chains for {error_verb}")
+
+        # Biopython stores coordinates as float32 (~0.004 A steps at 50,000 A), so do all math near the
+        # origin. Fitted comparisons are invariant to translating each structure independently, so each
+        # copy is centred on its own whole-angstrom centroid; in-place comparisons (fit=False, rms_cur)
+        # use ONE common shift to keep relative positions. Callers moving real atoms undo the shifts.
+        def _centroid(s_: gemmi.Structure) -> np.ndarray:
+            xyz = np.array([a.pos.tolist() for ch in s_[0] for r in ch for a in r], dtype=np.float64)
+            return np.round(xyz.mean(axis=0)) if len(xyz) else np.zeros(3)
+
+        shift_a = _centroid(st_a)
+        shift_b = _centroid(st_b) if fit else shift_a
+        for s_, sh in ((st_a, shift_a), (st_b, shift_b)):
+            if np.any(sh != 0):
+                for ch in s_[0]:
+                    for r in ch:
+                        for a in r:
+                            a.pos = gemmi.Position(a.pos.x - sh[0], a.pos.y - sh[1], a.pos.z - sh[2])
 
         bio_a = to_biopython(st_a, "A")[0]
         bio_b = to_biopython(st_b, "B")[0]
-        chains_a = [c.id for c in bio_a]
-        chains_b = [c.id for c in bio_b]
+        try:
+            mapping = optimal_chain_mapping(
+                {c.id: c for c in bio_a}, {c.id: c for c in bio_b}, fit=fit
+            )
+        except ValueError as exc:
+            raise EditorError(f"No chain pairs available for {error_verb}: {exc}") from exc
 
-        pairs: list[tuple[str, str]] = []
-        used_a: set[str] = set()
-        used_b: set[str] = set()
-        for ch in chains_a:
-            if ch in chains_b and ch not in used_b:
-                pairs.append((ch, ch))
-                used_a.add(ch)
-                used_b.add(ch)
-        rem_a = [c for c in chains_a if c not in used_a]
-        rem_b = [c for c in chains_b if c not in used_b]
-        for ca, cb in zip(rem_a, rem_b):
-            pairs.append((ca, cb))
-
-        if not pairs:
-            raise EditorError(f"No chain pairs available for {error_verb}")
-
-        all_ca_a = []
-        all_ca_b = []
-        for ca_id, cb_id in pairs:
-            cas_a, cas_b = _aligned_ca_pairs(bio_a[ca_id], bio_b[cb_id])
-            all_ca_a.extend(cas_a)
-            all_ca_b.extend(cas_b)
-
+        all_ca_a = mapping.mobile_atoms()
+        all_ca_b = mapping.target_atoms()
         if len(all_ca_a) < 3:
             raise EditorError(f"Insufficient aligned C-alpha atoms ({len(all_ca_a)}) for {error_verb}")
-        return all_ca_a, all_ca_b, pairs
+        return all_ca_a, all_ca_b, mapping.pairs, (shift_a, shift_b)
 
     def compute_rmsd(self, sid_a: str, sid_b: str) -> dict[str, Any]:
         with self._lock:
@@ -794,14 +1008,17 @@ class EditorSessionStore:
             sb = self._get(sid_b)
             st_a_full = self._require_editable(sa)
             st_b_full = self._require_editable(sb)
-            all_ca_a, all_ca_b, pairs = self._pair_aligned_cas(st_a_full, st_b_full, "RMSD")
-
-            sup = Superimposer()
-            sup.set_atoms(all_ca_b, all_ca_a)
+            all_ca_a, all_ca_b, pairs, _shift = self._pair_aligned_cas(st_a_full, st_b_full, "RMSD")
+            P = _ca_xyz(all_ca_a)
+            Q = _ca_xyz(all_ca_b)
+            R, t = kabsch(P, Q)
+            pruned = iterative_pruned_fit(P, Q)
             return {
-                "rmsd": round(float(sup.rms), 4),
+                # Full-length: every sequence-equivalent CA pair, one optimal rigid fit (PyMOL cycles=0)
+                "rmsd": round(rmsd(apply_transform(P, R, t), Q), 4),
                 "aligned_ca": len(all_ca_a),
                 "chain_pairs": [f"{a}->{b}" for a, b in pairs],
+                **_pruned_info(pruned),
             }
 
     def compute_rms_cur(self, sid_a: str, sid_b: str) -> dict[str, Any]:
@@ -811,8 +1028,8 @@ class EditorSessionStore:
             sb = self._get(sid_b)
             st_a_full = self._require_editable(sa)
             st_b_full = self._require_editable(sb)
-            all_ca_a, all_ca_b, pairs = self._pair_aligned_cas(
-                st_a_full, st_b_full, "current RMSD"
+            all_ca_a, all_ca_b, pairs, _shift = self._pair_aligned_cas(
+                st_a_full, st_b_full, "current RMSD", fit=False
             )
             coords_a = np.asarray([a.get_coord() for a in all_ca_a], dtype=np.float64)
             coords_b = np.asarray([b.get_coord() for b in all_ca_b], dtype=np.float64)
@@ -834,34 +1051,64 @@ class EditorSessionStore:
             st_mob_full = self._require_editable(mob)
             st_tgt_full = self._require_editable(tgt)
 
-            all_ca_mob, all_ca_tgt, pairs = self._pair_aligned_cas(
+            all_ca_mob, all_ca_tgt, pairs, (s_mob, s_tgt) = self._pair_aligned_cas(
                 st_mob_full, st_tgt_full, "alignment"
             )
-            sup = Superimposer()
-            sup.set_atoms(all_ca_tgt, all_ca_mob)
-            rot, tran = sup.rotran
+            P = _ca_xyz(all_ca_mob)
+            Q = _ca_xyz(all_ca_tgt)
+            R, t_local = kabsch(P, Q)  # proper rotation, float64, in the shifted frame
+            pruned = iterative_pruned_fit(P, Q)
+            # Back to real coordinates: R (x - s_mob) + t_local + s_tgt  =  R x + (t_local - R s_mob + s_tgt)
+            t = t_local - R @ s_mob + s_tgt
 
             label = f"Align onto {tgt.name}"
             self._push_undo(mob, label)
+            # Same rigid transform for EVERY atom (ATOM + HETATM, all models): no distortion.
             for model in st_mob_full:
                 for chain in model:
                     for residue in chain:
                         for atom in residue:
-                            vec = (
-                                np.array([atom.pos.x, atom.pos.y, atom.pos.z], dtype=float) @ rot
-                                + tran
-                            )
+                            vec = R @ np.array([atom.pos.x, atom.pos.y, atom.pos.z], dtype=np.float64) + t
                             atom.pos = gemmi.Position(float(vec[0]), float(vec[1]), float(vec[2]))
 
-            rmsd_val = round(float(sup.rms), 4)
+            rmsd_val = round(rmsd(apply_transform(P, R, t_local), Q), 4)
             mob.history.append(f"{label} (RMSD={rmsd_val:.3f} Å)")
             mob.edited = True
             return {
                 "mobile": self._serialize(mob),
                 "rmsd": rmsd_val,
+                **_pruned_info(pruned),
                 "aligned_ca_count": len(all_ca_mob),
                 "chain_pairs": [f"{m}->{t}" for m, t in pairs],
             }
+
+    def apply_chain_mapping(self, mobile_sid: str, target_sid: str) -> dict[str, Any]:
+        """Relabel the mobile's chain IDs to its optimal partners in the target (undoable, atomic).
+
+        Coordinates are unchanged; only chain IDs move, so a naive chain-ID-by-chain-ID comparison
+        afterwards pairs the right subunits.
+        """
+        with self._lock:
+            if mobile_sid == target_sid:
+                raise EditorError("Choose two different objects")
+            mob = self._get(mobile_sid)
+            tgt = self._get(target_sid)
+            st_mob = self._require_editable(mob)
+            st_tgt = self._require_editable(tgt)
+            _a, _b, pairs, _shift = self._pair_aligned_cas(st_mob, st_tgt, "chain mapping")
+            mapping = {m: n for m, n in pairs}
+        if all(m == n for m, n in mapping.items()):
+            summary = self.get_summary(mobile_sid)
+            return {"mobile": summary, "mapping": mapping, "changed": False, "description": "already matches", "displaced": {}}
+        res = self.apply_op(mobile_sid, "relabel_chains", mapping=mapping)
+        info = res.pop("op_info", {})
+        return {
+            "mobile": res,
+            "mapping": mapping,
+            "changed": True,
+            "description": info.get("description", ""),
+            "displaced": info.get("displaced", {}),
+        }
 
     def _serialize(self, sess: EditorSession) -> dict[str, Any]:
         if not sess.editable or sess.structure is None:
@@ -929,8 +1176,7 @@ class EditorSessionStore:
                     )
                 chains_summary.append({"name": ch.name, "residues": res_list})
 
-        multi_char = bool(model and any(len(c.name.strip()) != 1 for c in model))
-        if model is not None and not multi_char and total_atoms <= 99999:
+        if model is not None and pdb_text_is_lossless(st):
             data = st.make_pdb_string()
             fmt = "pdb"
         else:

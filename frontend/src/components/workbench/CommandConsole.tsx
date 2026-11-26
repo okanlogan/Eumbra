@@ -14,6 +14,8 @@ interface CommandConsoleProps {
   objectNames: string[];
   selectionNames: string[];
   aliasNames?: string[];
+  commandHistory?: string[];
+  onCommandHistoryChange?: (items: string[]) => void;
   onHint: (text: string) => void;
   onExecute: (cmdLine: string) => void;
   onClear: () => void;
@@ -26,13 +28,16 @@ export default function CommandConsole({
   objectNames,
   selectionNames,
   aliasNames = [],
+  commandHistory,
+  onCommandHistoryChange,
   onHint,
   onExecute,
   onClear,
   onCollapse,
 }: CommandConsoleProps) {
   const [input, setInput] = useState("");
-  const [cmdHistory, setCmdHistory] = useState<string[]>([]);
+  const [localHistory, setLocalHistory] = useState<string[]>([]);
+  const cmdHistory = commandHistory ?? localHistory;
   const [histIdx, setHistIdx] = useState(-1);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -47,7 +52,12 @@ export default function CommandConsole({
     e.preventDefault();
     const val = input.trim();
     if (!val) return;
-    setCmdHistory((prev) => [val, ...prev.slice(0, 49)]);
+    const nextHist = [val, ...cmdHistory.slice(0, 49)];
+    if (onCommandHistoryChange) {
+      onCommandHistoryChange(nextHist);
+    } else {
+      setLocalHistory(nextHist);
+    }
     setHistIdx(-1);
     setInput("");
     onExecute(val);

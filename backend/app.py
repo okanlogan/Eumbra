@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from .api import analysis, batch, convert, editor, export, fetch, help_docs, scripts, tools, viewer
+from .api import analysis, batch, convert, editor, export, fetch, help_docs, scripts, sessions, tools, viewer
 from .config import APP_VERSION, get_frontend_dist_dir, get_sample_zip_path
 
 
@@ -42,6 +42,7 @@ def create_app() -> FastAPI:
     api_router.include_router(batch.router)
     api_router.include_router(viewer.router)
     api_router.include_router(editor.router)
+    api_router.include_router(sessions.router)
     api_router.include_router(analysis.router)
     api_router.include_router(scripts.router)
     api_router.include_router(fetch.router)
@@ -67,9 +68,16 @@ def create_app() -> FastAPI:
         def spa_fallback(full_path: str):
             if full_path == "api" or full_path.startswith("api/"):
                 raise HTTPException(status_code=404, detail="API route not found")
+            dist_root = dist_dir.resolve()
             candidate = (dist_dir / full_path).resolve()
-            if full_path and str(candidate).startswith(str(dist_dir.resolve())) and candidate.is_file():
+            inside = candidate == dist_root or candidate.is_relative_to(dist_root)
+            if full_path and inside and candidate.is_file():
                 return FileResponse(str(candidate))
+            # A missing static file (e.g. /missing.png) is a real 404, not the SPA shell;
+            # extension-less paths are client-side routes and get index.html.
+            last_segment = full_path.rsplit("/", 1)[-1]
+            if "." in last_segment:
+                raise HTTPException(status_code=404, detail="Static file not found")
             return FileResponse(str(dist_dir / "index.html"), headers=no_cache_headers)
 
     return app
