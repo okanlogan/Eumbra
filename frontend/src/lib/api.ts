@@ -593,6 +593,11 @@ export async function runPymolScript(path: string): Promise<ExternalScriptRespon
   });
 }
 
+/** `.eumbra` path the desktop app was launched with (file association); consumed on first call. */
+export async function takeLaunchSessionFile(): Promise<{ path: string | null }> {
+  return requestJson("/api/sessions/launch-file", { method: "POST" });
+}
+
 export async function fetchRecentSessions(): Promise<{ recent_sessions: RecentSessionEntry[] }> {
   return requestJson("/api/sessions/recent");
 }

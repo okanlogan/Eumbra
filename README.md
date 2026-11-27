@@ -58,12 +58,15 @@ Repository: **https://github.com/okanlogan/Eumbra**
 
 ### Option A: Standalone Cross-Platform Releases (`v0.3.2`)
 1. Download the archive for your OS from **[Eumbra Releases](https://github.com/okanlogan/Eumbra/releases)**:
-   - **Windows (x64):** `Eumbra-v0.3.2-win64.zip` → extract and run **`Eumbra\Eumbra.exe`**
-   - **Linux (x64):** `Eumbra-v0.3.2-linux-x64.tar.gz` → extract and run **`./Eumbra/Eumbra`**
-   - **macOS (Apple Silicon):** `Eumbra-v0.3.2-macos-arm64.zip` → extract and open **`Eumbra.app`**
+   - **Windows (x64), recommended — installer:** `Eumbra-v<version>-win64-setup.exe` (from the first release after v0.3.2) → run it, no admin rights needed. It installs per-user to `%LOCALAPPDATA%\Programs\Eumbra` (administrators can choose `Program Files` for all users), adds a Start Menu entry, an optional Desktop shortcut and the `.eumbra` file association, and upgrades in place. Uninstall from *Settings → Apps*; your data in `%LOCALAPPDATA%\Eumbra` is kept. Silent: `setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER`.
+   - **Windows (x64), portable:** `Eumbra-v0.3.2-win64.zip` → extract anywhere and run **`Eumbra\Eumbra.exe`** (leave the `_internal` folder next to it).
+   - **macOS (Apple Silicon), recommended — disk image:** `Eumbra-v<version>-macos-arm64.dmg` (from the first release after v0.3.2) → open it and drag **`Eumbra.app`** onto the **Applications** shortcut. `.eumbra` files open in Eumbra on double-click.
+   - **macOS (Apple Silicon), portable:** `Eumbra-v0.3.2-macos-arm64.zip` → extract and open **`Eumbra.app`**
+   - **Linux (x64, Debian/Ubuntu), recommended — package:** `Eumbra-v<version>-linux-x64.deb` (from the first release after v0.3.2) → `sudo apt install ./Eumbra-v<version>-linux-x64.deb`. Installs to `/opt/eumbra` with an `eumbra` command (`eumbra session.eumbra`), an application-menu entry and the `.eumbra` MIME type; remove with `sudo apt remove eumbra` (your data is kept).
+   - **Linux (x64), portable:** `Eumbra-v0.3.2-linux-x64.tar.gz` → extract and run **`./Eumbra/Eumbra`**
 2. Runtime notes:
    - Windows 10/11 uses Microsoft Edge **WebView2 Runtime** (pre-installed on modern Windows).
-   - User configuration, installed tools (`bin/`), and temporary workspaces are stored in `%APPDATA%\Eumbra` (Windows), `~/.local/share/Eumbra` (Linux), or `~/Library/Application Support/Eumbra` (macOS).
+   - User configuration, installed tools (`bin/`), and temporary workspaces are stored per user, never in the install folder: `%LOCALAPPDATA%\Eumbra` (Windows; an older `%APPDATA%\Eumbra` config is migrated once), `$XDG_DATA_HOME/eumbra`, by default `~/.local/share/eumbra` (Linux; an older `~/.local/share/Eumbra` is migrated once), or `~/Library/Application Support/Eumbra` (macOS). Relative save paths resolve against `~/Documents` (or `~`) when Eumbra is started from a shortcut, the Dock or a file association.
 
 ### Option B: Run from Source (Windows `packaging\eumbra.bat`)
 Double-click **`packaging\eumbra.bat`** — it automatically creates `.venv`, installs Python dependencies from `requirements.txt`, builds `frontend/dist`, and launches Eumbra.
@@ -89,7 +92,13 @@ python eumbra.py
 ```powershell
 python packaging/build.py
 ```
-This regenerates `docs/Eumbra_Command_Reference.pdf`, builds `frontend/dist`, runs PyInstaller (`packaging/eumbra.spec`), outputs `dist/Eumbra/`, and packages the OS release archive under `release/` (`Eumbra-v0.3.2-win64.zip`, `Eumbra-v0.3.2-linux-x64.tar.gz`, or `Eumbra-v0.3.2-macos-arm64.zip`).
+This regenerates `docs/Eumbra_Command_Reference.pdf`, builds `frontend/dist`, runs PyInstaller (`packaging/eumbra.spec`), outputs `dist/Eumbra/`, and packages the OS release archive under `release/` (`Eumbra-v0.3.2-win64.zip`, `Eumbra-v0.3.2-linux-x64.tar.gz`, or `Eumbra-v0.3.2-macos-arm64.zip`). It then builds the native installer for the host OS (skip with `--skip-installer`; a missing tool is logged and skipped):
+
+| OS | Installer | Built with |
+|---|---|---|
+| Windows | `Eumbra-v<version>-win64-setup.exe` | Inno Setup 6 (`packaging/eumbra.iss`); `ISCC.exe` from `PATH`, `%LOCALAPPDATA%\Programs\Inno Setup 6`, `Program Files`, or `ISCC=<path>` |
+| macOS | `Eumbra-v<version>-macos-arm64.dmg` | built-in `hdiutil` (compressed UDZO: `Eumbra.app` + `Applications` link) |
+| Linux | `Eumbra-v<version>-linux-x64.deb` | `dpkg-deb --build` (`/opt/eumbra`, `/usr/bin/eumbra`, desktop entry, icon, MIME type) |
 
 ---
 

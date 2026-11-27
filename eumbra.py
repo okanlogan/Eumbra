@@ -23,7 +23,8 @@ import uvicorn
 import webview
 
 from backend.app import create_app
-from backend.config import APP_VERSION, get_resource_root, is_frozen
+from backend.api.sessions import set_launch_session_path
+from backend.config import APP_VERSION, get_data_dir, get_resource_root, get_user_documents_dir, is_frozen
 from backend.platform_support import (
     apply_windows_icon_async,
     icon_paths,
@@ -380,9 +381,61 @@ def run_smoke_test(timeout: float = 20.0) -> int:
     return 0 if ok else 1
 
 
+def _frozen_install_root() -> Path:
+    """Directory the frozen app was installed into (treated as read-only).
+
+    Windows `…\\Eumbra` (Eumbra.exe + _internal), Linux `/opt/eumbra` (symlinks such as
+    `/usr/bin/eumbra` are resolved), macOS the enclosing `Eumbra.app` bundle rather than
+    `Eumbra.app/Contents/MacOS`.
+    """
+    exe_dir = Path(sys.executable).resolve().parent
+    if sys.platform == "darwin":
+        for parent in (exe_dir, *exe_dir.parents):
+            if parent.suffix.lower() == ".app":
+                return parent
+    return exe_dir
+
+
+def _prepare_frozen_cwd() -> None:
+    """Never let relative user paths resolve into the (possibly read-only) install directory.
+
+    Windows Start Menu shortcuts and file associations start the app inside its install folder;
+    macOS Finder/LaunchServices starts it with cwd `/`; desktop launchers may do either. Relative
+    `save` / `save_session` paths would then target `Program Files`, `/Applications/Eumbra.app` or
+    `/`. In those cases the cwd moves to the user's Documents folder (or home); a writable cwd
+    outside the install directory (e.g. chosen in a terminal) is kept.
+    """
+    if not is_frozen():
+        return
+    try:
+        install_dir = os.path.normcase(str(_frozen_install_root()))
+        cwd = os.path.normcase(str(Path.cwd().resolve()))
+    except OSError:
+        cwd, install_dir = "", "\0"
+    inside_install = cwd == install_dir or cwd.startswith(install_dir.rstrip(os.sep) + os.sep)
+    if not cwd or inside_install or not os.access(cwd, os.W_OK):
+        try:
+            os.chdir(get_user_documents_dir())
+        except OSError:
+            pass
+
+
+def _launch_session_arg(argv: list[str]) -> str | None:
+    """First existing `*.eumbra` positional argument (file association / drag onto the exe)."""
+    for raw in argv:
+        if raw.startswith("-"):
+            continue
+        p = Path(raw.strip('"')).expanduser()
+        if p.suffix.lower() == ".eumbra" and p.is_file():
+            return str(p.resolve())
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     _ensure_std_streams()
     argv = list(sys.argv[1:] if argv is None else argv)
+    launch_session = _launch_session_arg(argv)
+    _prepare_frozen_cwd()
 
     # Checked before argparse: macOS Finder/LaunchServices may append `-psn_*` flags.
     if "--smoke-test" in argv:
@@ -408,6 +461,9 @@ def main(argv: list[str] | None = None) -> int:
     fallback_ico = (
         window_icon if (sys.platform == "win32" and not start_has_icon) else None
     )
+
+    if launch_session:
+        set_launch_session_path(launch_session)
 
     port = 8000 if args.dev else _find_free_port()
     server, _thread = _start_backend(port)
@@ -862,7 +918,10 @@ def main(argv: list[str] | None = None) -> int:
                         "gui_backend": str(getattr(webview, "guilib", "unknown")),
                         "url": target_url,
                     }
-                    Path("smoke_result.json").write_text(
+                    smoke_out = os.environ.get("EUMBRA_SMOKE_RESULT", "").strip() or (
+                        str(get_data_dir() / "smoke_result.json") if is_frozen() else "smoke_result.json"
+                    )
+                    Path(smoke_out).write_text(
                         json.dumps(result, indent=2) + "\n", encoding="utf-8"
                     )
                     time.sleep(0.5)

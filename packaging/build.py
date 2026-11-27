@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -35,6 +36,297 @@ def resolve_release_archive_name(tag: str, platform: str = sys.platform) -> str:
     if platform == "darwin":
         return f"Eumbra-{clean_tag}-macos-arm64.zip"
     return f"Eumbra-{clean_tag}-{platform}.zip"
+
+
+def resolve_installer_name(tag: str) -> str:
+    """Return the Windows installer asset filename (without .exe) for the given tag."""
+    clean_tag = tag.strip()
+    if not clean_tag.startswith("v"):
+        clean_tag = f"v{clean_tag}"
+    return f"Eumbra-{clean_tag}-win64-setup"
+
+
+def find_iscc(env: dict[str, str] | None = None) -> Path | None:
+    """Locate Inno Setup 6's ISCC.exe (PATH, per-user install, Program Files, $ISCC override)."""
+    env = dict(os.environ if env is None else env)
+    override = (env.get("ISCC") or "").strip().strip('"')
+    if override and Path(override).is_file():
+        return Path(override)
+    on_path = shutil.which("ISCC.exe") or shutil.which("iscc")
+    if on_path:
+        return Path(on_path)
+    candidates: list[Path] = []
+    local = env.get("LOCALAPPDATA")
+    if local:
+        candidates.append(Path(local) / "Programs" / "Inno Setup 6" / "ISCC.exe")
+    candidates += [
+        Path(env.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Inno Setup 6" / "ISCC.exe",
+        Path(env.get("ProgramFiles", r"C:\Program Files")) / "Inno Setup 6" / "ISCC.exe",
+        Path(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"),
+        Path(r"C:\Program Files\Inno Setup 6\ISCC.exe"),
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def build_windows_installer(
+    tag: str, dist_root: Path, release_dir: Path, iscc: Path | None = None
+) -> Path | None:
+    """Compile packaging/eumbra.iss into release/Eumbra-<tag>-win64-setup.exe. None if ISCC is missing."""
+    iscc = iscc or find_iscc()
+    if iscc is None:
+        print(
+            "  ISCC.exe (Inno Setup 6) not found on PATH, in %LOCALAPPDATA%\\Programs\\Inno Setup 6, or in "
+            "Program Files; skipping the installer (the portable .zip is unaffected). "
+            "Install Inno Setup 6 or set ISCC=<path>.",
+        )
+        return None
+    base = resolve_installer_name(tag)
+    out = release_dir / f"{base}.exe"
+    if out.exists():
+        out.unlink()
+    cmd = [
+        str(iscc),
+        "/Qp",
+        f"/DMyAppVersion={APP_VERSION}",
+        f"/DMyOutputBase={base}",
+        f"/DMySourceDir={dist_root}",
+        f"/DMyOutputDir={release_dir}",
+        str(PACKAGING_DIR / "eumbra.iss"),
+    ]
+    print(f"  Using {iscc}")
+    subprocess.run(cmd, cwd=PACKAGING_DIR, check=True)
+    if not out.is_file():
+        raise RuntimeError(f"Inno Setup finished but {out} is missing")
+    return out
+
+
+def resolve_native_installer_filename(tag: str, platform: str = sys.platform) -> str | None:
+    """Native installer asset for the OS: Windows setup.exe, macOS .dmg, Linux .deb (None otherwise)."""
+    clean_tag = tag.strip()
+    if not clean_tag.startswith("v"):
+        clean_tag = f"v{clean_tag}"
+    if platform == "win32":
+        return f"{resolve_installer_name(clean_tag)}.exe"
+    if platform == "darwin":
+        return f"Eumbra-{clean_tag}-macos-arm64.dmg"
+    if platform.startswith("linux"):
+        return f"Eumbra-{clean_tag}-linux-x64.deb"
+    return None
+
+
+# --------------------------------------------------------------------------- macOS .dmg
+
+
+def stage_dmg_tree(app_bundle: Path, stage_dir: Path) -> Path:
+    """Drag-and-drop layout: `Eumbra.app` plus an `Applications` -> /Applications symlink."""
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir)
+    stage_dir.mkdir(parents=True)
+    target = stage_dir / "Eumbra.app"
+    ditto_bin = Path("/usr/bin/ditto")
+    if ditto_bin.exists():
+        # ditto keeps symlinks, extended attributes and the code signature intact.
+        subprocess.run([str(ditto_bin), str(app_bundle), str(target)], check=True)
+    else:
+        shutil.copytree(app_bundle, target, symlinks=True)
+    os.symlink("/Applications", stage_dir / "Applications")
+    return stage_dir
+
+
+def build_macos_dmg(tag: str, app_bundle: Path, release_dir: Path, work_dir: Path | None = None) -> Path | None:
+    """Create release/Eumbra-<tag>-macos-arm64.dmg (compressed UDZO) with the built-in `hdiutil`."""
+    hdiutil = shutil.which("hdiutil") or ("/usr/bin/hdiutil" if Path("/usr/bin/hdiutil").exists() else None)
+    if not hdiutil:
+        print("  hdiutil not found (macOS only); skipping the .dmg (the portable .zip is unaffected).")
+        return None
+    if not (app_bundle / "Contents" / "Info.plist").is_file():
+        raise RuntimeError(f"App bundle missing or incomplete: {app_bundle}")
+    out = release_dir / resolve_native_installer_filename(tag, "darwin")
+    if out.exists():
+        out.unlink()
+    stage = stage_dmg_tree(app_bundle, (work_dir or ROOT / "build") / "dmg_staging")
+    cmd = [
+        hdiutil, "create",
+        "-volname", "Eumbra",
+        "-srcfolder", str(stage),
+        "-fs", "HFS+",
+        "-format", "UDZO",
+        "-imagekey", "zlib-level=9",
+        "-ov",
+        str(out),
+    ]
+    # hdiutil occasionally fails with "Resource busy" on CI runners; retry a few times.
+    for attempt in range(1, 4):
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode == 0 and out.is_file():
+            break
+        print(f"  hdiutil create failed (attempt {attempt}/3): {proc.stderr.strip() or proc.stdout.strip()}")
+        time.sleep(3 * attempt)
+    else:
+        raise RuntimeError("hdiutil create failed after 3 attempts")
+    shutil.rmtree(stage, ignore_errors=True)
+    return out
+
+
+# --------------------------------------------------------------------------- Linux .deb
+
+DEB_PACKAGE = "eumbra"
+DEB_INSTALL_DIR = "/opt/eumbra"
+DEB_MIME_TYPE = "application/x-eumbra"
+# Runtime libraries the bundled Qt WebEngine (pywebview Qt backend) needs beyond a stock desktop;
+# the same set CI installs to run the frozen binary. Names exist on Ubuntu 22.04 and 24.04.
+DEB_DEPENDS = ("libgl1", "libegl1", "libxkbcommon-x11-0", "libxcb-cursor0")
+DEB_DEFAULT_MAINTAINER = "Okan Logan Van Nieuwenhove <okanlogan@users.noreply.github.com>"
+
+DESKTOP_ENTRY = """[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Eumbra
+GenericName=Structural Bioinformatics Workbench
+Comment=Fovea 3D molecular workbench and multimeric structure benchmarking
+Exec=/usr/bin/eumbra %f
+TryExec=/usr/bin/eumbra
+Icon=eumbra
+Terminal=false
+Categories=Science;Biology;Chemistry;Education;
+Keywords=protein;structure;PDB;mmCIF;TM-score;RMSD;
+MimeType={mime};
+StartupNotify=true
+"""
+
+MIME_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="{mime}">
+    <comment>Eumbra session</comment>
+    <icon name="eumbra"/>
+    <glob pattern="*.eumbra" weight="80"/>
+  </mime-type>
+</mime-info>
+"""
+
+LAUNCHER_SCRIPT = """#!/bin/sh
+# Eumbra launcher: forwards every argument, e.g. `eumbra file.eumbra` or `eumbra --smoke-test`.
+exec {install_dir}/Eumbra "$@"
+"""
+
+
+def _debian_version(version: str) -> str:
+    """Debian-sortable version: `0.3.3` stays, `0.4.0-rc1` -> `0.4.0~rc1` (pre-releases sort first)."""
+    return version.strip().lstrip("v").replace("-", "~")
+
+
+def _deb_control(version: str, installed_kb: int, maintainer: str) -> str:
+    return (
+        f"Package: {DEB_PACKAGE}\n"
+        f"Version: {_debian_version(version)}\n"
+        "Section: science\n"
+        "Priority: optional\n"
+        "Architecture: amd64\n"
+        f"Maintainer: {maintainer}\n"
+        f"Installed-Size: {installed_kb}\n"
+        f"Depends: {', '.join(DEB_DEPENDS)}\n"
+        "Homepage: https://github.com/okanlogan/Eumbra\n"
+        "Description: Structural bioinformatics desktop workbench\n"
+        " Eumbra bundles the Fovea 3D molecular workbench (PyMOL-style console,\n"
+        " undo/redo, .eumbra sessions), live Fovea Plots (Ramachandran, contact maps,\n"
+        " pLDDT/B-factor and SASA profiles) and multimeric batch benchmarking\n"
+        " (USalign TM-score, float64 Kabsch RMSD, Shrake-Rupley SASA).\n"
+        " .\n"
+        " Installed to /opt/eumbra; user data lives in ~/.local/share/eumbra.\n"
+    )
+
+
+def stage_deb_tree(
+    dist_root: Path,
+    stage_dir: Path,
+    version: str,
+    icon_png: Path,
+    maintainer: str | None = None,
+) -> Path:
+    """Lay out the .deb payload (dpkg-deb input) under stage_dir.
+
+    /opt/eumbra/{Eumbra,_internal}, /usr/bin/eumbra (sh launcher passing "$@"),
+    /usr/share/applications/eumbra.desktop, /usr/share/mime/packages/eumbra.xml and hicolor icons.
+    Permissions are normalised: directories and executables 0755, everything else 0644
+    (executable bits of bundled helpers such as QtWebEngineProcess / USalign are preserved).
+    """
+    from PIL import Image
+
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir)
+    opt = stage_dir / DEB_INSTALL_DIR.lstrip("/")
+    shutil.copytree(dist_root, opt, symlinks=True)
+
+    exec_paths: set[Path] = set()
+    for p in opt.rglob("*"):
+        if p.is_file() and not p.is_symlink() and os.access(p, os.X_OK) and sys.platform != "win32":
+            exec_paths.add(p)
+    exec_paths.add(opt / "Eumbra")
+    bundled_bin = opt / "_internal" / "bin"
+    if bundled_bin.is_dir():
+        exec_paths.update(p for p in bundled_bin.iterdir() if p.is_file() and p.name != ".gitkeep")
+
+    launcher = stage_dir / "usr" / "bin" / "eumbra"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text(LAUNCHER_SCRIPT.format(install_dir=DEB_INSTALL_DIR), encoding="utf-8", newline="\n")
+    exec_paths.add(launcher)
+
+    share = stage_dir / "usr" / "share"
+    (share / "applications").mkdir(parents=True)
+    (share / "applications" / "eumbra.desktop").write_text(
+        DESKTOP_ENTRY.format(mime=DEB_MIME_TYPE), encoding="utf-8", newline="\n"
+    )
+    (share / "mime" / "packages").mkdir(parents=True)
+    (share / "mime" / "packages" / "eumbra.xml").write_text(
+        MIME_XML.format(mime=DEB_MIME_TYPE), encoding="utf-8", newline="\n"
+    )
+    resampling = getattr(Image, "Resampling", Image).LANCZOS
+    with Image.open(icon_png) as img:
+        for size in (256, 512):
+            icon_dir = share / "icons" / "hicolor" / f"{size}x{size}" / "apps"
+            icon_dir.mkdir(parents=True)
+            img.convert("RGBA").resize((size, size), resampling).save(icon_dir / "eumbra.png", format="PNG")
+
+    installed_kb = sum(p.stat().st_size for p in stage_dir.rglob("*") if p.is_file() and not p.is_symlink()) // 1024
+    debian = stage_dir / "DEBIAN"
+    debian.mkdir()
+    (debian / "control").write_text(
+        _deb_control(version, max(1, installed_kb), maintainer or os.environ.get("EUMBRA_DEB_MAINTAINER") or DEB_DEFAULT_MAINTAINER),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    for p in [stage_dir, *stage_dir.rglob("*")]:
+        if p.is_symlink():
+            continue
+        if p.is_dir():
+            p.chmod(0o755)
+        else:
+            p.chmod(0o755 if p in exec_paths else 0o644)
+    return stage_dir
+
+
+def build_linux_deb(tag: str, dist_root: Path, release_dir: Path, work_dir: Path | None = None) -> Path | None:
+    """Build release/Eumbra-<tag>-linux-x64.deb with `dpkg-deb --build` (root-owned, xz)."""
+    dpkg_deb = shutil.which("dpkg-deb")
+    if not dpkg_deb:
+        print("  dpkg-deb not found; skipping the .deb (the portable .tar.gz is unaffected).")
+        return None
+    out = release_dir / resolve_native_installer_filename(tag, "linux")
+    if out.exists():
+        out.unlink()
+    stage = stage_deb_tree(
+        dist_root,
+        (work_dir or ROOT / "build") / "deb_staging",
+        APP_VERSION,
+        PACKAGING_DIR / "assets" / "eumbra_icon.png",
+    )
+    subprocess.run([dpkg_deb, "--root-owner-group", "-Zxz", "--build", str(stage), str(out)], check=True)
+    shutil.rmtree(stage, ignore_errors=True)
+    return out
 
 
 def _write_icns_from_png_chunks(img, out_path: Path) -> None:
@@ -207,13 +499,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Skip npm build when frontend/dist/index.html is already prepared",
     )
     parser.add_argument(
+        "--skip-installer",
+        action="store_true",
+        help="Do not build the native installer (Windows setup.exe, macOS .dmg, Linux .deb); portable archive only",
+    )
+    parser.add_argument(
         "--icons-only",
         action="store_true",
         help="Generate cross-platform application icons and exit",
     )
     args = parser.parse_args(argv)
 
-    print("[0/4] Generating cross-platform icons from packaging/assets/eumbra_icon.jpg...")
+    print("[0/5] Generating cross-platform icons from packaging/assets/eumbra_icon.jpg...")
     ensure_icons(ROOT)
     if args.icons_only:
         return 0
@@ -224,10 +521,10 @@ def main(argv: list[str] | None = None) -> int:
         old_pdf.unlink(missing_ok=True)
 
     pdf_path = ROOT / "docs" / "Eumbra_Command_Reference.pdf"
-    print(f"[1/4] Verifying Command Reference PDF ({pdf_path.name})...")
+    print(f"[1/5] Verifying Command Reference PDF ({pdf_path.name})...")
     generate_command_reference_pdf(pdf_path)
 
-    print("[2/4] Building React frontend...")
+    print("[2/5] Building React frontend...")
     if args.skip_frontend and (frontend_dir / "dist" / "index.html").is_file():
         print("  Using prebuilt frontend/dist/index.html (--skip-frontend).")
     else:
@@ -254,7 +551,7 @@ def main(argv: list[str] | None = None) -> int:
         for stale_zip in release_dir.glob("Cherry-*"):
             stale_zip.unlink(missing_ok=True)
 
-    print("[3/4] Packaging standalone executable with PyInstaller...")
+    print("[3/5] Packaging standalone executable with PyInstaller...")
     spec_path = PACKAGING_DIR / "eumbra.spec"
     pyinstaller_cmd = [
         sys.executable,
@@ -287,14 +584,32 @@ def main(argv: list[str] | None = None) -> int:
     _ensure_unix_executables(dist_root, dist_exe)
 
     archive_name = resolve_release_archive_name(args.tag)
-    print(f"[4/4] Creating release archive {archive_name}...")
+    print(f"[4/5] Creating release archive {archive_name}...")
     release_dir.mkdir(parents=True, exist_ok=True)
     archive_path = release_dir / archive_name
     _create_archive(dist_root, archive_path)
 
+    installer_path: Path | None = None
+    installer_name = resolve_native_installer_filename(args.tag)
+    if installer_name is None:
+        pass
+    elif args.skip_installer:
+        print(f"[5/5] Skipping native installer {installer_name} (--skip-installer).")
+    elif sys.platform == "win32":
+        print(f"[5/5] Compiling Windows installer {installer_name} (Inno Setup)...")
+        installer_path = build_windows_installer(args.tag, dist_root, release_dir)
+    elif sys.platform == "darwin":
+        print(f"[5/5] Creating macOS disk image {installer_name} (hdiutil, UDZO)...")
+        installer_path = build_macos_dmg(args.tag, ROOT / "dist" / "Eumbra.app", release_dir)
+    else:
+        print(f"[5/5] Building Debian package {installer_name} (dpkg-deb)...")
+        installer_path = build_linux_deb(args.tag, dist_root, release_dir)
+
     size_mb = archive_path.stat().st_size / (1024 * 1024)
     print(f"Build complete: {dist_exe}")
     print(f"Release archive: {archive_path} ({size_mb:.1f} MB)")
+    if installer_path is not None:
+        print(f"Native installer: {installer_path} ({installer_path.stat().st_size / (1024 * 1024):.1f} MB)")
     return 0
 
 

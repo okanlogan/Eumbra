@@ -151,6 +151,9 @@ exe = EXE(
     upx=False,
     console=False,
     disable_windowed_traceback=False,
+    # macOS: Finder delivers double-clicked `.eumbra` files as an Apple "open document" event, not
+    # argv. Argv emulation turns the launch event into sys.argv for eumbra._launch_session_arg.
+    argv_emulation=is_darwin,
     icon=exe_icon,
 )
 
@@ -171,4 +174,36 @@ if is_darwin:
         icon=str(assets_dir / "eumbra.icns") if (assets_dir / "eumbra.icns").is_file() else None,
         bundle_identifier="org.eumbra.desktop",
         version=APP_VERSION,
+        info_plist={
+            "CFBundleName": "Eumbra",
+            "CFBundleDisplayName": "Eumbra",
+            "CFBundleShortVersionString": APP_VERSION,
+            "CFBundleVersion": APP_VERSION,
+            "NSHighResolutionCapable": True,
+            "LSMinimumSystemVersion": "11.0",
+            "LSApplicationCategoryType": "public.app-category.education",
+            # `.eumbra` sessions: declared as Eumbra's own type and opened by Eumbra (Owner).
+            "UTExportedTypeDeclarations": [
+                {
+                    "UTTypeIdentifier": "org.eumbra.session",
+                    "UTTypeDescription": "Eumbra Session",
+                    "UTTypeConformsTo": ["public.data", "public.content"],
+                    "UTTypeIconFile": "eumbra.icns",
+                    "UTTypeTagSpecification": {
+                        "public.filename-extension": ["eumbra"],
+                        "public.mime-type": ["application/x-eumbra"],
+                    },
+                }
+            ],
+            "CFBundleDocumentTypes": [
+                {
+                    "CFBundleTypeName": "Eumbra Session",
+                    "CFBundleTypeRole": "Editor",
+                    "LSHandlerRank": "Owner",
+                    "CFBundleTypeIconFile": "eumbra.icns",
+                    "CFBundleTypeExtensions": ["eumbra"],
+                    "LSItemContentTypes": ["org.eumbra.session"],
+                }
+            ],
+        },
     )

@@ -22,15 +22,15 @@ jobs:
         include:
           - os: windows-latest
             asset_label: win64
-            archive_glob: release/Eumbra-*-win64.zip
+            archive_glob: release/Eumbra-*-win64* # portable .zip + -setup.exe installer
             frozen_exe: dist/Eumbra/Eumbra.exe
           - os: ubuntu-latest
             asset_label: linux-x64
-            archive_glob: release/Eumbra-*-linux-x64.tar.gz
+            archive_glob: release/Eumbra-*-linux-x64.* # portable .tar.gz + .deb package
             frozen_exe: dist/Eumbra/Eumbra
           - os: macos-latest # Apple Silicon (arm64)
             asset_label: macos-arm64
-            archive_glob: release/Eumbra-*-macos-arm64.zip
+            archive_glob: release/Eumbra-*-macos-arm64.* # portable .zip + .dmg disk image
             frozen_exe: dist/Eumbra.app/Contents/MacOS/Eumbra
 
     steps:
@@ -92,7 +92,26 @@ jobs:
         shell: bash
         run: python eumbra.py --smoke-test
 
-      - name: Package standalone release archive
+      - name: Locate or install Inno Setup 6 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $candidates = @(
+            (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) }
+          if (-not $candidates) {
+            choco install innosetup -y --no-progress
+            $candidates = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ }
+          }
+          if (-not $candidates) { throw "ISCC.exe not found after installing Inno Setup" }
+          $iscc = @($candidates)[0]
+          Write-Host "Using $iscc"
+          "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Package release archive + native installer (setup.exe / .dmg / .deb)
         run: python packaging/build.py --skip-frontend --tag ${{ steps.meta.outputs.tag }}
 
       - name: Headless smoke test (frozen binary)
@@ -112,6 +131,112 @@ jobs:
           set -e
           cat "$EUMBRA_SMOKE_REPORT" || true
           exit $code
+
+      - name: Installer check (silent install, smoke test, silent uninstall)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $setup = Resolve-Path "release/Eumbra-$env:TAG-win64-setup.exe"
+          $dir = Join-Path $env:RUNNER_TEMP "Eumbra Test Öğrenci\App"
+          $p = Start-Process $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER","/DIR=`"$dir`"","/LOG=`"$env:RUNNER_TEMP\setup.log`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content "$env:RUNNER_TEMP\setup.log"; throw "setup exit $($p.ExitCode)" }
+          foreach ($f in "Eumbra.exe","_internal","unins000.exe") { if (-not (Test-Path (Join-Path $dir $f))) { throw "missing $f" } }
+          $before = Get-ChildItem $dir -Recurse -Force | ForEach-Object { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" }
+          $env:EUMBRA_SMOKE_REPORT = Join-Path $env:RUNNER_TEMP "smoke_installed.json"
+          Remove-Item Env:EUMBRA_DATA_DIR -ErrorAction SilentlyContinue
+          $s = Start-Process (Join-Path $dir "Eumbra.exe") -ArgumentList "--smoke-test" -WorkingDirectory $env:RUNNER_TEMP -Wait -PassThru
+          $report = Get-Content $env:EUMBRA_SMOKE_REPORT -Raw
+          Write-Host $report
+          $json = $report | ConvertFrom-Json
+          if ($s.ExitCode -ne 0 -or -not $json.ok -or -not $json.frozen) { throw "installed smoke test failed" }
+          $after = Get-ChildItem $dir -Recurse -Force | ForEach-Object { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" }
+          $diff = Compare-Object @($before) @($after)
+          if ($diff) { $diff | Format-Table -AutoSize | Out-String | Write-Host; throw "install directory was modified at runtime" }
+          $u = Start-Process (Join-Path $dir "unins000.exe") -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
+          if ($u.ExitCode -ne 0) { throw "uninstall exit $($u.ExitCode)" }
+          for ($i = 0; $i -lt 30 -and (Test-Path $dir); $i++) { Start-Sleep -Milliseconds 500 }
+          if (Test-Path $dir) { Get-ChildItem $dir -Recurse -Force; throw "install directory left behind after uninstall" }
+          Write-Host "Installer install/smoke/uninstall check passed."
+
+      - name: Debian package check (install, smoke test as non-root, remove)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          unset EUMBRA_DATA_DIR   # prove the default per-user data path (~/.local/share/eumbra)
+          deb="release/Eumbra-${TAG}-linux-x64.deb"
+          test -f "$deb" || { echo "Missing $deb"; exit 1; }
+          dpkg-deb --info "$deb"
+          dpkg-deb --contents "$deb" | grep -E ' ./(usr/bin/eumbra|opt/eumbra/Eumbra|usr/share/(applications/eumbra.desktop|mime/packages/eumbra.xml|icons/hicolor/256x256/apps/eumbra.png))$'
+          sudo apt-get install -y desktop-file-utils "./$deb"
+          test -x /opt/eumbra/Eumbra && test -d /opt/eumbra/_internal && test -x /usr/bin/eumbra
+          test -f /usr/share/applications/eumbra.desktop
+          desktop-file-validate /usr/share/applications/eumbra.desktop
+          test -f /usr/share/mime/packages/eumbra.xml
+          test -f /usr/share/icons/hicolor/256x256/apps/eumbra.png
+          stat -c '%a %U:%G %n' /opt/eumbra /opt/eumbra/Eumbra /usr/bin/eumbra /usr/share/applications/eumbra.desktop /usr/share/icons/hicolor/256x256/apps/eumbra.png
+          [ "$(stat -c %a /opt/eumbra/Eumbra)" = 755 ] && [ "$(stat -c %a /usr/share/applications/eumbra.desktop)" = 644 ]
+          [ "$(id -u)" != 0 ] || { echo "smoke test must run as a non-root user"; exit 1; }
+          if [ -w /opt/eumbra ]; then echo "/opt/eumbra is writable by $(id -un)"; exit 1; fi
+          find /opt/eumbra -printf '%p %s %T@\n' | sort > /tmp/opt_before.txt
+          cd /tmp
+          set +e
+          EUMBRA_SMOKE_REPORT=/tmp/smoke_deb.json xvfb-run -a /usr/bin/eumbra --smoke-test
+          code=$?
+          set -e
+          cat /tmp/smoke_deb.json
+          [ "$code" = 0 ] || exit "$code"
+          python3 -c "import json,sys; r=json.load(open('/tmp/smoke_deb.json')); assert r['ok'] and r['frozen'], r; print('smoke ok, version', r['version'])"
+          find /opt/eumbra -printf '%p %s %T@\n' | sort > /tmp/opt_after.txt
+          diff -u /tmp/opt_before.txt /tmp/opt_after.txt || { echo "/opt/eumbra was modified at runtime"; exit 1; }
+          test -d "$HOME/.local/share/eumbra" && ls -la "$HOME/.local/share/eumbra"
+          sudo dpkg -r eumbra
+          for p in /opt/eumbra /usr/bin/eumbra /usr/share/applications/eumbra.desktop /usr/share/mime/packages/eumbra.xml /usr/share/icons/hicolor/256x256/apps/eumbra.png; do
+            if [ -e "$p" ]; then echo "left behind after dpkg -r: $p"; exit 1; fi
+          done
+          echo "Debian package install/smoke/remove check passed."
+
+      - name: Disk image check (attach read-only, smoke test, detach)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          unset EUMBRA_DATA_DIR   # prove the default per-user data path (~/Library/Application Support/Eumbra)
+          dmg="release/Eumbra-${TAG}-macos-arm64.dmg"
+          test -f "$dmg" || { echo "Missing $dmg"; exit 1; }
+          hdiutil verify "$dmg"
+          mnt="$(mktemp -d /tmp/eumbra_dmg.XXXXXX)"
+          hdiutil attach "$dmg" -nobrowse -readonly -noautoopen -mountpoint "$mnt"
+          trap 'hdiutil detach "$mnt" -force >/dev/null 2>&1 || true' EXIT
+          ls -la "$mnt"
+          test -d "$mnt/Eumbra.app"
+          test -L "$mnt/Applications" && [ "$(readlink "$mnt/Applications")" = "/Applications" ]
+          mount | grep -F "$(basename "$mnt")" | grep -q "read-only"
+          plist="$mnt/Eumbra.app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes:0:CFBundleTypeExtensions:0' "$plist" | grep -qx eumbra
+          /usr/libexec/PlistBuddy -c 'Print :UTExportedTypeDeclarations:0:UTTypeIdentifier' "$plist" | grep -qx org.eumbra.session
+          cd /tmp
+          set +e
+          EUMBRA_SMOKE_REPORT=/tmp/smoke_dmg.json "$mnt/Eumbra.app/Contents/MacOS/Eumbra" --smoke-test
+          code=$?
+          set -e
+          cat /tmp/smoke_dmg.json
+          [ "$code" = 0 ] || exit "$code"
+          python3 -c "import json,sys; r=json.load(open('/tmp/smoke_dmg.json')); assert r['ok'] and r['frozen'], r; print('smoke ok, version', r['version'])"
+          test -d "$HOME/Library/Application Support/Eumbra"
+          cd /
+          hdiutil detach "$mnt"
+          trap - EXIT
+          if mount | grep -qF "$(basename "$mnt")"; then echo "volume still mounted"; exit 1; fi
+          echo "Disk image attach/smoke/detach check passed."
 
       - name: Upload platform release artifact
         uses: actions/upload-artifact@v6
@@ -141,6 +266,9 @@ jobs:
         with:
           generate_release_notes: true
           files: |
+            release-assets/Eumbra-${{ github.ref_name }}-win64-setup.exe
             release-assets/Eumbra-${{ github.ref_name }}-win64.zip
+            release-assets/Eumbra-${{ github.ref_name }}-linux-x64.deb
             release-assets/Eumbra-${{ github.ref_name }}-linux-x64.tar.gz
+            release-assets/Eumbra-${{ github.ref_name }}-macos-arm64.dmg
             release-assets/Eumbra-${{ github.ref_name }}-macos-arm64.zip

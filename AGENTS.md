@@ -20,9 +20,63 @@ Standalone structural bioinformatics desktop workbench. `v0.3.2` is released on 
   - `config.py` — `APP_VERSION`, resource root (`sys._MEIPASS` when frozen), user data dir (`EUMBRA_DATA_DIR` overrides).
   - `platform_support.py` — platform icons (`.ico` win32, `.icns` darwin, `.png` linux), AppUserModelID, non-blocking Windows icon fallback. **All `ctypes.windll` use lives here, behind `platform == "win32"` checks.**
 - `frontend/` — React + TypeScript + Vite + 3Dmol.js. Workbench page, PyMOL-style command console (`lib/commands.ts`, `lib/autocomplete.ts`), undo/redo (`lib/workbenchHistory.ts`, `lib/workbenchSync.ts`), Plotly-based Fovea Plots.
-- `packaging/` — `build.py` (icons → PDF manual → frontend → PyInstaller → archive), `eumbra.spec`, `assets/` (icons generated from `eumbra_icon.jpg`). `ensure_icons` also writes the transparent RGBA sidebar logo `frontend/public/eumbra-logo.png` (backdrop keyed out by `make_transparent_logo`); Vite copies it into `frontend/dist`.
+- `packaging/` — `build.py` (icons → PDF manual → frontend → PyInstaller → portable archive → native installer: Windows `setup.exe`, macOS `.dmg`, Linux `.deb`; `--skip-installer`), `eumbra.spec` (macOS `Info.plist` registers `.eumbra`), `eumbra.iss` (Inno Setup 6; see *Native installers* below), `assets/` (icons generated from `eumbra_icon.jpg`). `ensure_icons` also writes the transparent RGBA sidebar logo `frontend/public/eumbra-logo.png` (backdrop keyed out by `make_transparent_logo`); Vite copies it into `frontend/dist`.
 - Frontend tests: `npm --prefix frontend test` bundles `src/lib/v030SelfTest.ts` and `v031SelfTest.ts` with esbuild and runs them in Node (also run from pytest).
-- CI: `.github/workflows/ci.yml` (push/PR to `main`) and `release.yml` (tags) run pytest, the source `--smoke-test`, build the PyInstaller bundle, and run the frozen binary with `--smoke-test` on Windows, Linux (`xvfb-run`) and macOS arm64.
+- **Native installers.** Each OS ships a native installer next to its portable archive.
+  - Windows: `-win64-setup.exe` + `.zip`.
+  - macOS: `-macos-arm64.dmg` + `.zip`.
+  - Linux: `-linux-x64.deb` + `.tar.gz`.
+  - A missing packaging tool is logged and skipped, never a build failure.
+- **macOS `.dmg`:** `build_macos_dmg` stages `Eumbra.app` (copied with `ditto`) plus an `Applications -> /Applications` symlink and runs `hdiutil create -format UDZO -fs HFS+` (3 retries on "Resource busy").
+  - The `Info.plist` (`BUNDLE(info_plist=…)` in `eumbra.spec`) exports UTI `org.eumbra.session` and declares a `CFBundleDocumentTypes` entry for `eumbra` (`LSHandlerRank` Owner).
+  - `EXE(argv_emulation=is_darwin)` turns Finder's open-document event into `sys.argv`. This covers the launching file only; files opened while the app is already running are not delivered.
+- **Linux `.deb`:** `stage_deb_tree` + `build_linux_deb` run `dpkg-deb --root-owner-group -Zxz --build`.
+  - Payload: `/opt/eumbra/{Eumbra,_internal}`, plus `/usr/bin/eumbra` (a `sh` launcher, `exec /opt/eumbra/Eumbra "$@"`).
+  - Desktop integration: `/usr/share/applications/eumbra.desktop` (`Exec=/usr/bin/eumbra %f`, `MimeType=application/x-eumbra;`), `/usr/share/mime/packages/eumbra.xml`, and hicolor 256/512 icons.
+  - Modes are 0755 for dirs/executables (original exec bits such as `QtWebEngineProcess` / `USalign` are preserved) and 0644 for everything else.
+  - `Depends` is limited to the Qt WebEngine runtime libraries CI installs.
+  - There are no maintainer scripts: dpkg triggers in `desktop-file-utils`, `shared-mime-info` and `hicolor-icon-theme` refresh the caches.
+  - `Maintainer` can be overridden with `EUMBRA_DEB_MAINTAINER`.
+- **Windows installer:** `packaging/eumbra.iss` → `release/Eumbra-v<ver>-win64-setup.exe`, shipped next to the portable `Eumbra-v<ver>-win64.zip`. `build.py` passes `/DMyAppVersion=<APP_VERSION>` and finds `ISCC.exe` via `$ISCC`, `PATH`, `%LOCALAPPDATA%\Programs\Inno Setup 6`, or `Program Files` (missing → logged and skipped; `--skip-installer`).
+  - **Never change `AppId` `{348922AE-6874-4D88-AEA4-B7F9255499E2}`**: it is what makes upgrades happen in place, with one Apps & Features entry.
+  - `PrivilegesRequired=lowest` + `PrivilegesRequiredOverridesAllowed=dialog`: per-user `%LOCALAPPDATA%\Programs\Eumbra` by default, `Program Files` for admins.
+  - The `.eumbra` association uses `HKA` keys (`Eumbra.Session`, opens `"Eumbra.exe" "%1"`).
+  - Upgrades wipe `{app}\_internal` first.
+  - Setup closes a running app via the Restart Manager. The uninstaller has no Restart Manager support, so `[Code]` closes `Eumbra.exe` instances running from `{app}`.
+  - Uninstall keeps `%LOCALAPPDATA%\Eumbra`.
+- **Read-only install dir (frozen):** the app must never write inside the install directory (`…\Eumbra`, `/Applications/Eumbra.app`, `/opt/eumbra`) or `_internal`.
+  - `config.get_data_dir()` (`EUMBRA_DATA_DIR` overrides) resolves to:
+    - Windows: `%LOCALAPPDATA%\Eumbra`.
+    - macOS: `~/Library/Application Support/Eumbra`.
+    - Linux: `$XDG_DATA_HOME/eumbra` (lowercase; a relative `XDG_DATA_HOME` is ignored), default `~/.local/share/eumbra`.
+  - A legacy `config.json`/`bin` from `%APPDATA%\Eumbra` or `~/.local/share/Eumbra` is copied over once.
+  - `eumbra._prepare_frozen_cwd()` moves an unsuitable cwd to `~/Documents`, or `~` when Documents is missing or not writable. Unsuitable means inside `_frozen_install_root()` (the `.app` bundle on macOS, symlinks resolved on Linux) or not writable (e.g. Finder's `/`). Relative `save` paths therefore never target the install dir; a writable cwd outside it is kept.
+  - `Eumbra.exe <file>.eumbra` hands the path to the Workbench through `POST /api/sessions/launch-file`, which returns it once.
+  - `backend/tests/test_frozen_paths.py` covers these rules.
+- CI: `.github/workflows/ci.yml` (push/PR to `main`) and `release.yml` (tags) run pytest, the source `--smoke-test`, build the PyInstaller bundle, and run the frozen binary with `--smoke-test` on Windows, Linux (`xvfb-run`) and macOS arm64. On `win64`, `release.yml` also:
+  - locates `ISCC.exe`, or installs Inno Setup with `choco`;
+  - builds the installer;
+  - runs a silent per-user install to a Unicode path with spaces;
+  - runs `--smoke-test` on the installed exe and asserts the install directory is unchanged afterwards;
+  - silently uninstalls and asserts the directory is removed;
+  - publishes both `-win64-setup.exe` and `-win64.zip`.
+
+  On `linux-x64` (`.deb`), `release.yml`:
+  - checks the `dpkg-deb` contents, then runs `apt-get install ./…deb`;
+  - validates the `.desktop` file and checks modes;
+  - asserts that `/opt/eumbra` is not writable for the non-root runner user;
+  - runs `xvfb-run /usr/bin/eumbra --smoke-test` from `/tmp`, then diffs `/opt/eumbra` before and after;
+  - checks that `~/.local/share/eumbra` exists;
+  - runs `dpkg -r eumbra` and asserts every installed path is gone.
+
+  On `macos-arm64` (`.dmg`), `release.yml`:
+  - runs `hdiutil verify`, then attaches with `-nobrowse -readonly`;
+  - checks `Eumbra.app`, the `Applications` symlink and the read-only mount;
+  - checks the `Info.plist` document type with `PlistBuddy`;
+  - runs the app binary's `--smoke-test` from `/tmp` and checks `~/Library/Application Support/Eumbra`;
+  - detaches with `hdiutil detach`.
+
+  All six assets are published.
 
 ## Verification (PowerShell, repo root)
 

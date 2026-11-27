@@ -75,6 +75,24 @@ def list_recent_sessions():
     return {"recent_sessions": get_recent_sessions()}
 
 
+# `.eumbra` file passed on the command line (e.g. a double-click via the Windows file association).
+# Set by the desktop launcher; handed to the Workbench once, then cleared.
+_LAUNCH_SESSION: dict[str, str | None] = {"path": None}
+
+
+def set_launch_session_path(path: str | os.PathLike[str] | None) -> None:
+    _LAUNCH_SESSION["path"] = str(path) if path else None
+
+
+@router.post("/launch-file")
+def take_launch_session_file():
+    """Return (and consume) the `.eumbra` path the app was launched with, if any."""
+    with _SESSION_IO_LOCK:
+        path = _LAUNCH_SESSION.get("path")
+        _LAUNCH_SESSION["path"] = None
+    return {"path": path}
+
+
 @router.post("/save")
 def save_workbench_session(req: SaveSessionRequest):
     if not req.path or not req.path.strip():

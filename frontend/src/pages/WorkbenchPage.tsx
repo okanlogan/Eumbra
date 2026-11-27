@@ -40,6 +40,7 @@ import {
   fetchRecentSessions,
   fetchRemoteStructure,
   openWorkbenchSession,
+  takeLaunchSessionFile,
   readPmlScript,
   runPymolScript,
   runPythonScript,
@@ -1085,6 +1086,18 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       return;
     }
     sessionInputRef.current?.click();
+  }, [handleOpenSessionPath]);
+
+  // Desktop launch with a `.eumbra` argument (Windows file association): open it once on startup.
+  const launchFileCheckedRef = useRef(false);
+  useEffect(() => {
+    if (launchFileCheckedRef.current) return;
+    launchFileCheckedRef.current = true;
+    void takeLaunchSessionFile()
+      .then((res) => {
+        if (res?.path) void handleOpenSessionPath(res.path);
+      })
+      .catch(() => undefined);
   }, [handleOpenSessionPath]);
 
   const handleUploadSessionFile = useCallback(

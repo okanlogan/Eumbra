@@ -43,31 +43,101 @@ def get_resource_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+def _frozen_data_base() -> Path:
+    """Per-user, machine-local base for frozen-build data (never the install directory)."""
+    if sys.platform == "win32":
+        local = os.environ.get("LOCALAPPDATA")
+        return Path(local) if local else (Path.home() / "AppData" / "Local")
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support"
+    # XDG Base Directory spec: relative values are invalid and must be ignored.
+    xdg = (os.environ.get("XDG_DATA_HOME") or "").strip()
+    return Path(xdg) if xdg and os.path.isabs(xdg) else (Path.home() / ".local" / "share")
+
+
+def _frozen_data_dir_name() -> str:
+    """Folder name under the data base: lowercase `eumbra` on Linux (XDG convention), `Eumbra` elsewhere."""
+    return "eumbra" if sys.platform.startswith("linux") else "Eumbra"
+
+
+def _legacy_data_dirs() -> list[Path]:
+    """Data folders used by earlier releases, oldest layout first."""
+    if sys.platform == "win32":
+        roaming = os.environ.get("APPDATA")
+        return [Path(roaming) / "Eumbra"] if roaming else []
+    if sys.platform.startswith("linux"):
+        return [_frozen_data_base() / "Eumbra"]
+    return []
+
+
+def _migrate_legacy_data(data_dir: Path) -> None:
+    """One-time copy of config.json / bin/ from a pre-0.3.3 data folder.
+
+    Windows used `%APPDATA%\\Eumbra` (Roaming) and Linux `~/.local/share/Eumbra` (capitalised).
+    The old folder is left untouched; nothing is copied once the new config.json exists.
+    """
+    if (data_dir / "config.json").exists():
+        return
+    import shutil
+
+    for legacy in _legacy_data_dirs():
+        try:
+            if not legacy.is_dir() or legacy.resolve() == data_dir.resolve():
+                continue
+            # Case-insensitive filesystems (default macOS/Windows) see `Eumbra` == `eumbra`.
+            if legacy.samefile(data_dir):
+                continue
+        except OSError:
+            continue
+        try:
+            if (legacy / "config.json").is_file():
+                shutil.copy2(legacy / "config.json", data_dir / "config.json")
+            if (legacy / "bin").is_dir() and not (data_dir / "bin").exists():
+                shutil.copytree(legacy / "bin", data_dir / "bin", symlinks=True)
+        except OSError:
+            pass
+        return
+
+
+_DATA_DIR_CACHE: dict[str, Path] = {}
+
+
 def get_data_dir() -> Path:
-    """Return directory for writable user data (config.json, bin/, jobs/)."""
+    """Return directory for writable user data (config.json, bin/, jobs/).
+
+    Frozen builds never write next to the executable or inside `_internal` (the install directory
+    may be read-only, e.g. `C:\\Program Files\\Eumbra`): Windows uses `%LOCALAPPDATA%\\Eumbra`,
+    macOS `~/Library/Application Support/Eumbra`, Linux `$XDG_DATA_HOME/eumbra`
+    (default `~/.local/share/eumbra`).
+    """
     env_dir = (os.environ.get("EUMBRA_DATA_DIR") or os.environ.get("CHERRY_DATA_DIR") or "").strip()
     if env_dir:
         d = Path(env_dir)
         d.mkdir(parents=True, exist_ok=True)
         return d
     if is_frozen():
-        if sys.platform == "win32":
-            appdata = os.environ.get("APPDATA")
-            base = Path(appdata) if appdata else (Path.home() / "AppData" / "Roaming")
-        elif sys.platform == "darwin":
-            base = Path.home() / "Library" / "Application Support"
-        else:
-            xdg = os.environ.get("XDG_DATA_HOME")
-            base = Path(xdg) if xdg else (Path.home() / ".local" / "share")
-        data_dir = base / "Eumbra"
+        data_dir = _frozen_data_base() / _frozen_data_dir_name()
+        key = str(data_dir)
+        cached = _DATA_DIR_CACHE.get(key)
+        if cached is not None:
+            return cached
         try:
             data_dir.mkdir(parents=True, exist_ok=True)
+            _migrate_legacy_data(data_dir)
+            _DATA_DIR_CACHE[key] = data_dir
             return data_dir
         except OSError:
             fallback = Path(tempfile.gettempdir()) / "Eumbra"
             fallback.mkdir(parents=True, exist_ok=True)
             return fallback
     return Path(__file__).resolve().parent.parent
+
+
+def get_user_documents_dir() -> Path:
+    """Writable default working directory for relative user paths in frozen builds."""
+    home = Path.home()
+    docs = home / "Documents"
+    return docs if docs.is_dir() and os.access(docs, os.W_OK) else home
 
 
 def get_bin_dir() -> Path:
