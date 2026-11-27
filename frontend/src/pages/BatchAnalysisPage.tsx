@@ -15,7 +15,7 @@ import {
   Upload,
 } from "lucide-react";
 import ChartsPanel from "../components/ChartsPanel";
-import SubunitTopologyDiagram from "../components/SubunitTopologyDiagram";
+import ExpandedPairDetail from "../components/ExpandedPairDetail";
 import {
   exportDataAsBlob,
   exportDataToPath,
@@ -99,7 +99,7 @@ export default function BatchAnalysisPage() {
   const [expandedPairs, setExpandedPairs] = useState<Record<string, boolean>>({});
   const [correctedNote, setCorrectedNote] = useState<Record<string, string>>({});
 
-  const handleSaveCorrected = async (row: PairResult) => {
+  const handleSaveCorrected = async (row: PairResult, objective: "rmsd" | "tm" = "rmsd") => {
     if (!job) return;
     const base = (row.model_path.split(/[\\/]/).pop() || "model").replace(/(\.(cif|mmcif|pdb|ent))?(\.gz)?$/i, "");
     const defaultName = `${base}_corrected.pdb`;
@@ -107,11 +107,11 @@ export default function BatchAnalysisPage() {
       const chosen = await nativeSaveFile(defaultName, ["PDB Structure (*.pdb)", "mmCIF Structure (*.cif)"]);
       if (chosen === null || chosen === "") return; // dialog cancelled
       if (chosen === undefined) {
-        const res = await fetchCorrectedModel({ job_id: job.job_id, pair_id: row.pair_id, format: "pdb" });
+        const res = await fetchCorrectedModel({ job_id: job.job_id, pair_id: row.pair_id, format: "pdb", objective });
         triggerBlobDownload(new Blob([res.data], { type: "chemical/x-pdb" }), res.filename);
         setCorrectedNote((p) => ({ ...p, [row.pair_id]: `Downloaded ${res.filename} (${res.description})` }));
       } else {
-        const res = await fetchCorrectedModel({ job_id: job.job_id, pair_id: row.pair_id, output_path: chosen });
+        const res = await fetchCorrectedModel({ job_id: job.job_id, pair_id: row.pair_id, output_path: chosen, objective });
         setCorrectedNote((p) => ({ ...p, [row.pair_id]: `Saved ${res.path} (${res.description})` }));
       }
     } catch (err) {
@@ -334,7 +334,7 @@ export default function BatchAnalysisPage() {
             Structural Benchmark &amp; Batch Analysis
           </h1>
           <p className="text-xs text-[#b0a195]">
-            Smart Native/Model pairing, USalign Complex &amp; Per-Chain TM-score, BLOSUM62+Kabsch RMSD, and Shrake-Rupley SASA.
+            Smart Native/Model pairing, USalign Complex &amp; Per-Chain TM-score, decoupled Float64 RMSD-optimal Kabsch alignment, and Shrake-Rupley SASA.
           </p>
         </div>
         {job && job.results.length > 0 && (
@@ -597,6 +597,9 @@ export default function BatchAnalysisPage() {
                     </tr>
                     {group.items.map((row) => {
                       const isOpen = Boolean(expandedPairs[row.pair_id]);
+                      const tmMap = row.tm_chain_mapping || row.chain_mapping;
+                      const rmsdMap = row.rmsd_chain_mapping || row.chain_mapping;
+                      const diverged = Boolean(row.mappings_diverge && rmsdMap && tmMap && rmsdMap !== tmMap);
                       const tmBadge =
                         row.complex_tm === null
                           ? "text-[#b0a195]"
@@ -633,7 +636,7 @@ export default function BatchAnalysisPage() {
                                 type="button"
                                 onClick={() =>
                                   navigate(
-                                    `/?job_id=${encodeURIComponent(job!.job_id)}&pair_id=${encodeURIComponent(row.pair_id)}`
+                                    `/?job_id=${encodeURIComponent(job!.job_id)}&pair_id=${encodeURIComponent(row.pair_id)}&pdb_id=${encodeURIComponent(row.pdb_id)}`
                                   )
                                 }
                                 className="hover:text-[#d9a06c] hover:underline"
@@ -683,8 +686,20 @@ export default function BatchAnalysisPage() {
                             <td className="px-3 py-2.5 font-mono text-[11px] text-[#b0a195]">
                               {row.status === "error" ? (
                                 <span className="text-[#e06c58]">{row.error}</span>
+                              ) : diverged ? (
+                                <div
+                                  className="space-y-0.5 leading-tight"
+                                  title="Quaternary mismatch: USalign's TM-maximizing chain permutation differs from the RMSD-minimizing permutation."
+                                >
+                                  <div>
+                                    <span className="text-emerald-400 font-semibold">TM:</span> {tmMap}
+                                  </div>
+                                  <div>
+                                    <span className="text-sky-300 font-semibold">RMSD:</span> {rmsdMap}
+                                  </div>
+                                </div>
                               ) : (
-                                row.chain_mapping
+                                tmMap
                               )}
                             </td>
                             <td className="px-3 py-2.5 text-right">
@@ -693,7 +708,7 @@ export default function BatchAnalysisPage() {
                                   type="button"
                                   onClick={() =>
                                     navigate(
-                                      `/?job_id=${encodeURIComponent(job!.job_id)}&pair_id=${encodeURIComponent(row.pair_id)}`
+                                      `/?job_id=${encodeURIComponent(job!.job_id)}&pair_id=${encodeURIComponent(row.pair_id)}&pdb_id=${encodeURIComponent(row.pdb_id)}`
                                     )
                                   }
                                   className="inline-flex items-center gap-1 rounded bg-[#201a16] px-2 py-1 text-[11px] font-medium text-[#d9a06c] hover:bg-[#8c5a32] hover:text-[#f2eae4]"
@@ -706,81 +721,20 @@ export default function BatchAnalysisPage() {
                           </tr>
                           {isOpen && (
                             <tr className="bg-[#0e0b0a]">
-                              <td colSpan={11} className="px-8 py-3">
-                                <div className="rounded-lg border border-[#362b24] bg-[#161210] p-3">
-                                  <div className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-[#b0a195]">
-                                    Per-Chain Breakdown ({row.pdb_id})
-                                  </div>
-                                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
-                                    {row.chains.map((ch) => (
-                                      <div
-                                        key={`${ch.model_chain}-${ch.native_chain}`}
-                                        className="flex items-center justify-between rounded border border-[#362b24] bg-[#201a16] px-3 py-1.5 text-xs tabular-nums"
-                                      >
-                                        <span className="font-mono font-semibold text-[#f2eae4]">
-                                          {ch.model_chain} → {ch.native_chain}
-                                          {ch.auto_paired && (
-                                            <span className="ml-1.5 rounded bg-amber-500/20 px-1 py-0.5 text-[10px] text-amber-300">
-                                              auto
-                                            </span>
-                                          )}
-                                        </span>
-                                        <span
-                                          className="text-[#b0a195]"
-                                          title={`Full RMSD: all ${ch.aligned_ca} sequence-matched Cα pairs of this chain pair after its own optimal rigid fit (no pruning; PyMOL align cycles=0). USalign core: only the residues USalign aligned structurally, and their RMSD. A large gap between the two means flexible tails, hinges or moved domains, not a mapping error.`}
-                                        >
-                                          TM <strong className="text-emerald-400">{ch.tm_score?.toFixed(3)}</strong>{" "}
-                                          • Full RMSD <strong className="text-sky-300">{ch.rmsd?.toFixed(2)} Å</strong>
-                                          {ch.tm_aligned_len ? (
-                                            <span className="ml-1 text-[10px] text-[#8a7b70]">
-                                              (USalign core {ch.tm_aligned_len} res @ {ch.tm_core_rmsd?.toFixed(2)} Å)
-                                            </span>
-                                          ) : null}
-                                        </span>
-                                      </div>
-                                    ))}
-                                  </div>
-                                  {row.status === "ok" && (
-                                    <div className="mt-3 flex flex-wrap items-start gap-3">
-                                      {row.topology ? (
-                                        <SubunitTopologyDiagram topology={row.topology} />
-                                      ) : (
-                                        <div className="text-[11px] text-[#7c6d62]">Topology schematic unavailable for this pair.</div>
-                                      )}
-                                      <div className="flex min-w-[220px] flex-col gap-1.5 text-[11px]">
-                                        <div className="font-semibold uppercase tracking-wide text-[#b0a195]">Chain-ID Correction</div>
-                                        <div className="text-[#7c6d62]">
-                                          Mapping {row.chain_mapping || "—"}. Relabels the model&apos;s chains to the
-                                          native IDs in one step (swaps handled atomically; coordinates and HETATMs unchanged).
-                                        </div>
-                                        <button
-                                          type="button"
-                                          data-testid={`save-corrected-${row.pair_id}`}
-                                          onClick={() => void handleSaveCorrected(row)}
-                                          className="inline-flex items-center justify-center gap-1 rounded border border-[#362b24] bg-[#201a16] px-2 py-1 font-medium text-[#f2eae4] hover:border-[#c68b59]"
-                                        >
-                                          Save Corrected Model (*_corrected.pdb)…
-                                        </button>
-                                        <button
-                                          type="button"
-                                          data-testid={`open-corrected-${row.pair_id}`}
-                                          onClick={() =>
-                                            navigate(
-                                              `/?job_id=${encodeURIComponent(job!.job_id)}&pair_id=${encodeURIComponent(row.pair_id)}&corrected=1`
-                                            )
-                                          }
-                                          className="inline-flex items-center justify-center gap-1 rounded bg-[#8c5a32] px-2 py-1 font-semibold text-[#f2eae4] hover:bg-[#9e6639]"
-                                        >
-                                          <Box className="h-3 w-3" />
-                                          Open Corrected in Fovea 3D
-                                        </button>
-                                        {correctedNote[row.pair_id] && (
-                                          <div className="text-[10px] text-emerald-300">{correctedNote[row.pair_id]}</div>
-                                        )}
-                                      </div>
-                                    </div>
-                                  )}
-                                </div>
+                              <td colSpan={11} className="px-4 py-3">
+                                <ExpandedPairDetail
+                                  row={row}
+                                  tmMap={tmMap}
+                                  rmsdMap={rmsdMap}
+                                  diverged={diverged}
+                                  note={correctedNote[row.pair_id]}
+                                  onSaveCorrected={() => void handleSaveCorrected(row, "rmsd")}
+                                  onOpenCorrected={() =>
+                                    navigate(
+                                      `/?job_id=${encodeURIComponent(job!.job_id)}&pair_id=${encodeURIComponent(row.pair_id)}&pdb_id=${encodeURIComponent(row.pdb_id)}&corrected=1`
+                                    )
+                                  }
+                                />
                               </td>
                             </tr>
                           )}

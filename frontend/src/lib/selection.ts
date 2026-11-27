@@ -455,6 +455,32 @@ export function resolveObjectPrefixExpr(
   return { targetSid: activeSessionId, innerExpr: trimmed };
 }
 
+/**
+ * Resolve an object or object+single-chain reference such as `2F0A_model`, `2F0A_model/A`,
+ * `/2F0A_model//A`, `2F0A_model and chain A`, or `2F0A_model chain A`.
+ */
+export function resolveObjectChainRef(
+  rawToken: string,
+  objects: Array<{ sessionId: string; name: string }>
+): { sessionId: string; name: string; chain?: string } | null {
+  const trimmed = stripOuterBalancedParens(rawToken);
+  if (!trimmed) return null;
+  const resolved = resolveObjectPrefixExpr(trimmed, objects, undefined);
+  if (!resolved.targetSid || !resolved.objName) {
+    return null;
+  }
+  if (resolved.innerExpr === "all") {
+    return { sessionId: resolved.targetSid, name: resolved.objName };
+  }
+  const chain = extractSingleChainTarget(resolved.innerExpr);
+  if (chain) {
+    return { sessionId: resolved.targetSid, name: resolved.objName, chain };
+  }
+  throw new SelectionParseError(
+    `Expected whole object or single chain (e.g. '${resolved.objName}/A' or '${resolved.objName} and chain A'), got '${rawToken}'`
+  );
+}
+
 export function extractResidueKeysFromAtoms(atoms: any[]): ResidueKey[] {
   const seen = new Set<string>();
   const out: ResidueKey[] = [];

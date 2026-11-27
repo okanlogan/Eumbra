@@ -48,6 +48,7 @@ export type ParsedCommand =
   | { type: "align"; mobile?: string; target?: string }
   | { type: "rms"; objA?: string; objB?: string }
   | { type: "rms_cur"; objA?: string; objB?: string }
+  | { type: "rms_chains"; mobile?: string; target?: string; objective?: "rmsd" | "tm" }
   | { type: "center"; expr?: string }
   | { type: "orient"; expr?: string }
   | { type: "zoom"; expr?: string }
@@ -64,16 +65,16 @@ export type ParsedCommand =
   | { type: "open_plot"; tab: "ramachandran" | "contact_map" | "profiles"; cutoff?: number }
   | { type: "reset" }
   | { type: "alter"; expr: string; prop: "chain"; value: string }
-  | { type: "match_chains"; mobile?: string; target?: string }
+  | { type: "match_chains"; mobile?: string; target?: string; objective?: "rmsd" | "tm" }
   | { type: "undo" }
   | { type: "redo" };
 
 export const COMMAND_HELP_LINES = [
   "Eumbra Command Console — Supported Commands (Tab to autocomplete, 'help <cmd>' for details):",
   "  load <path> | fetch <pdb/uniprot> | save [path] | save_session [path] | load_session <path> | png [file] | docs",
-  "  align / fit [mobile, target] | rms / rms_cur [obj1, obj2]",
+  "  align / fit [mobile, target] | rms / rms_cur [obj1[/ch], obj2[/ch]] | rms_chains [mobile, target]",
   "  select [name,] <expr> | create / extract <new>, <sel> | split_chains [obj] | delete <obj|sel|all> | reinitialize",
-  "  alter <sel>, chain='X' | match_chains [mobile, target] (relabel chains to the optimal mapping)",
+  "  alter <sel>, chain='X' | match_chains [mobile, target[, rmsd|tm]] (relabel chains to optimal mapping)",
   "  show | hide | as <cartoon|sticks|surface|spheres|lines|ball_stick> [, <sel>]",
   "  color <scheme|color> [, <obj chain X|obj and sel|obj/X|sel>] | set_color <name>, [r,g,b] | util.cbc | util.cnc",
   "  label <sel> [, <resn|resi|chain|name>] | unlabel | remove solvent|hydrogens|hetatm|<sel>",
@@ -99,9 +100,18 @@ export const COMMAND_TOPIC_HELP: Record<string, string[]> = {
   align: ["Usage: align [<mobile>, <target>]", "  Aligns mobile CA onto target CA in place (Undo supported). Also aliased as 'fit'."],
   fit: ["Usage: fit [<mobile>, <target>]", "  Example: fit fold_2i0f_af_model_0, 2I0F"],
   rms: [
-    "Usage: rms [<obj1>, <obj2>]",
-    "  Full-length CA RMSD after one optimal fit over ALL sequence-matched pairs (= PyMOL align cycles=0),",
-    "  plus PyMOL-style pruned RMSD (5 cycles, reject > 2x RMSD). Chains are paired by optimal mapping. Coordinates unchanged.",
+    "Usage: rms [<obj1[/ch]>, <obj2[/ch]>]",
+    "  Full-length CA RMSD after one RMSD-optimal fit over ALL sequence-matched pairs (= PyMOL align cycles=0),",
+    "  plus PyMOL-style pruned RMSD (5 cycles, reject > 2x RMSD). Supports chain-scoped targets (e.g. 'rms 2F0A_model/A, 2F0A_native/A').",
+  ],
+  rms_chains: [
+    "Usage: rms_chains [<mobile>, <target>[, rmsd|tm]]   (alias: per_chain_rms)",
+    "  Prints every matched chain pair's independent Full-Length and PyMOL-style pruned CA RMSD plus the mean and complex summary",
+    "  in one block without needing split_chains. Uses RMSD-optimal chain mapping by default (pass 'tm' for TM-like mapping).",
+  ],
+  per_chain_rms: [
+    "Usage: per_chain_rms [<mobile>, <target>[, rmsd|tm]]   (alias for 'rms_chains')",
+    "  Prints per-chain Full-Length and PyMOL-style pruned CA RMSDs plus the mean and complex summary.",
   ],
   alter: [
     "Usage: alter <sel>, chain='<new_id>'   (PyMOL-compatible; quotes ' or \" ; 1-4 letters/digits)",
@@ -109,9 +119,9 @@ export const COMMAND_TOPIC_HELP: Record<string, string[]> = {
     "  Examples: alter chain B, chain='Bnew' | alter sele, chain=\"Z\" | alter 5FJV and resi 1-20, chain='N'. Undo supported.",
   ],
   match_chains: [
-    "Usage: match_chains [<mobile>, <target>]   (aliases: fix_chains, remap_chains)",
-    "  Relabel the mobile's chain IDs to its optimal (superposition-based) partners in the target in ONE atomic,",
-    "  undoable step: swaps (A<->B) and cycles need no temporary IDs. Coordinates are unchanged.",
+    "Usage: match_chains [<mobile>, <target>[, rmsd|tm]]   (aliases: fix_chains, remap_chains)",
+    "  Relabel the mobile's chain IDs to its optimal partners in the target in ONE atomic, undoable step:",
+    "  swaps (A<->B) and cycles need no temporary IDs. Defaults to RMSD-optimal mapping (consistent with Batch).",
   ],
   rms_cur: ["Usage: rms_cur [<obj1>, <obj2>]", "  Computes current (in-place, unaligned) CA RMSD between two objects."],
   orient: [
@@ -192,14 +202,32 @@ export function splitCommandStatements(rawInput: string): string[] {
       inDq = !inDq;
       cur += ch;
     } else if (ch === ";" && !inSq && !inDq) {
-      if (cur.trim()) parts.push(cur.trim());
+      const trimmed = cur.trim();
+      if (trimmed && !trimmed.startsWith("#")) parts.push(trimmed);
       cur = "";
     } else {
       cur += ch;
     }
   }
-  if (cur.trim()) parts.push(cur.trim());
+  const trimmed = cur.trim();
+  if (trimmed && !trimmed.startsWith("#")) parts.push(trimmed);
   return parts;
+}
+
+/**
+ * Split multi-line console paste / script text into sequential commands: ignores blank lines and
+ * `#` comment lines while preserving `#hex` colors inside commands and quote-aware `;` separators.
+ */
+export function splitConsoleScriptLines(rawText: string): string[] {
+  const out: string[] = [];
+  for (const line of rawText.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    for (const stmt of splitCommandStatements(trimmed)) {
+      out.push(stmt);
+    }
+  }
+  return out;
 }
 
 function normalizeRep(raw: string): RepMethod | "waters" | "ligands" | null {
@@ -716,8 +744,45 @@ export function parseCommand(rawInput: string): ParsedCommand {
   if (cmd === "match_chains" || cmd === "fix_chains" || cmd === "remap_chains") {
     if (!rest) return { type: "match_chains" };
     const args = splitTopCommaOrSpace(rest);
-    if (args.length !== 2) throw new Error(`Usage: ${cmd} <mobile>, <target>`);
-    return { type: "match_chains", mobile: args[0], target: args[1] };
+    if (args.length === 1) {
+      const objTok = args[0].toLowerCase();
+      if (objTok === "rmsd" || objTok === "tm") {
+        return { type: "match_chains", objective: objTok };
+      }
+      throw new Error(`Usage: ${cmd} [<mobile>, <target>[, rmsd|tm]]`);
+    }
+    if (args.length === 2) {
+      return { type: "match_chains", mobile: args[0], target: args[1] };
+    }
+    if (args.length === 3) {
+      const objTok = args[2].toLowerCase();
+      if (objTok === "rmsd" || objTok === "tm") {
+        return { type: "match_chains", mobile: args[0], target: args[1], objective: objTok };
+      }
+    }
+    throw new Error(`Usage: ${cmd} [<mobile>, <target>[, rmsd|tm]]`);
+  }
+
+  if (cmd === "rms_chains" || cmd === "per_chain_rms") {
+    if (!rest) return { type: "rms_chains" };
+    const args = splitTopCommaOrSpace(rest);
+    if (args.length === 1) {
+      const objTok = args[0].toLowerCase();
+      if (objTok === "rmsd" || objTok === "tm") {
+        return { type: "rms_chains", objective: objTok };
+      }
+      throw new Error(`Usage: ${cmd} [<mobile>, <target>[, rmsd|tm]]`);
+    }
+    if (args.length === 2) {
+      return { type: "rms_chains", mobile: args[0], target: args[1] };
+    }
+    if (args.length === 3) {
+      const objTok = args[2].toLowerCase();
+      if (objTok === "rmsd" || objTok === "tm") {
+        return { type: "rms_chains", mobile: args[0], target: args[1], objective: objTok };
+      }
+    }
+    throw new Error(`Usage: ${cmd} [<mobile>, <target>[, rmsd|tm]]`);
   }
 
   if (cmd === "align" || cmd === "fit") {
@@ -733,7 +798,7 @@ export function parseCommand(rawInput: string): ParsedCommand {
     if (!rest) return { type: cmd };
     const args = splitTopCommaOrSpace(rest);
     if (args.length !== 2) {
-      throw new Error(`Usage: ${cmd} <obj1>, <obj2>`);
+      throw new Error(`Usage: ${cmd} <obj1[/ch]>, <obj2[/ch]>`);
     }
     return { type: cmd, objA: args[0], objB: args[1] };
   }

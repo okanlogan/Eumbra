@@ -32,6 +32,17 @@ export interface ChainResult {
   /** Residues USalign aligned structurally for this chain pair, and their RMSD (Å). */
   tm_aligned_len?: number;
   tm_core_rmsd?: number | null;
+  pruned_rmsd?: number | null;
+  pruned_ca?: number;
+}
+
+export interface ChainRMSDResult {
+  model_chain: string;
+  native_chain: string;
+  rmsd: number | null;
+  pruned_rmsd?: number | null;
+  pruned_ca?: number;
+  aligned_ca: number;
 }
 
 export interface PairResult {
@@ -48,6 +59,9 @@ export interface PairResult {
   per_chain_tm_mean: number | null;
   per_chain_tm_list: string;
   complex_rmsd: number | null;
+  complex_pruned_rmsd?: number | null;
+  complex_pruned_ca?: number;
+  complex_aligned_ca?: number;
   per_chain_rmsd_mean: number | null;
   per_chain_rmsd_list: string;
   rmsd_engine: string;
@@ -60,7 +74,11 @@ export interface PairResult {
   native_norm_interface_sasa: number | null;
   sasa_engine: string;
   chain_mapping: string;
+  tm_chain_mapping?: string;
+  rmsd_chain_mapping?: string;
+  mappings_diverge?: boolean;
   chains: ChainResult[];
+  rmsd_chains?: ChainRMSDResult[];
   elapsed_sec: number;
   topology?: SubunitTopology | null;
 }
@@ -102,18 +120,28 @@ export interface SuperposeResponse {
   model_data: string;
   model_format: string;
   mode: "complex" | "chain";
+  frame?: "tm" | "rmsd";
   alignment_info: string;
   pdb_id: string;
   category: string;
   complex_tm: number | null;
   complex_rmsd: number | null;
+  complex_pruned_rmsd?: number | null;
   chain_mapping: string;
+  tm_chain_mapping?: string;
+  rmsd_chain_mapping?: string;
+  mappings_diverge?: boolean;
   chains: Array<{
     model_chain: string;
     native_chain: string;
     tm_score: number | null;
     rmsd: number | null;
   }>;
+  rmsd_chains?: ChainRMSDResult[];
+  native_session?: EditorSessionSummary;
+  /** True when the native is returned in its original frame (only the model was transformed). */
+  native_untransformed?: boolean;
+  model_session?: EditorSessionSummary;
 }
 
 export interface ConvertFileResult {

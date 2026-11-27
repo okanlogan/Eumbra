@@ -144,8 +144,10 @@ def compute_secondary_structure_5state(
 ) -> dict[tuple[str, int, str], str]:
     """Assign 5-state VMD secondary structure (H, G, E, T, C) per residue.
 
-    Uses a vectorized Kabsch-Sander N-H...O=C electrostatic hydrogen bond model
-    combined with explicit header HELIX/SHEET annotations when available.
+    Kabsch-Sander N-H...O=C electrostatic hydrogen-bond model combined with explicit header
+    HELIX/SHEET annotations when available. H-bonds are kept as a sparse pair set (KD-tree candidate
+    search), so memory and time scale ~linearly with residue count (no n x n matrices), which matters
+    because every editor session serialization runs this.
     """
     if len(st) == 0:
         return {}
@@ -156,9 +158,18 @@ def compute_secondary_structure_5state(
     work.setup_entities()
     model = work[0]
 
-    # Flatten residues per chain
-    records: list[dict[str, Any]] = []
+    keys: list[tuple[str, int, str]] = []
+    chain_names: list[str] = []
+    seqs: list[int] = []
+    pos_in_chain: list[int] = []
+    is_pro: list[bool] = []
+    nan3 = (math.nan, math.nan, math.nan)
+    xyz: dict[str, list[tuple[float, float, float]]] = {k: [] for k in ("N", "CA", "C", "O", "H")}
     chain_spans: dict[str, list[int]] = {}
+
+    def _xyz(res: gemmi.Residue, name: str):
+        atom = res.find_atom(name, "\0")
+        return None if atom is None else (atom.pos.x, atom.pos.y, atom.pos.z)
 
     for ch in model:
         poly = ch.get_polymer()
@@ -166,63 +177,66 @@ def compute_secondary_structure_5state(
             r for r in ch if not r.is_water() and r.find_atom("CA", "\0") is not None
         ]
         idxs: list[int] = []
-        for pos_in_chain, res in enumerate(res_iter):
-            ic = _res_icode(res)
-            n_pos = _atom_xyz(res, "N")
-            ca_pos = _atom_xyz(res, "CA")
-            c_pos = _atom_xyz(res, "C")
-            o_pos = _atom_xyz(res, "O")
-            has_bb = n_pos is not None and ca_pos is not None and c_pos is not None
-
-            prev_linked = False
-            if pos_in_chain > 0 and records:
-                prev_rec = records[-1]
-                if prev_rec["chain"] == ch.name and prev_rec["c"] is not None and n_pos is not None:
-                    if float(np.linalg.norm(n_pos - prev_rec["c"])) <= 2.2:
-                        prev_linked = True
-
-            h_pos: np.ndarray | None = None
+        for p_i, res in enumerate(res_iter):
+            idxs.append(len(keys))
+            keys.append((ch.name, res.seqid.num, _res_icode(res)))
+            chain_names.append(ch.name)
+            seqs.append(res.seqid.num)
+            pos_in_chain.append(p_i)
             resn = res.name.strip().upper()
-            if n_pos is not None and resn != "PRO":
+            is_pro.append(resn == "PRO")
+            n_xyz = _xyz(res, "N")
+            for nm in ("N", "CA", "C", "O"):
+                v = n_xyz if nm == "N" else _xyz(res, nm)
+                xyz[nm].append(v if v is not None else nan3)
+            h_xyz = nan3
+            if n_xyz is not None and resn != "PRO":
                 for h_name in ("H", "HN", "H1"):
-                    cand_h = _atom_xyz(res, h_name)
-                    if cand_h is not None and float(np.linalg.norm(cand_h - n_pos)) <= 1.35:
-                        h_pos = cand_h
+                    cand = _xyz(res, h_name)
+                    if cand is not None and float(np.linalg.norm(np.array(cand) - np.array(n_xyz))) <= 1.35:
+                        h_xyz = cand
                         break
-                if h_pos is None and prev_linked and ca_pos is not None:
-                    prev_c = records[-1]["c"]
-                    v1 = _normalize(n_pos - prev_c)
-                    v2 = _normalize(n_pos - ca_pos)
-                    bisec = _normalize(v1 + v2)
-                    if float(np.linalg.norm(bisec)) > 0.1:
-                        h_pos = n_pos + 1.01 * bisec
+            xyz["H"].append(h_xyz)
+        chain_spans.setdefault(ch.name, []).extend(idxs)
 
-            idx = len(records)
-            idxs.append(idx)
-            records.append(
-                {
-                    "key": (ch.name, res.seqid.num, ic),
-                    "chain": ch.name,
-                    "seq": res.seqid.num,
-                    "resn": resn,
-                    "n": n_pos,
-                    "ca": ca_pos,
-                    "c": c_pos,
-                    "o": o_pos,
-                    "h": h_pos,
-                    "has_bb": has_bb,
-                    "prev_linked": prev_linked,
-                }
-            )
-        chain_spans[ch.name] = idxs
-
-    n = len(records)
+    n = len(keys)
     if n == 0:
         return {}
 
+    N = np.asarray(xyz["N"], dtype=np.float64)
+    CA = np.asarray(xyz["CA"], dtype=np.float64)
+    C = np.asarray(xyz["C"], dtype=np.float64)
+    O = np.asarray(xyz["O"], dtype=np.float64)
+    H = np.asarray(xyz["H"], dtype=np.float64)
+    has = {k: ~np.isnan(v[:, 0]) for k, v in (("N", N), ("CA", CA), ("C", C), ("O", O), ("H", H))}
+    pos_arr = np.asarray(pos_in_chain)
+
+    # Peptide link to the previous residue of the same chain (C(i-1)-N(i) <= 2.2 A).
+    prev_linked = np.zeros(n, dtype=bool)
+    if n > 1:
+        d_link = np.linalg.norm(N[1:] - C[:-1], axis=1)
+        prev_linked[1:] = (pos_arr[1:] > 0) & has["C"][:-1] & has["N"][1:] & (d_link <= 2.2)
+
+    # Ideal amide H on the C(i-1)-N-CA bisector when no explicit H is present.
+    pro = np.asarray(is_pro)
+    need_h = ~has["H"] & has["N"] & ~pro & prev_linked & has["CA"]
+    if np.any(need_h):
+        idx = np.nonzero(need_h)[0]
+
+        def _unit(v: np.ndarray) -> np.ndarray:
+            nrm = np.linalg.norm(v, axis=1)
+            out = np.zeros_like(v)
+            ok = nrm >= 1e-8
+            out[ok] = v[ok] / nrm[ok][:, None]
+            return out
+
+        bis = _unit(_unit(N[idx] - C[idx - 1]) + _unit(N[idx] - CA[idx]))
+        ok = np.linalg.norm(bis, axis=1) > 0.1
+        H[idx[ok]] = N[idx[ok]] + 1.01 * bis[ok]
+        has["H"][idx[ok]] = True
+
     states = ["C"] * n
 
-    # Optional explicit header HELIX / SHEET seeding
     header_helix: dict[tuple[str, int], str] = {}
     for hx in work.helices:
         ch_id = hx.start.chain_name.strip()
@@ -230,10 +244,9 @@ def compute_secondary_structure_5state(
         e_num = hx.end.res_id.seqid.num
         lo, hi = min(s_num, e_num), max(s_num, e_num)
         code = "G" if int(hx.pdb_helix_class.value) == 5 else "H"
-        for idx in chain_spans.get(ch_id, []):
-            seq = records[idx]["seq"]
-            if lo <= seq <= hi:
-                header_helix[(ch_id, seq)] = code
+        for i in chain_spans.get(ch_id, []):
+            if lo <= seqs[i] <= hi:
+                header_helix[(ch_id, seqs[i])] = code
 
     header_sheet: set[tuple[str, int]] = set()
     for sh in work.sheets:
@@ -242,125 +255,95 @@ def compute_secondary_structure_5state(
             s_num = strand.start.res_id.seqid.num
             e_num = strand.end.res_id.seqid.num
             lo, hi = min(s_num, e_num), max(s_num, e_num)
-            for idx in chain_spans.get(ch_id, []):
-                seq = records[idx]["seq"]
-                if lo <= seq <= hi:
-                    header_sheet.add((ch_id, seq))
+            for i in chain_spans.get(ch_id, []):
+                if lo <= seqs[i] <= hi:
+                    header_sheet.add((ch_id, seqs[i]))
 
-    # Build arrays for vectorized H-bond energy calculation
-    acc_valid = np.array([r["c"] is not None and r["o"] is not None for r in records], dtype=bool)
-    don_valid = np.array([r["n"] is not None and r["h"] is not None for r in records], dtype=bool)
+    # Sparse H-bonds: (acceptor i: C=O, donor j: N-H) with E < -0.5 kcal/mol.
+    hb: set[tuple[int, int]] = set()
+    acc = np.nonzero(has["C"] & has["O"])[0]
+    don = np.nonzero(has["N"] & has["H"])[0]
+    if len(acc) and len(don):
+        from scipy.spatial import cKDTree
 
-    c_coords = np.zeros((n, 3), dtype=np.float64)
-    o_coords = np.zeros((n, 3), dtype=np.float64)
-    n_coords = np.zeros((n, 3), dtype=np.float64)
-    h_coords = np.zeros((n, 3), dtype=np.float64)
-    for i, r in enumerate(records):
-        if r["c"] is not None:
-            c_coords[i] = r["c"]
-        if r["o"] is not None:
-            o_coords[i] = r["o"]
-        if r["n"] is not None:
-            n_coords[i] = r["n"]
-        if r["h"] is not None:
-            h_coords[i] = r["h"]
+        tree = cKDTree(N[don])
+        hits = tree.query_ball_point(O[acc], r=5.2)
+        ii_l: list[int] = []
+        jj_l: list[int] = []
+        for a_pos, lst in enumerate(hits):
+            if lst:
+                ii_l.extend([int(acc[a_pos])] * len(lst))
+                jj_l.extend(int(don[k]) for k in lst)
+        if ii_l:
+            ii = np.asarray(ii_l)
+            jj = np.asarray(jj_l)
+            chain_arr = np.asarray(chain_names)
+            d_on = np.linalg.norm(O[ii] - N[jj], axis=1)
+            keep = (d_on < 5.2) & ~((chain_arr[ii] == chain_arr[jj]) & (np.abs(ii - jj) < 2))
+            ii, jj, d_on = ii[keep], jj[keep], d_on[keep]
+            q_const = 0.42 * 0.20 * 332.0
+            r_on = np.maximum(0.4, d_on)
+            r_ch = np.maximum(0.4, np.linalg.norm(C[ii] - H[jj], axis=1))
+            r_oh = np.maximum(0.4, np.linalg.norm(O[ii] - H[jj], axis=1))
+            r_cn = np.maximum(0.4, np.linalg.norm(C[ii] - N[jj], axis=1))
+            energy = q_const * ((1.0 / r_on) + (1.0 / r_ch) - (1.0 / r_oh) - (1.0 / r_cn))
+            good = energy < -0.5
+            hb = set(zip(ii[good].tolist(), jj[good].tolist()))
 
-    chain_arr = np.array([r["chain"] for r in records])
-    idx_arr = np.arange(n, dtype=np.int32)
-    hbond = np.zeros((n, n), dtype=bool)
+    # cont(i, span): residues i+1..i+span are all peptide-linked (and i+span < n).
+    link_cum = np.concatenate([[0], np.cumsum(prev_linked.astype(np.int64))])
 
-    q_const = 0.42 * 0.20 * 332.0
-    chunk = 256
-    for s0 in range(0, n, chunk):
-        s1 = min(n, s0 + chunk)
-        av = acc_valid[s0:s1]
-        if not np.any(av):
-            continue
-        o_blk = o_coords[s0:s1]
-        c_blk = c_coords[s0:s1]
+    def _turn(span: int) -> np.ndarray:
+        out = np.zeros(n, dtype=bool)
+        for i in range(max(0, n - span)):
+            if (i, i + span) in hb and link_cum[i + span + 1] - link_cum[i + 1] == span:
+                out[i] = True
+        return out
 
-        d_on = np.linalg.norm(o_blk[:, None, :] - n_coords[None, :, :], axis=2)
-        same_chain = chain_arr[s0:s1, None] == chain_arr[None, :]
-        seq_diff = np.abs(idx_arr[s0:s1, None] - idx_arr[None, :])
-        cand = (
-            av[:, None]
-            & don_valid[None, :]
-            & (d_on < 5.2)
-            & (~(same_chain & (seq_diff < 2)))
-        )
-        ii, jj = np.where(cand)
-        if len(ii) == 0:
-            continue
-        gi = ii + s0
-        r_on = np.maximum(0.4, d_on[ii, jj])
-        r_ch = np.maximum(0.4, np.linalg.norm(c_blk[ii] - h_coords[jj], axis=1))
-        r_oh = np.maximum(0.4, np.linalg.norm(o_blk[ii] - h_coords[jj], axis=1))
-        r_cn = np.maximum(0.4, np.linalg.norm(c_blk[ii] - n_coords[jj], axis=1))
-        energy = q_const * ((1.0 / r_on) + (1.0 / r_ch) - (1.0 / r_oh) - (1.0 / r_cn))
-        good = energy < -0.5
-        if np.any(good):
-            hbond[gi[good], jj[good]] = True
-
-    def _cont(start: int, span: int) -> bool:
-        if start < 0 or start + span >= n:
-            return False
-        return all(records[start + k]["prev_linked"] for k in range(1, span + 1))
-
-    turn3 = np.array([_cont(i, 3) and bool(hbond[i, i + 3]) for i in range(n)], dtype=bool)
-    turn4 = np.array([_cont(i, 4) and bool(hbond[i, i + 4]) for i in range(n)], dtype=bool)
-    turn5 = np.array([_cont(i, 5) and bool(hbond[i, i + 5]) for i in range(n)], dtype=bool)
+    turn3, turn4, turn5 = _turn(3), _turn(4), _turn(5)
 
     # 1. Alpha-helix (H): consecutive 4-turns
     for i in range(1, n - 4):
         if turn4[i - 1] and turn4[i]:
             for k in range(i, min(n, i + 4)):
                 states[k] = "H"
-    for i, r in enumerate(records):
-        hcode = header_helix.get((r["chain"], r["seq"]))
-        if hcode == "H":
+    for i in range(n):
+        if header_helix.get((chain_names[i], seqs[i])) == "H":
             states[i] = "H"
 
-    # 2. Beta-sheet (E): parallel and antiparallel bridges (not already H)
+    # 2. Beta-sheet (E): antiparallel / parallel bridges (j - i >= 3)
     bridge = np.zeros(n, dtype=bool)
-    for i in range(n):
-        for j in range(i + 3, n):
-            if records[i]["chain"] == records[j]["chain"] and j - i < 3:
-                continue
-            anti = bool(hbond[i, j] and hbond[j, i])
-            if not anti and i > 0 and j > 0 and i + 1 < n and j + 1 < n:
-                if (
-                    records[i]["prev_linked"]
-                    and records[i + 1]["prev_linked"]
-                    and records[j]["prev_linked"]
-                    and records[j + 1]["prev_linked"]
-                ):
-                    anti = bool(hbond[i - 1, j + 1] and hbond[j - 1, i + 1])
-            para = False
-            if i > 0 and i + 1 < n and records[i]["prev_linked"] and records[i + 1]["prev_linked"]:
-                if hbond[i - 1, j] and hbond[j, i + 1]:
-                    para = True
-            if not para and j > 0 and j + 1 < n and records[j]["prev_linked"] and records[j + 1]["prev_linked"]:
-                if hbond[j - 1, i] and hbond[i, j + 1]:
-                    para = True
-            if anti or para:
-                bridge[i] = True
-                bridge[j] = True
+
+    def ok_mid(i: int) -> bool:
+        return 0 <= i and i + 1 < n and bool(prev_linked[i]) and bool(prev_linked[i + 1])
+
+    for a, b in hb:
+        # direct antiparallel pair: i -> j and j -> i
+        if b - a >= 3 and (b, a) in hb:
+            bridge[a] = bridge[b] = True
+        if n >= 5:
+            # antiparallel (i-1 -> j+1, j-1 -> i+1): a = i-1, b = j+1
+            i, j = a + 1, b - 1
+            if j - i >= 3 and i <= n - 2 and j >= 1 and (j - 1, i + 1) in hb and ok_mid(i) and ok_mid(j):
+                bridge[i] = bridge[j] = True
+        if n >= 4:
+            # parallel (i-1 -> j, j -> i+1): a = i-1, b = j
+            i, j = a + 1, b
+            if j - i >= 3 and i <= n - 2 and (j, i + 1) in hb and ok_mid(i):
+                bridge[i] = bridge[j] = True
+            # parallel (j-1 -> i, i -> j+1): a = j-1, b = i
+            i, j = b, a + 1
+            if j - i >= 3 and j <= n - 2 and (i, j + 1) in hb and ok_mid(j):
+                bridge[i] = bridge[j] = True
 
     for i in range(n):
         if bridge[i] and states[i] != "H":
             states[i] = "E"
-    # Close single-residue bulges flanked by E on same linked chain
     for i in range(1, n - 1):
-        if (
-            states[i] == "C"
-            and records[i]["prev_linked"]
-            and records[i + 1]["prev_linked"]
-            and states[i - 1] == "E"
-            and states[i + 1] == "E"
-        ):
+        if states[i] == "C" and prev_linked[i] and prev_linked[i + 1] and states[i - 1] == "E" and states[i + 1] == "E":
             states[i] = "E"
-    for i, r in enumerate(records):
-        if (r["chain"], r["seq"]) in header_sheet and states[i] != "H":
+    for i in range(n):
+        if (chain_names[i], seqs[i]) in header_sheet and states[i] != "H":
             states[i] = "E"
 
     # 3. 3_10 helix (G): consecutive 3-turns not already H or E
@@ -369,47 +352,35 @@ def compute_secondary_structure_5state(
             for k in range(i, min(n, i + 3)):
                 if states[k] not in ("H", "E"):
                     states[k] = "G"
-    for i, r in enumerate(records):
-        if header_helix.get((r["chain"], r["seq"])) == "G" and states[i] not in ("H", "E"):
+    for i in range(n):
+        if header_helix.get((chain_names[i], seqs[i])) == "G" and states[i] not in ("H", "E"):
             states[i] = "G"
 
-    # 4. Turns (T): internal residues of 3/4/5-turns or tight CA bend > 70 deg near H-bond
-    for i in range(n):
-        if turn3[i]:
-            for k in range(i + 1, min(n, i + 3)):
-                if states[k] == "C":
-                    states[k] = "T"
-        if turn4[i]:
-            for k in range(i + 1, min(n, i + 4)):
-                if states[k] == "C":
-                    states[k] = "T"
-        if turn5[i]:
-            for k in range(i + 1, min(n, i + 5)):
+    # 4. Turns (T): internal residues of 3/4/5-turns or tight CA bend > 70 deg near an H-bond
+    for span, turn in ((3, turn3), (4, turn4), (5, turn5)):
+        for i in np.nonzero(turn)[0].tolist():
+            for k in range(i + 1, min(n, i + span)):
                 if states[k] == "C":
                     states[k] = "T"
 
-    has_any_hb = np.any(hbond, axis=0) | np.any(hbond, axis=1)
+    has_any_hb = np.zeros(n, dtype=bool)
+    for a, b in hb:
+        has_any_hb[a] = has_any_hb[b] = True
     for i in range(2, n - 2):
         if states[i] != "C":
             continue
-        if not (
-            records[i - 1]["prev_linked"]
-            and records[i]["prev_linked"]
-            and records[i + 1]["prev_linked"]
-            and records[i + 2]["prev_linked"]
-        ):
+        if not (prev_linked[i - 1] and prev_linked[i] and prev_linked[i + 1] and prev_linked[i + 2]):
             continue
-        ca0, ca2, ca4 = records[i - 2]["ca"], records[i]["ca"], records[i + 2]["ca"]
-        if ca0 is None or ca2 is None or ca4 is None:
+        if not (has["CA"][i - 2] and has["CA"][i] and has["CA"][i + 2]):
             continue
-        v1 = _normalize(ca2 - ca0)
-        v2 = _normalize(ca4 - ca2)
+        v1 = _normalize(CA[i] - CA[i - 2])
+        v2 = _normalize(CA[i + 2] - CA[i])
         dot = float(np.clip(np.dot(v1, v2), -1.0, 1.0))
         kappa = math.degrees(math.acos(dot))
         if kappa > 70.0 and bool(np.any(has_any_hb[max(0, i - 1) : min(n, i + 2)])):
             states[i] = "T"
 
-    return {records[i]["key"]: states[i] for i in range(n)}
+    return {keys[i]: states[i] for i in range(n)}
 
 
 def _eval_rama_grid(phi: np.ndarray, psi: np.ndarray, res_type: str) -> np.ndarray:

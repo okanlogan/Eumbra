@@ -180,6 +180,7 @@ export default function Dropdown({
                 return (
                   <button
                     key={item.id || `${item.label}-${idx}`}
+                    data-testid={item.id}
                     type="button"
                     disabled={item.disabled}
                     onMouseEnter={(e) => {

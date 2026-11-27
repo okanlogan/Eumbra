@@ -69,7 +69,7 @@ export default function SubunitTopologyDiagram({ topology }: { topology: Subunit
   );
 
   return (
-    <div className="rounded border border-[#362b24] bg-[#120e0c] p-2.5" data-testid="subunit-topology">
+    <div className="w-fit max-w-[440px] rounded border border-[#362b24] bg-[#120e0c] p-2.5" data-testid="subunit-topology">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <span className="text-[11px] font-semibold uppercase tracking-wide text-[#b0a195]">Spatial Chain Topology</span>
         <span

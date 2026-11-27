@@ -56,6 +56,8 @@ class USalignResult:
     complex_tm: float
     chain_pairs: list[ChainTMInfo] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    complex_transform: tuple[np.ndarray, np.ndarray] | None = None
+    chain_transforms: dict[tuple[str, str], tuple[np.ndarray, np.ndarray]] = field(default_factory=dict)
 
 
 def _parse_chain_tokens(line: str, expected_path: Path) -> list[str]:
@@ -130,14 +132,20 @@ def parse_rotation_matrix(matrix_path: Path) -> tuple[np.ndarray, np.ndarray]:
 def apply_transform_to_structure(st: gemmi.Structure, t: np.ndarray, U: np.ndarray) -> gemmi.Structure:
     """Return a cloned gemmi Structure with coordinates transformed by X = U @ x + t."""
     out = st.clone()
+    tr = gemmi.Transform(
+        gemmi.Mat33(np.asarray(U, dtype=float).tolist()),
+        gemmi.Vec3(float(t[0]), float(t[1]), float(t[2])),
+    )
     for model in out:
-        for chain in model:
-            for residue in chain:
-                for atom in residue:
-                    vec = np.array([atom.pos.x, atom.pos.y, atom.pos.z], dtype=float)
-                    new_vec = U @ vec + t
-                    atom.pos = gemmi.Position(float(new_vec[0]), float(new_vec[1]), float(new_vec[2]))
+        model.transform_pos_and_adp(tr)
     return out
+
+
+def serialize_for_viewer(st: gemmi.Structure) -> tuple[str, str]:
+    """Serialize a gemmi Structure as PDB when lossless, else mmCIF."""
+    if pdb_text_is_lossless(st):
+        return st.make_pdb_string(), "pdb"
+    return st.make_mmcif_document().as_string(), "cif"
 
 
 def recentered_for_pdb(loaded: LoadedStructure) -> tuple[LoadedStructure, np.ndarray]:
@@ -331,9 +339,10 @@ class USalignEngine(Engine):
             raise RuntimeError("USalign binary not found. Install or configure it in Tool Manager.")
 
         # TM-scores / chain mapping are translation-invariant: re-centre far-from-origin inputs so the
-        # PDB files USalign reads keep full 0.001 A precision.
-        model_loaded, _ = recentered_for_pdb(model_loaded)
-        native_loaded, _ = recentered_for_pdb(native_loaded)
+        # PDB files USalign reads keep full 0.001 A precision; preserve shifts so cached transforms map
+        # back to the original coordinate frame.
+        model_loaded, s_model = recentered_for_pdb(model_loaded)
+        native_loaded, s_native = recentered_for_pdb(native_loaded)
 
         pdb_dir = work_dir / "usalign_pdb"
         m_bridge = ensure_pdb(model_loaded, pdb_dir, analysis_only=True, filename_prefix="m")
@@ -345,10 +354,18 @@ class USalignEngine(Engine):
         if not m_orig_chains or not n_orig_chains:
             raise StructureError("Structure has no polymer chains for TM-score calculation")
 
-        # Run complex alignment: model = Structure_1, native = Structure_2
-        cmd = [str(exe), str(m_bridge.pdb_path), str(n_bridge.pdb_path), *COMPLEX_ARGS]
+        # Run complex alignment: model = Structure_1, native = Structure_2 (also write -m matrix)
+        complex_matrix_path = pdb_dir / "complex_matrix.txt"
+        cmd = [str(exe), str(m_bridge.pdb_path), str(n_bridge.pdb_path), *COMPLEX_ARGS, "-m", str(complex_matrix_path)]
         stdout = self._run_usalign(cmd, timeout=240)
         complex_tm = _parse_tm_norm_ref(stdout)
+        complex_transform: tuple[np.ndarray, np.ndarray] | None = None
+        if complex_matrix_path.is_file():
+            try:
+                t_c, U_c = parse_rotation_matrix(complex_matrix_path)
+                complex_transform = (correct_matrix_for_shifts(t_c, U_c, s_model, s_native), U_c)
+            except Exception:
+                complex_transform = None
 
         s1_line = next((ln for ln in stdout.splitlines() if ln.startswith("Name of Structure_1:")), "")
         s2_line = next((ln for ln in stdout.splitlines() if ln.startswith("Name of Structure_2:")), "")
@@ -404,14 +421,25 @@ class USalignEngine(Engine):
             return n_chain_files[orig_ch]
 
         chain_infos: list[ChainTMInfo] = []
+        chain_transforms: dict[tuple[str, str], tuple[np.ndarray, np.ndarray]] = {}
 
-        # Compute per-chain TM for USalign-mapped pairs
-        for m_pdb, n_pdb in mapped_pdb_pairs:
+        # Compute per-chain TM (and cache monomer transform) for USalign-mapped pairs
+        for idx, (m_pdb, n_pdb) in enumerate(mapped_pdb_pairs):
             m_orig = m_bridge.chain_map_to_orig[m_pdb]
             n_orig = n_bridge.chain_map_to_orig[n_pdb]
+            mat_path = chains_dir / f"mat_{idx}.txt"
             tm_val, aln_len, core = self.run_monomer_detail(
-                exe, get_m_chain_file(m_orig), get_n_chain_file(n_orig)
+                exe, get_m_chain_file(m_orig), get_n_chain_file(n_orig), matrix_path=mat_path
             )
+            if mat_path.is_file():
+                try:
+                    t_m, U_m = parse_rotation_matrix(mat_path)
+                    chain_transforms[(m_orig, n_orig)] = (
+                        correct_matrix_for_shifts(t_m, U_m, s_model, s_native),
+                        U_m,
+                    )
+                except Exception:
+                    pass
             chain_infos.append(
                 ChainTMInfo(
                     model_chain=m_orig,
@@ -437,15 +465,29 @@ class USalignEngine(Engine):
         if unmapped_m and unmapped_n:
             tm_matrix = np.zeros((len(unmapped_m), len(unmapped_n)), dtype=float)
             details: dict[tuple[int, int], tuple[int, float | None]] = {}
+            unmapped_mats: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
             for i, m_orig in enumerate(unmapped_m):
                 for j, n_orig in enumerate(unmapped_n):
+                    mat_path = chains_dir / f"umat_{i}_{j}.txt"
                     tm_v, aln_len, core = self.run_monomer_detail(
-                        exe, get_m_chain_file(m_orig), get_n_chain_file(n_orig)
+                        exe, get_m_chain_file(m_orig), get_n_chain_file(n_orig), matrix_path=mat_path
                     )
                     tm_matrix[i, j] = tm_v
                     details[(i, j)] = (aln_len, core)
+                    if mat_path.is_file():
+                        try:
+                            t_u, U_u = parse_rotation_matrix(mat_path)
+                            unmapped_mats[(i, j)] = (
+                                correct_matrix_for_shifts(t_u, U_u, s_model, s_native),
+                                U_u,
+                            )
+                        except Exception:
+                            pass
             row_ind, col_ind = linear_sum_assignment(-tm_matrix)
             for r, c in zip(row_ind, col_ind):
+                pair_key = (unmapped_m[r], unmapped_n[c])
+                if (r, c) in unmapped_mats:
+                    chain_transforms[pair_key] = unmapped_mats[(r, c)]
                 chain_infos.append(
                     ChainTMInfo(
                         model_chain=unmapped_m[r],
@@ -472,6 +514,8 @@ class USalignEngine(Engine):
             complex_tm=complex_tm,
             chain_pairs=chain_infos,
             warnings=warnings,
+            complex_transform=complex_transform,
+            chain_transforms=chain_transforms,
         )
 
     def superpose_structures(
@@ -520,11 +564,6 @@ class USalignEngine(Engine):
         t, U = parse_rotation_matrix(matrix_path)
         t = correct_matrix_for_shifts(t, U, s_model, s_native)
         sup_model = apply_transform_to_structure(original_model.gemmi_structure, t, U)
-
-        def serialize_for_viewer(st: gemmi.Structure) -> tuple[str, str]:
-            if pdb_text_is_lossless(st):
-                return st.make_pdb_string(), "pdb"
-            return st.make_mmcif_document().as_string(), "cif"
 
         nat_text, nat_fmt = serialize_for_viewer(native_loaded.gemmi_structure)
         mod_text, mod_fmt = serialize_for_viewer(sup_model)

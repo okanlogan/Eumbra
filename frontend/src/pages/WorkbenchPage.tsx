@@ -29,6 +29,7 @@ import {
   editorOpenPath,
   editorRmsCur,
   editorRmsd,
+  editorRmsdChains,
   editorSasa,
   editorSave,
   editorSplitChains,
@@ -57,6 +58,12 @@ import {
 import { applyNonDestructiveColor } from "../lib/layerStyling";
 import { freeObjectName, normalizeSequenceMode } from "../lib/chainSelection";
 import {
+  EMPTY_SUPERPOSE_STATE,
+  formatPairLoadLog,
+  summarizePairMetrics,
+  type SuperposeViewState,
+} from "../lib/pairMetrics";
+import {
   PYMOL_OBJECT_SOLID_PALETTE,
   exportCustomColors,
   getPymolChainColor,
@@ -75,6 +82,7 @@ import {
   extractSingleChainTarget,
   parseSelectionExpr,
   residuesToSpec,
+  resolveObjectChainRef,
   resolveObjectPrefixExpr,
 } from "../lib/selection";
 import { postWorkbenchSync, subscribeWorkbenchSync } from "../lib/workbenchSync";
@@ -307,9 +315,14 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
   const [searchParams] = useSearchParams();
   const jobId = searchParams.get("job_id");
   const pairId = searchParams.get("pair_id");
+  const pdbIdParam = searchParams.get("pdb_id");
   // ?corrected=1 (from Batch Analysis): relabel the model's chain IDs to the optimal native mapping
   const correctedParam = searchParams.get("corrected") === "1";
-  const applyChainMappingRef = useRef<(mobileSid: string, targetSid: string) => Promise<unknown>>(async () => undefined);
+  const applyChainMappingRef = useRef<
+    (mobileSid: string, targetSid: string, objective?: "rmsd" | "tm") => Promise<unknown>
+  >(async () => undefined);
+  const lastLoadedPairKeyRef = useRef<string>("");
+  const [loadingPairLabel, setLoadingPairLabel] = useState<string | null>(null);
 
   const viewerRef = useRef<WorkbenchViewerHandle | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -409,21 +422,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
     },
   ]);
 
-  const [superposeState, setSuperposeState] = useState<{
-    active: boolean;
-    mode: "complex" | "chain";
-    chains: Array<{ model_chain: string; native_chain: string; tm_score: number | null }>;
-    chainIdx: number;
-    info: string;
-    pairSids: string[];
-  }>({
-    active: false,
-    mode: "complex",
-    chains: [],
-    chainIdx: 0,
-    info: "",
-    pairSids: [],
-  });
+  const [superposeState, setSuperposeState] = useState<SuperposeViewState>(EMPTY_SUPERPOSE_STATE);
 
   // Resize WebGL viewport cleanly when returning from other sidebar tabs
   useEffect(() => {
@@ -823,29 +822,57 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
   useEffect(() => {
     if (!jobId || !pairId) return;
     let cancelled = false;
+    const pairKey = `${jobId}:${pairId}`;
+    const isNewPair = lastLoadedPairKeyRef.current !== pairKey;
+    lastLoadedPairKeyRef.current = pairKey;
+    const effMode: "complex" | "chain" = isNewPair ? "complex" : superposeState.mode;
+    const effFrame: "tm" | "rmsd" = isNewPair ? "tm" : superposeState.frame;
+    const effIdx = isNewPair ? 0 : superposeState.chainIdx;
 
     const loadPair = async () => {
+      setLoadingPairLabel(
+        pdbIdParam ? `Loading ${pdbIdParam} into Fovea 3D…` : "Loading superposition into Fovea 3D…"
+      );
       try {
-        const selectedPair = superposeState.chains[superposeState.chainIdx];
+        const selectedPair = superposeState.chains[effIdx];
         const sup = await superposePair({
           job_id: jobId,
           pair_id: pairId,
-          mode: superposeState.mode,
-          model_chain: superposeState.mode === "chain" ? selectedPair?.model_chain : undefined,
-          native_chain: superposeState.mode === "chain" ? selectedPair?.native_chain : undefined,
+          mode: effMode,
+          frame: effFrame,
+          model_chain: effMode === "chain" ? selectedPair?.model_chain : undefined,
+          native_chain: effMode === "chain" ? selectedPair?.native_chain : undefined,
+          open_sessions: true,
         });
-        if (cancelled) return;
+        if (cancelled) {
+          // A newer View click superseded this load: drop the sessions the backend opened for it.
+          for (const s of [sup.native_session, sup.model_session]) {
+            if (s?.session_id) void editorDeleteSession(s.session_id).catch(() => undefined);
+          }
+          return;
+        }
 
-        const natSess = await editorFromText(
-          `${sup.pdb_id}_native`,
-          sup.native_data,
-          sup.native_format
-        );
-        const modSess = await editorFromText(
-          `${sup.pdb_id}_model`,
-          sup.model_data,
-          sup.model_format
-        );
+        // Frame / mode switch on the same pair: the native is untouched, so keep the existing native
+        // object (no 3Dmol re-parse, user styling kept) and drop the duplicate the backend opened.
+        const prevNatObj =
+          !isNewPair && sup.native_untransformed && sup.native_session
+            ? objectsRef.current.find(
+                (o) =>
+                  o.session.session_id === superposeState.pairSids[0] &&
+                  !o.session.edited &&
+                  o.session.counts.atoms === sup.native_session!.counts.atoms
+              )
+            : undefined;
+        if (prevNatObj && sup.native_session) {
+          void editorDeleteSession(sup.native_session.session_id).catch(() => undefined);
+        }
+        const natSess =
+          prevNatObj?.session ||
+          sup.native_session ||
+          (await editorFromText(`${sup.pdb_id}_native`, sup.native_data, sup.native_format));
+        const modSess =
+          sup.model_session ||
+          (await editorFromText(`${sup.pdb_id}_model`, sup.model_data, sup.model_format));
         if (cancelled) return;
 
         if (colorCounterRef.current < 2) {
@@ -865,7 +892,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         };
         const nextPairObjects: WorkbenchObject[] = [
           ...filtered,
-          {
+          prevNatObj || {
             session: natSess,
             baseColor: "#26e626",
             paletteIndex: 0,
@@ -880,19 +907,35 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         activeObjectRef.current = modObj;
         setObjects(nextPairObjects);
         setActiveSessionId(modSess.session_id);
-        setSuperposeState((prev) => ({
-          ...prev,
+        // The replaced pair objects are gone from the scene: free their backend sessions too, so a
+        // storm of View clicks does not accumulate full structures in SESSIONS.
+        for (const oldSid of oldIds) {
+          if (oldSid !== natSess.session_id && oldSid !== modSess.session_id) {
+            void editorDeleteSession(oldSid).catch(() => undefined);
+          }
+        }
+        const metrics = summarizePairMetrics(sup);
+        setSuperposeState({
           active: true,
+          mode: effMode,
+          frame: effFrame,
+          mappingsDiverge: Boolean(sup.mappings_diverge),
+          tmMapping: sup.tm_chain_mapping || sup.chain_mapping || "",
+          rmsdMapping: sup.rmsd_chain_mapping || sup.chain_mapping || "",
           chains: sup.chains,
-          info: `${sup.category} • ${sup.alignment_info} • RMSD=${sup.complex_rmsd?.toFixed(2) ?? "—"} Å`,
+          chainIdx: effIdx,
+          info: `${sup.category} • ${sup.alignment_info}`,
           pairSids: [natSess.session_id, modSess.session_id],
-        }));
-        appendLog("ok", `Superposed ${sup.pdb_id} (${sup.alignment_info})`);
+          metrics,
+        });
+        appendLog("ok", formatPairLoadLog(metrics, effFrame, effMode, Boolean(sup.mappings_diverge)));
         if (correctedParam) {
-          await applyChainMappingRef.current(modSess.session_id, natSess.session_id);
+          await applyChainMappingRef.current(modSess.session_id, natSess.session_id, "rmsd");
         }
       } catch (err) {
         appendLog("err", err instanceof Error ? err.message : "Superposition load failed");
+      } finally {
+        if (!cancelled) setLoadingPairLabel(null);
       }
     };
 
@@ -901,7 +944,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [jobId, pairId, superposeState.mode, superposeState.chainIdx]);
+  }, [jobId, pairId, superposeState.mode, superposeState.frame, superposeState.chainIdx]);
 
   const buildSessionPayload = useCallback((): EumbraSessionPayload => {
     return {
@@ -1262,28 +1305,35 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
 
   /** Relabel `mobileSid`'s chain IDs to its optimal partners in `targetSid` (one atomic, undoable step). */
   const handleApplyChainMapping = useCallback(
-    async (mobileSid: string, targetSid: string) => {
+    async (mobileSid: string, targetSid: string, objective: "rmsd" | "tm" = "rmsd") => {
       const mob = objectsRef.current.find((o) => o.session.session_id === mobileSid);
       const tgt = objectsRef.current.find((o) => o.session.session_id === targetSid);
       if (!mob || !tgt) {
         appendLog("err", "match_chains: both objects must be loaded");
         return null;
       }
+      const objLabel = objective === "tm" ? "TM-optimal" : "RMSD-optimal";
       try {
         const beforeSnap = captureCurrentSnapshot();
-        const res = await editorApplyChainMapping(mobileSid, targetSid);
+        const res = await editorApplyChainMapping(mobileSid, targetSid, objective);
         if (!res.changed) {
-          appendLog("info", `'${mob.session.name}' chain IDs already match '${tgt.session.name}'`);
+          appendLog(
+            "info",
+            `'${mob.session.name}' chain IDs already match '${tgt.session.name}' (${objLabel})`
+          );
           return res;
         }
-        recordUndoCheckpoint(`Match chains '${mob.session.name}' -> '${tgt.session.name}'`, beforeSnap);
+        recordUndoCheckpoint(
+          `Match chains (${objective.toUpperCase()}) '${mob.session.name}' -> '${tgt.session.name}'`,
+          beforeSnap
+        );
         replaceSessionSummary(res.mobile);
         const moved = Object.entries(res.displaced || {})
           .map(([a, b]) => `${a}->${b}`)
           .join(", ");
         appendLog(
           "ok",
-          `Relabelled '${mob.session.name}' chains to match '${tgt.session.name}': ${res.description}${
+          `Relabelled '${mob.session.name}' chains (${objLabel}) to match '${tgt.session.name}': ${res.description}${
             moved ? ` (unmapped chain(s) moved out of the way: ${moved})` : ""
           }`
         );
@@ -1816,14 +1866,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       setSelections({});
       setMeasurements([]);
       setPendingMeasurePt(null);
-      setSuperposeState({
-        active: false,
-        mode: "complex",
-        chains: [],
-        chainIdx: 0,
-        info: "",
-        pairSids: [],
-      });
+      setSuperposeState(EMPTY_SUPERPOSE_STATE);
       postWorkbenchSync({ type: "clear-all" });
       if (!opts?.silent) {
         appendLog("ok", "Deleted all objects, selections, and measurements");
@@ -1974,7 +2017,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
   const executeSingleCommand = useCallback(
     async (rawLine: string, depth = 0) => {
       const trimmedLine = rawLine.trim();
-      if (!trimmedLine) return;
+      if (!trimmedLine || trimmedLine.startsWith("#")) return;
 
       // Expand user-defined aliases on first token
       const firstSpace = trimmedLine.search(/\s|,/);
@@ -2039,6 +2082,32 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           throw new Error("Specify <obj1>, <obj2> (or load exactly 2 objects).");
         };
 
+        type PairObjectRef = { sessionId: string; name: string; chain?: string };
+        const resolvePairObjectRefs = (
+          aTok?: string,
+          bTok?: string
+        ): [PairObjectRef, PairObjectRef] => {
+          const objList = liveObjects.map((o) => ({
+            sessionId: o.session.session_id,
+            name: o.session.name,
+          }));
+          if (aTok && bTok) {
+            const r1 = resolveObjectChainRef(aTok, objList);
+            const r2 = resolveObjectChainRef(bTok, objList);
+            if (!r1 || !r2) {
+              throw new Error(`Could not find both objects '${aTok}' and '${bTok}'`);
+            }
+            return [r1, r2];
+          }
+          if (liveObjects.length === 2) {
+            return [
+              { sessionId: liveObjects[1].session.session_id, name: liveObjects[1].session.name },
+              { sessionId: liveObjects[0].session.session_id, name: liveObjects[0].session.name },
+            ];
+          }
+          throw new Error("Specify <obj1[/ch]>, <obj2[/ch]> (or load exactly 2 objects).");
+        };
+
         switch (parsed.type) {
           case "help":
             if (parsed.topic && COMMAND_TOPIC_HELP[parsed.topic]) {
@@ -2088,24 +2157,53 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           }
 
           case "rms": {
-            const [o1, o2] = resolvePairObjects(parsed.objA, parsed.objB);
-            const res = await editorRmsd(o1.session.session_id, o2.session.session_id);
+            const [r1, r2] = resolvePairObjectRefs(parsed.objA, parsed.objB);
+            const res = await editorRmsd(r1.sessionId, r2.sessionId, {
+              chain_a: r1.chain,
+              chain_b: r2.chain,
+              objective: "rmsd",
+            });
+            const label1 = r1.chain ? `${r1.name}/${r1.chain}` : r1.name;
+            const label2 = r2.chain ? `${r2.name}/${r2.chain}` : r2.name;
             appendLog(
               "ok",
-              `RMS(${o1.session.name}, ${o2.session.name}): ${describeRmsd(res.rmsd, res.aligned_ca, res)}; chain pairs ${res.chain_pairs.join("; ")}`
+              `RMS(${label1}, ${label2}): ${describeRmsd(res.rmsd, res.aligned_ca, res)}; chain pairs ${res.chain_pairs.join("; ")}`
             );
             return;
           }
 
           case "rms_cur": {
-            const [o1, o2] = resolvePairObjects(parsed.objA, parsed.objB);
-            const res = await editorRmsCur(o1.session.session_id, o2.session.session_id);
+            const [r1, r2] = resolvePairObjectRefs(parsed.objA, parsed.objB);
+            const res = await editorRmsCur(r1.sessionId, r2.sessionId, {
+              chain_a: r1.chain,
+              chain_b: r2.chain,
+              objective: "rmsd",
+            });
+            const label1 = r1.chain ? `${r1.name}/${r1.chain}` : r1.name;
+            const label2 = r2.chain ? `${r2.name}/${r2.chain}` : r2.name;
             appendLog(
               "ok",
-              `RMS_cur(${o1.session.name}, ${o2.session.name}) = ${res.rmsd.toFixed(
+              `RMS_cur(${label1}, ${label2}) = ${res.rmsd.toFixed(
                 3
               )} Å (${res.aligned_ca} Cα, current coordinates)`
             );
+            return;
+          }
+
+          case "rms_chains": {
+            const [mob, tgt] = resolvePairObjects(parsed.mobile, parsed.target);
+            const objMode = parsed.objective || "rmsd";
+            const res = await editorRmsdChains(mob.session.session_id, tgt.session.session_id, objMode);
+            const lines = [
+              `Per-chain Cα RMSD (${mob.session.name} -> ${tgt.session.name}, ${objMode.toUpperCase()}-optimal map: ${res.chain_pairs.join("; ")}):`,
+              ...res.chains.map((c) => {
+                const pct = c.aligned_ca > 0 ? Math.round((100 * c.pruned_ca) / c.aligned_ca) : 0;
+                return `  ${c.model_chain} -> ${c.native_chain}: Full = ${c.rmsd.toFixed(3)} Å (${c.aligned_ca} Cα) | Pruned = ${c.pruned_rmsd.toFixed(3)} Å (${c.pruned_ca}/${c.aligned_ca}, ${pct}%)`;
+              }),
+              `  Mean (per-chain): Full = ${res.mean_rmsd.toFixed(3)} Å | Pruned = ${res.mean_pruned_rmsd.toFixed(3)} Å`,
+              `  Complex (one rigid fit): Full = ${res.complex_rmsd.toFixed(3)} Å (${res.complex_aligned_ca} Cα) | Pruned = ${res.complex_pruned_rmsd.toFixed(3)} Å (${res.complex_pruned_ca}/${res.complex_aligned_ca})`,
+            ];
+            appendLog("ok", lines.join("\n"));
             return;
           }
 
@@ -2130,10 +2228,16 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
             return;
           }
 
-          case "select":
-            assertValidSelection(parsed.expr);
-            handleSelectExpr(parsed.name, parsed.expr);
+          case "select": {
+            // Same object routing as color/create: `select s, 5FJV and resi 10-40`, `5FJV/A`.
+            const { targetSid, innerExpr } = resolveTargetAndExpr(parsed.expr);
+            assertValidSelection(innerExpr);
+            if (targetSid && targetSid !== activeObjectRef.current?.session.session_id) {
+              setActiveSessionId(targetSid);
+            }
+            handleSelectExpr(parsed.name, innerExpr, targetSid);
             return;
+          }
 
           case "create":
           case "extract": {
@@ -2432,7 +2536,11 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
 
           case "match_chains": {
             const [mob, tgt] = resolvePairObjects(parsed.mobile, parsed.target);
-            await handleApplyChainMapping(mob.session.session_id, tgt.session.session_id);
+            await handleApplyChainMapping(
+              mob.session.session_id,
+              tgt.session.session_id,
+              parsed.objective || "rmsd"
+            );
             return;
           }
 
@@ -2625,11 +2733,17 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           }
 
           case "measure_rmsd": {
-            const [o1, o2] = resolvePairObjects(parsed.objA, parsed.objB);
-            const res = await editorRmsd(o1.session.session_id, o2.session.session_id);
+            const [r1, r2] = resolvePairObjectRefs(parsed.objA, parsed.objB);
+            const res = await editorRmsd(r1.sessionId, r2.sessionId, {
+              chain_a: r1.chain,
+              chain_b: r2.chain,
+              objective: "rmsd",
+            });
+            const label1 = r1.chain ? `${r1.name}/${r1.chain}` : r1.name;
+            const label2 = r2.chain ? `${r2.name}/${r2.chain}` : r2.name;
             appendLog(
               "ok",
-              `RMSD(${o1.session.name}, ${o2.session.name}): ${describeRmsd(res.rmsd, res.aligned_ca, res)}; chain pairs ${res.chain_pairs.join("; ")}`
+              `RMSD(${label1}, ${label2}): ${describeRmsd(res.rmsd, res.aligned_ca, res)}; chain pairs ${res.chain_pairs.join("; ")}`
             );
             return;
           }
@@ -3017,6 +3131,83 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
     []
   );
 
+  const seqObjects = useMemo(
+    () =>
+      objects.map((o) => ({
+        sessionId: o.session.session_id,
+        name: o.session.name,
+        baseColor: o.baseColor,
+        chainCount: o.session.chains.length,
+      })),
+    [objects]
+  );
+
+  const activeColorByChain = useMemo(
+    () =>
+      Boolean(
+        activeObject?.layers.some(
+          (l) =>
+            l.visible &&
+            l.selection.trim().toLowerCase() !== "hetatm" &&
+            l.selection.trim().toLowerCase() !== "water" &&
+            l.colorMethod === "chain"
+        )
+      ),
+    [activeObject]
+  );
+
+  const handleSelectSeqObject = useCallback((sid: string) => setActiveSessionId(sid), []);
+
+  const handleChangeSeqSelection = useCallback((resList: ResidueKey[]) => {
+    setSelections((prev) => ({
+      ...prev,
+      sele: { name: "sele", expr: "seq", residues: resList, visible: true },
+    }));
+  }, []);
+
+  const handleClearSeqSelection = useCallback(() => {
+    setSelections((prev) => ({
+      ...prev,
+      sele: { name: "sele", expr: "", residues: [], visible: true },
+    }));
+  }, []);
+
+  const handleSeqChainAction = useCallback(
+    (action: "rename" | "copy" | "hide" | "show", chainIds: string[]) => {
+      const obj = activeObjectRef.current;
+      if (!obj || chainIds.length === 0) return;
+      const name = obj.session.name;
+      if (action === "rename") {
+        setModal({
+          kind: "rename_chain",
+          sid: obj.session.session_id,
+          oldChain: chainIds[0],
+          newChain: "",
+        });
+        return;
+      }
+      const run = async () => {
+        for (const ch of chainIds) {
+          if (action === "copy") {
+            const copyName = freeObjectName(
+              `${name}_chain_${ch}`,
+              objectsRef.current.map((o) => o.session.name)
+            );
+            await execSingleRef.current(`create ${copyName}, ${name} and chain ${ch}`);
+          } else if (action === "hide") {
+            for (const rep of ["cartoon", "sticks", "spheres", "lines", "surface"]) {
+              await execSingleRef.current(`hide ${rep}, ${name} and chain ${ch}`);
+            }
+          } else if (action === "show") {
+            await execSingleRef.current(`show cartoon, ${name} and chain ${ch}`);
+          }
+        }
+      };
+      void run();
+    },
+    []
+  );
+
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-[#161210] text-[#f2eae4]">
       <MenuBar
@@ -3287,69 +3478,20 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         <SequenceStrip
           sequenceMode={sequenceMode}
           onChangeSequenceMode={setSequenceMode}
-          onChainAction={(action, chainIds) => {
-            const obj = activeObjectRef.current;
-            if (!obj || chainIds.length === 0) return;
-            const name = obj.session.name;
-            if (action === "rename") {
-              setModal({ kind: "rename_chain", sid: obj.session.session_id, oldChain: chainIds[0], newChain: "" });
-              return;
-            }
-            const run = async () => {
-              for (const ch of chainIds) {
-                if (action === "copy") {
-                  const copyName = freeObjectName(
-                    `${name}_chain_${ch}`,
-                    objectsRef.current.map((o) => o.session.name)
-                  );
-                  await execSingleRef.current(`create ${copyName}, ${name} and chain ${ch}`);
-                } else if (action === "hide") {
-                  for (const rep of ["cartoon", "sticks", "spheres", "lines", "surface"]) {
-                    await execSingleRef.current(`hide ${rep}, ${name} and chain ${ch}`);
-                  }
-                } else if (action === "show") {
-                  await execSingleRef.current(`show cartoon, ${name} and chain ${ch}`);
-                }
-              }
-            };
-            void run();
-          }}
+          onChainAction={handleSeqChainAction}
           objectName={activeObject?.session.name || ""}
           editable={Boolean(activeObject?.session.editable)}
           chains={activeObject?.session.chains || []}
-          objects={objects.map((o) => ({
-            sessionId: o.session.session_id,
-            name: o.session.name,
-            baseColor: o.baseColor,
-            chainCount: o.session.chains.length,
-          }))}
+          objects={seqObjects}
           activeSessionId={activeObject?.session.session_id || ""}
           paletteIndex={activeObject?.paletteIndex ?? 0}
-          colorByChain={Boolean(
-            activeObject?.layers.some(
-              (l) =>
-                l.visible &&
-                l.selection.trim().toLowerCase() !== "hetatm" &&
-                l.selection.trim().toLowerCase() !== "water" &&
-                l.colorMethod === "chain"
-            )
-          )}
-          onSelectObject={(sid) => setActiveSessionId(sid)}
+          colorByChain={activeColorByChain}
+          onSelectObject={handleSelectSeqObject}
           selectedResidues={activeSele}
-          onChangeSelection={(resList) =>
-            setSelections((prev) => ({
-              ...prev,
-              sele: { name: "sele", expr: "seq", residues: resList, visible: true },
-            }))
-          }
+          onChangeSelection={handleChangeSeqSelection}
           onDeleteSelected={handleDeleteSelected}
-          onCropSelected={() => handleCropSelected()}
-          onClearSelection={() =>
-            setSelections((prev) => ({
-              ...prev,
-              sele: { name: "sele", expr: "", residues: [], visible: true },
-            }))
-          }
+          onCropSelected={handleCropSelected}
+          onClearSelection={handleClearSeqSelection}
         />
       )}
 
@@ -3435,6 +3577,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
               const latest = recentSessions.find((r) => r.exists);
               if (latest) void handleOpenSessionPath(latest.path);
             }}
+            loadingMessage={loadingPairLabel}
           />
 
           {showConsole && (
@@ -3496,14 +3639,19 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           className="flex shrink-0 flex-col bg-[#161210] overflow-hidden"
         >
           <ObjectsPanel
-            height={objectsHeight}
+            // The pair summary card gets its own room so the object list keeps the user's height.
+            height={
+              superposeState.active
+                ? Math.max(objectsHeight, Math.min(objectsHeight + 128, Math.round(window.innerHeight * 0.55)))
+                : objectsHeight
+            }
             objects={objects}
             activeSessionId={activeObject?.session.session_id || ""}
             selections={selections}
             superposeState={superposeState}
             onMatchChains={() => {
               const [natSid, modSid] = superposeState.pairSids;
-              if (natSid && modSid) void handleApplyChainMapping(modSid, natSid);
+              if (natSid && modSid) void handleApplyChainMapping(modSid, natSid, "rmsd");
             }}
             onSaveCorrected={() => {
               const modSid = superposeState.pairSids[1];
@@ -3512,9 +3660,26 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
             onSuperposeModeChange={(mode) =>
               setSuperposeState((prev) => ({ ...prev, mode }))
             }
+            onSuperposeFrameChange={(frame) =>
+              setSuperposeState((prev) => ({ ...prev, frame }))
+            }
             onSuperposeChainIdxChange={(chainIdx) =>
               setSuperposeState((prev) => ({ ...prev, chainIdx }))
             }
+            onPairCommand={(kind) => {
+              const [natSid, modSid] = superposeState.pairSids;
+              const byId = (sid: string) => objectsRef.current.find((o) => o.session.session_id === sid)?.session.name;
+              const modName = byId(modSid);
+              const natName = byId(natSid);
+              if (!modName) {
+                appendLog("warn", "The superposed model is no longer loaded.");
+                return;
+              }
+              const cmd =
+                kind === "split_chains" ? `split_chains ${modName}` : natName ? `rms_chains ${modName}, ${natName}` : "";
+              if (!cmd) return;
+              void handleExecuteCommand(cmd);
+            }}
             onSelectActive={(sid) => setActiveSessionId(sid)}
             onToggleVisible={(sid) => {
               const tgt = objectsRef.current.find((o) => o.session.session_id === sid);

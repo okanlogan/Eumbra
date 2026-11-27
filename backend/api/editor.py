@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import io
 from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from ..core.editor import SESSIONS, EditorError, SessionNotFoundError
@@ -67,11 +66,21 @@ class SasaRequest(BaseModel):
 class RmsdRequest(BaseModel):
     sid_a: str
     sid_b: str
+    chain_a: str | None = None
+    chain_b: str | None = None
+    objective: Literal["rmsd", "tm"] = "rmsd"
+
+
+class RmsdChainsRequest(BaseModel):
+    sid_a: str
+    sid_b: str
+    objective: Literal["rmsd", "tm"] = "rmsd"
 
 
 class AlignRequest(BaseModel):
     mobile_sid: str
     target_sid: str
+    objective: Literal["rmsd", "tm"] = "rmsd"
 
 
 class SyncSessionItem(BaseModel):
@@ -147,7 +156,13 @@ def editor_sync_sessions(req: SyncSessionsRequest):
 @router.post("/rmsd")
 def editor_rmsd(req: RmsdRequest):
     try:
-        return SESSIONS.compute_rmsd(req.sid_a, req.sid_b)
+        return SESSIONS.compute_rmsd(
+            req.sid_a,
+            req.sid_b,
+            chain_a=req.chain_a,
+            chain_b=req.chain_b,
+            objective=req.objective,
+        )
     except Exception as exc:
         raise _handle_err(exc) from exc
 
@@ -155,7 +170,21 @@ def editor_rmsd(req: RmsdRequest):
 @router.post("/rms-cur")
 def editor_rms_cur(req: RmsdRequest):
     try:
-        return SESSIONS.compute_rms_cur(req.sid_a, req.sid_b)
+        return SESSIONS.compute_rms_cur(
+            req.sid_a,
+            req.sid_b,
+            chain_a=req.chain_a,
+            chain_b=req.chain_b,
+            objective=req.objective,
+        )
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
+@router.post("/rmsd-chains")
+def editor_rmsd_chains(req: RmsdChainsRequest):
+    try:
+        return SESSIONS.compute_rmsd_chains(req.sid_a, req.sid_b, objective=req.objective)
     except Exception as exc:
         raise _handle_err(exc) from exc
 
@@ -163,7 +192,7 @@ def editor_rms_cur(req: RmsdRequest):
 @router.post("/align")
 def editor_align(req: AlignRequest):
     try:
-        return SESSIONS.align_session(req.mobile_sid, req.target_sid)
+        return SESSIONS.align_session(req.mobile_sid, req.target_sid, objective=req.objective)
     except Exception as exc:
         raise _handle_err(exc) from exc
 
@@ -171,13 +200,14 @@ def editor_align(req: AlignRequest):
 class ApplyMappingRequest(BaseModel):
     mobile_sid: str
     target_sid: str
+    objective: Literal["rmsd", "tm"] = "rmsd"
 
 
 @router.post("/apply-chain-mapping")
 def editor_apply_chain_mapping(req: ApplyMappingRequest):
     """Relabel the mobile's chain IDs to its optimal partners in the target (undoable)."""
     try:
-        return SESSIONS.apply_chain_mapping(req.mobile_sid, req.target_sid)
+        return SESSIONS.apply_chain_mapping(req.mobile_sid, req.target_sid, objective=req.objective)
     except Exception as exc:
         raise _handle_err(exc) from exc
 
@@ -270,8 +300,10 @@ def editor_download(sid: str, format: Literal["pdb", "cif"] | None = Query(defau
         raw, fmt, _ = SESSIONS.export_bytes(sid, fmt=format)
         filename = f"{sess['name']}.{fmt}"
         media = "chemical/x-cif" if fmt == "cif" else "chemical/x-pdb"
-        return StreamingResponse(
-            io.BytesIO(raw),
+        # One body, not StreamingResponse(BytesIO): that iterates the buffer line by line (one ASGI
+        # send per PDB/mmCIF record, ~0.5 s for a 1,200-atom structure).
+        return Response(
+            content=raw,
             media_type=media,
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )

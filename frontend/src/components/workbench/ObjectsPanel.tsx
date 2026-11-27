@@ -7,26 +7,25 @@ import type {
   RepMethod,
   WorkbenchObject,
 } from "../../types/api";
+import type { SuperposeViewState } from "../../lib/pairMetrics";
 import Dropdown, { type DropdownItem } from "./Dropdown";
+import PairSummaryCard, { type PairCommandKind } from "./PairSummaryCard";
 
 interface ObjectsPanelProps {
   height: number;
   objects: WorkbenchObject[];
   activeSessionId: string;
   selections: Record<string, NamedSelection>;
-  superposeState: {
-    active: boolean;
-    mode: "complex" | "chain";
-    chains: Array<{ model_chain: string; native_chain: string; tm_score: number | null }>;
-    chainIdx: number;
-    info: string;
-  };
+  superposeState: SuperposeViewState;
   onSuperposeModeChange: (mode: "complex" | "chain") => void;
+  onSuperposeFrameChange?: (frame: "tm" | "rmsd") => void;
   /** Relabel the superposed model's chain IDs to the optimal native mapping (undoable). */
   onMatchChains?: () => void;
   /** Save the (corrected) model as <name>_corrected.pdb. */
   onSaveCorrected?: () => void;
   onSuperposeChainIdxChange: (idx: number) => void;
+  /** Run a console command for the loaded pair (split_chains, rms_chains...). */
+  onPairCommand?: (kind: PairCommandKind) => void;
   onSelectActive: (sid: string) => void;
   onToggleVisible: (sid: string) => void;
   onAction: (
@@ -62,7 +61,9 @@ export default function ObjectsPanel({
   onMatchChains,
   onSaveCorrected,
   onSuperposeModeChange,
+  onSuperposeFrameChange,
   onSuperposeChainIdxChange,
+  onPairCommand,
   onSelectActive,
   onToggleVisible,
   onAction,
@@ -94,74 +95,15 @@ export default function ObjectsPanel({
       </div>
 
       {superposeState.active && (
-        <div className="border-b border-[#362b24] bg-[#120e0c] px-2.5 py-2 space-y-1.5 text-[11px]">
-          <div className="text-[10px] font-semibold text-[#d9a06c] truncate" title={superposeState.info}>
-            Superposition: {superposeState.info}
-          </div>
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => onSuperposeModeChange("complex")}
-              className={`flex-1 border px-1.5 py-0.5 text-[10px] font-medium ${
-                superposeState.mode === "complex"
-                  ? "border-[#c68b59] bg-[#8c5a32] text-[#f2eae4]"
-                  : "border-[#362b24] bg-[#201a16] text-[#b0a195]"
-              }`}
-            >
-              Complex
-            </button>
-            <button
-              type="button"
-              onClick={() => onSuperposeModeChange("chain")}
-              className={`flex-1 border px-1.5 py-0.5 text-[10px] font-medium ${
-                superposeState.mode === "chain"
-                  ? "border-[#c68b59] bg-[#8c5a32] text-[#f2eae4]"
-                  : "border-[#362b24] bg-[#201a16] text-[#b0a195]"
-              }`}
-            >
-              Single-Chain
-            </button>
-          </div>
-          {(onMatchChains || onSaveCorrected) && (
-            <div className="flex items-center gap-1">
-              {onMatchChains && (
-                <button
-                  type="button"
-                  data-testid="superpose-match-chains"
-                  onClick={onMatchChains}
-                  title="Relabel the model's chain IDs to the optimal native mapping in one atomic, undoable step (swaps like A<->B need no temporary IDs; coordinates unchanged)"
-                  className="flex-1 border border-[#362b24] bg-[#201a16] px-1.5 py-0.5 text-[10px] font-medium text-[#f2eae4] hover:border-[#c68b59]"
-                >
-                  Apply Chain Mapping
-                </button>
-              )}
-              {onSaveCorrected && (
-                <button
-                  type="button"
-                  data-testid="superpose-save-corrected"
-                  onClick={onSaveCorrected}
-                  title="Save the model as <name>_corrected.pdb"
-                  className="flex-1 border border-[#362b24] bg-[#201a16] px-1.5 py-0.5 text-[10px] font-medium text-[#f2eae4] hover:border-[#c68b59]"
-                >
-                  Save Corrected…
-                </button>
-              )}
-            </div>
-          )}
-          {superposeState.mode === "chain" && superposeState.chains.length > 0 && (
-            <select
-              value={superposeState.chainIdx}
-              onChange={(e) => onSuperposeChainIdxChange(Number(e.target.value))}
-              className="w-full border border-[#362b24] bg-[#0e0b0a] px-1.5 py-1 text-[11px] text-[#f2eae4] focus:border-[#c68b59] focus:outline-none"
-            >
-              {superposeState.chains.map((cp, idx) => (
-                <option key={`${cp.model_chain}-${cp.native_chain}`} value={idx}>
-                  {cp.model_chain} → {cp.native_chain} (TM={cp.tm_score?.toFixed(3) ?? "—"})
-                </option>
-              ))}
-            </select>
-          )}
-        </div>
+        <PairSummaryCard
+          state={superposeState}
+          onModeChange={onSuperposeModeChange}
+          onFrameChange={onSuperposeFrameChange}
+          onChainIdxChange={onSuperposeChainIdxChange}
+          onMatchChains={onMatchChains}
+          onSaveCorrected={onSaveCorrected}
+          onPairCommand={onPairCommand}
+        />
       )}
 
       <div className="flex-1 overflow-y-auto divide-y divide-[#29201b]">
@@ -294,7 +236,7 @@ export default function ObjectsPanel({
               data-testid="object-row"
               data-object-name={s.name}
               onClick={() => onSelectActive(s.session_id)}
-              className={`cursor-pointer px-2 py-1.5 text-[11px] transition-colors ${
+              className={`cursor-pointer px-2 py-1 text-[11px] transition-colors ${
                 isActive
                   ? "bg-[#2b231e] border-l-[3px] border-l-[#c68b59] ring-1 ring-inset ring-[#c68b59]/25"
                   : "border-l-[3px] border-l-transparent hover:bg-[#201a16]"
@@ -349,7 +291,7 @@ export default function ObjectsPanel({
                   <Dropdown title="Color" trigger="C" items={colorItems} align="right" triggerClassName={pillCls} />
                 </div>
               </div>
-              <div className="mt-0.5 pl-5 text-[10px] text-[#b0a195]">
+              <div className="pl-5 text-[10px] leading-tight text-[#7c6d62]">
                 {s.editable
                   ? `${s.chains.length} ch • ${s.counts.residues} res • ${s.counts.atoms} atoms`
                   : `${s.format.toUpperCase()} view-only structure`}

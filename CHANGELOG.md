@@ -5,6 +5,29 @@ All notable changes to **Eumbra** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-11-27
+
+### Added
+- **Decoupled TM vs. RMSD engines:** USalign is solely responsible for Complex/Per-Chain TM and the TM chain mapping; Complex, pruned and per-chain RMSD come from the float64 RMSD-optimal `compute_optimal_rmsd`. When the two chain mappings diverge (e.g. `2F0A`), Batch shows both and Fovea 3D offers an instant, cached `TM / RMSD` frame toggle.
+- **`PairSummaryCard`:** compact Fovea 3D pair summary with TM-score, RMSD (with pruned value) and Per-Chain RMSD side by side, a `Complex | Chain` toggle, and an `Actions ▾` menu (Apply Chain Mapping, Save Corrected PDB, Switch Frame, Per-Chain RMSD Report, Split Model Chains). The console load log always reports both TM and RMSD.
+- **Pinned `ExpandedPairDetail` in Batch Analysis:** one metrics header, one per-chain table (TM and RMSD maps side by side when they diverge) and the topology schematic, pinned to the visible width so nothing is clipped.
+- **Console scripting:** multi-line paste runs statements sequentially, and `;` batches commands on one line (quote-aware, `#hex` colors and `#` comments handled).
+- **RMSD commands:** `rms_chains` and `per_chain_rms` reports, plus chain-scoped `rms` / `rms_cur` (`<obj>/<chain>` or `<obj> and chain <X>`).
+- **Export columns:** `RMSD_Chain_Mapping` and `Complex_Pruned_RMSD`.
+- **Stress & concurrency suite:** 13 new tests in `backend/tests/test_app_stress.py` (30k–50k-atom 8/12-mers, viewer-cache LRU storms, undo/redo storms, hostile inputs, concurrent API traffic).
+
+### Changed
+- **~10× faster Batch → Fovea 3D `View`:** `ViewerPairCache` keeps pre-parsed structures and both transforms, and `open_sessions` returns ready editor sessions in a single round trip.
+- **Sparse 5-state secondary structure:** `compute_secondary_structure_5state` uses a cKDTree-backed sparse H-bond set instead of n×n matrices — 6–8× faster with linear memory and identical assignments.
+- **~45× faster structure / ZIP downloads:** single-body responses replace line-by-line `StreamingResponse` streaming.
+- `SequenceStrip` is virtualized beyond 200 residues, and the native object is reused during `TM ↔ RMSD` frame switches instead of being re-parsed.
+
+### Fixed
+- Backend editor sessions leaked on repeated or cancelled `View` clicks; replaced pair sessions are now deleted.
+- Concurrent `.eumbra` saves to the same path no longer fail with a Windows `PermissionError` (locked, unique-temp atomic writes with retry).
+- Saving a `.eumbra` session to a directory path returns a clear `400` instead of crashing.
+- `select <name>, <obj> and …` now routes to the named object, consistent with `color` and `create`.
+
 ## [0.3.1] - 2026-11-26
 
 ### Added

@@ -9,7 +9,7 @@ import zipfile
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
 from ..core.export import export_csv, export_xlsx
@@ -131,9 +131,8 @@ def export_charts_bundle(req: ExportChartsBundleRequest):
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for safe_name, raw_bytes in decoded:
             zf.writestr(safe_name, raw_bytes)
-    buf.seek(0)
-    return StreamingResponse(
-        buf,
+    return Response(
+        content=buf.getvalue(),
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="{safe_zip}"'},
     )

@@ -17,6 +17,7 @@ from ..config import get_jobs_dir
 from .chain_relabel import CHAIN_ID_RE, ChainRelabelError, describe_mapping, relabel_chains_atomic
 from .superpose import (
     apply_transform,
+    compute_optimal_rmsd,
     iterative_pruned_fit,
     kabsch,
     optimal_chain_mapping,
@@ -315,9 +316,62 @@ class EditorSessionStore:
         target.write_bytes(raw_bytes)
         return self.open_path(target)
 
+    def open_structure(
+        self,
+        name: str,
+        st_src: gemmi.Structure,
+        *,
+        source_path: str = "",
+        warnings: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Register an already-parsed gemmi.Structure in memory without disk I/O."""
+        stem = safe_block_name(name)
+        sid = uuid.uuid4().hex[:12]
+        st = st_src.clone()
+        if len(st) > 1:
+            del st[1:]
+        st.name = stem
+        st.setup_entities()
+        sess = EditorSession(
+            session_id=sid,
+            name=stem,
+            editable=True,
+            source_path=source_path,
+            structure=st,
+            warnings=list(warnings or []),
+        )
+        with self._lock:
+            self._sessions[sid] = sess
+            return self._serialize(sess)
+
     def open_text(self, name: str, data: str, fmt: str = "pdb") -> dict[str, Any]:
         clean_fmt = fmt.strip().lstrip(".").lower() or "pdb"
         safe_name = safe_block_name(name)
+        if clean_fmt in {"pdb", "ent", "cif", "mmcif"}:
+            try:
+                if clean_fmt in {"cif", "mmcif"} or data.lstrip().startswith("data_"):
+                    doc = gemmi.cif.read_string(data)
+                    block = next(
+                        (
+                            blk
+                            for blk in doc
+                            if blk.find_loop("_atom_site.id") or blk.find_loop("_atom_site.Cartn_x")
+                        ),
+                        doc[0] if len(doc) > 0 else None,
+                    )
+                    if block is None:
+                        raise StructureError(f"Empty mmCIF payload for '{safe_name}'")
+                    st = gemmi.make_structure_from_block(block)
+                else:
+                    st = gemmi.read_pdb_string(data)
+            except StructureError:
+                raise
+            except Exception as exc:
+                raise StructureError(f"Failed to parse structure '{safe_name}': {exc}") from exc
+            if len(st) == 0 or sum(len(r) for ch in st[0] for r in ch) == 0:
+                raise StructureError(f"Structure '{safe_name}' contains no atoms")
+            return self.open_structure(safe_name, st)
+
         up_dir = get_jobs_dir() / "_editor_uploads" / uuid.uuid4().hex[:12]
         up_dir.mkdir(parents=True, exist_ok=True)
         target = up_dir / f"{safe_name}.{clean_fmt}"
@@ -940,6 +994,24 @@ class EditorSessionStore:
                 "interface": round(interface_sasa, 2),
             }
 
+    @staticmethod
+    def _filter_to_single_chain(st: gemmi.Structure, wanted: str, label: str) -> str:
+        if len(st) == 0:
+            raise EditorError(f"Structure '{label}' contains no models")
+        model = st[0]
+        names = [ch.name for ch in model]
+        actual = next((c for c in names if c == wanted), None)
+        if actual is None:
+            actual = next((c for c in names if c.lower() == wanted.lower()), None)
+        if actual is None:
+            raise EditorError(
+                f"Chain '{wanted}' not found in '{label}' (available: {', '.join(names) or 'none'})"
+            )
+        for idx in range(len(model) - 1, -1, -1):
+            if model[idx].name != actual:
+                del model[idx]
+        return actual
+
     def _pair_aligned_cas(
         self,
         st_a_src: gemmi.Structure,
@@ -947,6 +1019,11 @@ class EditorSessionStore:
         error_verb: str,
         *,
         fit: bool = True,
+        chain_a: str | None = None,
+        chain_b: str | None = None,
+        objective: Literal["rmsd", "tm"] = "rmsd",
+        label_a: str = "A",
+        label_b: str = "B",
     ) -> tuple[list[Any], list[Any], list[tuple[str, str]], tuple[np.ndarray, np.ndarray]]:
         """Prepare protein-only copies, find the optimal chain mapping, and return paired CA atoms.
 
@@ -962,6 +1039,11 @@ class EditorSessionStore:
         for s in (st_a, st_b):
             if len(s) > 1:
                 del s[1:]
+        if chain_a:
+            self._filter_to_single_chain(st_a, chain_a, label_a)
+        if chain_b:
+            self._filter_to_single_chain(st_b, chain_b, label_b)
+        for s in (st_a, st_b):
             s.setup_entities()
             s.remove_hydrogens()
             s.remove_ligands_and_waters()
@@ -991,7 +1073,7 @@ class EditorSessionStore:
         bio_b = to_biopython(st_b, "B")[0]
         try:
             mapping = optimal_chain_mapping(
-                {c.id: c for c in bio_a}, {c.id: c for c in bio_b}, fit=fit
+                {c.id: c for c in bio_a}, {c.id: c for c in bio_b}, fit=fit, objective=objective
             )
         except ValueError as exc:
             raise EditorError(f"No chain pairs available for {error_verb}: {exc}") from exc
@@ -1002,13 +1084,30 @@ class EditorSessionStore:
             raise EditorError(f"Insufficient aligned C-alpha atoms ({len(all_ca_a)}) for {error_verb}")
         return all_ca_a, all_ca_b, mapping.pairs, (shift_a, shift_b)
 
-    def compute_rmsd(self, sid_a: str, sid_b: str) -> dict[str, Any]:
+    def compute_rmsd(
+        self,
+        sid_a: str,
+        sid_b: str,
+        *,
+        chain_a: str | None = None,
+        chain_b: str | None = None,
+        objective: Literal["rmsd", "tm"] = "rmsd",
+    ) -> dict[str, Any]:
         with self._lock:
             sa = self._get(sid_a)
             sb = self._get(sid_b)
             st_a_full = self._require_editable(sa)
             st_b_full = self._require_editable(sb)
-            all_ca_a, all_ca_b, pairs, _shift = self._pair_aligned_cas(st_a_full, st_b_full, "RMSD")
+            all_ca_a, all_ca_b, pairs, _shift = self._pair_aligned_cas(
+                st_a_full,
+                st_b_full,
+                "RMSD",
+                chain_a=chain_a,
+                chain_b=chain_b,
+                objective=objective,
+                label_a=sa.name,
+                label_b=sb.name,
+            )
             P = _ca_xyz(all_ca_a)
             Q = _ca_xyz(all_ca_b)
             R, t = kabsch(P, Q)
@@ -1018,10 +1117,19 @@ class EditorSessionStore:
                 "rmsd": round(rmsd(apply_transform(P, R, t), Q), 4),
                 "aligned_ca": len(all_ca_a),
                 "chain_pairs": [f"{a}->{b}" for a, b in pairs],
+                "objective": objective,
                 **_pruned_info(pruned),
             }
 
-    def compute_rms_cur(self, sid_a: str, sid_b: str) -> dict[str, Any]:
+    def compute_rms_cur(
+        self,
+        sid_a: str,
+        sid_b: str,
+        *,
+        chain_a: str | None = None,
+        chain_b: str | None = None,
+        objective: Literal["rmsd", "tm"] = "rmsd",
+    ) -> dict[str, Any]:
         """Compute current (unaligned / in-place) C-alpha RMSD without superposition."""
         with self._lock:
             sa = self._get(sid_a)
@@ -1029,7 +1137,15 @@ class EditorSessionStore:
             st_a_full = self._require_editable(sa)
             st_b_full = self._require_editable(sb)
             all_ca_a, all_ca_b, pairs, _shift = self._pair_aligned_cas(
-                st_a_full, st_b_full, "current RMSD", fit=False
+                st_a_full,
+                st_b_full,
+                "current RMSD",
+                fit=False,
+                chain_a=chain_a,
+                chain_b=chain_b,
+                objective=objective,
+                label_a=sa.name,
+                label_b=sb.name,
             )
             coords_a = np.asarray([a.get_coord() for a in all_ca_a], dtype=np.float64)
             coords_b = np.asarray([b.get_coord() for b in all_ca_b], dtype=np.float64)
@@ -1039,9 +1155,59 @@ class EditorSessionStore:
                 "rmsd": round(rmsd_val, 4),
                 "aligned_ca": len(all_ca_a),
                 "chain_pairs": [f"{a}->{b}" for a, b in pairs],
+                "objective": objective,
             }
 
-    def align_session(self, mobile_sid: str, target_sid: str) -> dict[str, Any]:
+    def compute_rmsd_chains(
+        self,
+        sid_a: str,
+        sid_b: str,
+        *,
+        objective: Literal["rmsd", "tm"] = "rmsd",
+    ) -> dict[str, Any]:
+        """Compute Complex + independent per-chain Full & PyMOL-pruned RMSD in one call."""
+        with self._lock:
+            sa = self._get(sid_a)
+            sb = self._get(sid_b)
+            st_a_full = self._require_editable(sa)
+            st_b_full = self._require_editable(sb)
+            try:
+                rep = compute_optimal_rmsd(st_a_full, st_b_full, fit=True, objective=objective)
+            except ValueError as exc:
+                raise EditorError(str(exc)) from exc
+            mean_full = float(np.mean([c.rmsd for c in rep.per_chain])) if rep.per_chain else 0.0
+            mean_pruned = float(np.mean([c.pruned_rmsd for c in rep.per_chain])) if rep.per_chain else 0.0
+            return {
+                "objective": objective,
+                "complex_rmsd": round(rep.complex_rmsd, 4),
+                "complex_aligned_ca": rep.aligned_ca,
+                "complex_pruned_rmsd": round(rep.pruned_rmsd, 4),
+                "complex_pruned_ca": rep.pruned_ca,
+                "complex_pruned_cycles": rep.pruned_cycles,
+                "mean_rmsd": round(mean_full, 4),
+                "mean_pruned_rmsd": round(mean_pruned, 4),
+                "chain_pairs": [f"{c.model_chain}->{c.native_chain}" for c in rep.per_chain],
+                "chains": [
+                    {
+                        "model_chain": c.model_chain,
+                        "native_chain": c.native_chain,
+                        "rmsd": round(c.rmsd, 4),
+                        "aligned_ca": c.aligned_ca,
+                        "pruned_rmsd": round(c.pruned_rmsd, 4),
+                        "pruned_ca": c.pruned_ca,
+                        "pruned_cycles": c.pruned_cycles,
+                    }
+                    for c in rep.per_chain
+                ],
+            }
+
+    def align_session(
+        self,
+        mobile_sid: str,
+        target_sid: str,
+        *,
+        objective: Literal["rmsd", "tm"] = "rmsd",
+    ) -> dict[str, Any]:
         """Align mobile structure onto target via BLOSUM62+Kabsch CA superposition with undo."""
         with self._lock:
             if mobile_sid == target_sid:
@@ -1052,7 +1218,7 @@ class EditorSessionStore:
             st_tgt_full = self._require_editable(tgt)
 
             all_ca_mob, all_ca_tgt, pairs, (s_mob, s_tgt) = self._pair_aligned_cas(
-                st_mob_full, st_tgt_full, "alignment"
+                st_mob_full, st_tgt_full, "alignment", objective=objective
             )
             P = _ca_xyz(all_ca_mob)
             Q = _ca_xyz(all_ca_tgt)
@@ -1080,9 +1246,16 @@ class EditorSessionStore:
                 **_pruned_info(pruned),
                 "aligned_ca_count": len(all_ca_mob),
                 "chain_pairs": [f"{m}->{t}" for m, t in pairs],
+                "objective": objective,
             }
 
-    def apply_chain_mapping(self, mobile_sid: str, target_sid: str) -> dict[str, Any]:
+    def apply_chain_mapping(
+        self,
+        mobile_sid: str,
+        target_sid: str,
+        *,
+        objective: Literal["rmsd", "tm"] = "rmsd",
+    ) -> dict[str, Any]:
         """Relabel the mobile's chain IDs to its optimal partners in the target (undoable, atomic).
 
         Coordinates are unchanged; only chain IDs move, so a naive chain-ID-by-chain-ID comparison
@@ -1095,11 +1268,20 @@ class EditorSessionStore:
             tgt = self._get(target_sid)
             st_mob = self._require_editable(mob)
             st_tgt = self._require_editable(tgt)
-            _a, _b, pairs, _shift = self._pair_aligned_cas(st_mob, st_tgt, "chain mapping")
+            _a, _b, pairs, _shift = self._pair_aligned_cas(
+                st_mob, st_tgt, "chain mapping", objective=objective
+            )
             mapping = {m: n for m, n in pairs}
         if all(m == n for m, n in mapping.items()):
             summary = self.get_summary(mobile_sid)
-            return {"mobile": summary, "mapping": mapping, "changed": False, "description": "already matches", "displaced": {}}
+            return {
+                "mobile": summary,
+                "mapping": mapping,
+                "changed": False,
+                "description": "already matches",
+                "displaced": {},
+                "objective": objective,
+            }
         res = self.apply_op(mobile_sid, "relabel_chains", mapping=mapping)
         info = res.pop("op_info", {})
         return {
@@ -1108,6 +1290,7 @@ class EditorSessionStore:
             "changed": True,
             "description": info.get("description", ""),
             "displaced": info.get("displaced", {}),
+            "objective": objective,
         }
 
     def _serialize(self, sess: EditorSession) -> dict[str, Any]:

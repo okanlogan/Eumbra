@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import threading
+import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +21,31 @@ from ..core.session_file import (
 )
 
 router = APIRouter(prefix="/sessions", tags=["sessions"])
+
+# Serializes .eumbra writes/reads in this process: concurrent saves to one path used to share a
+# single "<name>.eumbra.tmp" and, on Windows, os.replace fails while another request reads the target.
+_SESSION_IO_LOCK = threading.RLock()
+
+
+def _atomic_write(out_path: Path, raw_bytes: bytes) -> None:
+    tmp_path = out_path.with_name(f"{out_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp_path.write_bytes(raw_bytes)
+        for attempt in range(20):
+            try:
+                os.replace(tmp_path, out_path)
+                return
+            except PermissionError:
+                # Another process (e.g. antivirus / indexer) briefly holds the target open.
+                if attempt == 19:
+                    raise
+                time.sleep(0.05)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 class SaveSessionRequest(BaseModel):
@@ -56,10 +85,14 @@ def save_workbench_session(req: SaveSessionRequest):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     out_path = _normalize_session_path(req.path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_suffix(".eumbra.tmp")
-    tmp_path.write_bytes(raw_bytes)
-    tmp_path.replace(out_path)
+    if out_path.exists() and out_path.is_dir():
+        raise HTTPException(status_code=400, detail=f"Session path is a directory: {out_path}")
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with _SESSION_IO_LOCK:
+            _atomic_write(out_path, raw_bytes)
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"Cannot write session file: {exc}") from exc
     recent = record_recent_session(out_path)
     return {
         "status": "ok",
@@ -88,7 +121,8 @@ def open_workbench_session(req: OpenSessionRequest):
     if not raw_p.exists() or not raw_p.is_file():
         raise HTTPException(status_code=404, detail=f"Session file not found: {req.path}")
     try:
-        raw_bytes = raw_p.read_bytes()
+        with _SESSION_IO_LOCK:
+            raw_bytes = raw_p.read_bytes()
         restored = stage_and_restore_session(raw_bytes, SESSIONS)
     except SessionFileError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

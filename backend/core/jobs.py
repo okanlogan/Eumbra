@@ -30,6 +30,36 @@ class ChainResult:
     # `rmsd` above is over ALL sequence-equivalent C-alpha pairs after an independent Kabsch fit).
     tm_aligned_len: int = 0
     tm_core_rmsd: float | None = None
+    pruned_rmsd: float | None = None
+    pruned_ca: int = 0
+
+
+@dataclass
+class ChainRMSDResult:
+    """Per-chain RMSD metrics under the dedicated RMSD-optimal chain mapping."""
+
+    model_chain: str
+    native_chain: str
+    rmsd: float | None = None
+    pruned_rmsd: float | None = None
+    pruned_ca: int = 0
+    aligned_ca: int = 0
+
+
+@dataclass
+class ViewerPairCache:
+    """Cached superposition transforms and structures for instant Batch -> Fovea 3D loading."""
+
+    complex_tm_transform: tuple[Any, Any] | None = None
+    complex_rmsd_transform: tuple[Any, Any] | None = None
+    chain_transforms: dict[tuple[str, str], tuple[Any, Any]] = field(default_factory=dict)
+    native_structure: Any | None = None
+    model_structure: Any | None = None
+    native_warnings: list[str] = field(default_factory=list)
+    model_warnings: list[str] = field(default_factory=list)
+    superposed_payloads: dict[tuple[str, str, str | None, str | None], dict[str, Any]] = field(
+        default_factory=dict
+    )
 
 
 @dataclass
@@ -51,9 +81,12 @@ class PairResult:
     per_chain_tm_list: str = ""
 
     complex_rmsd: float | None = None
+    complex_pruned_rmsd: float | None = None
+    complex_pruned_ca: int = 0
+    complex_aligned_ca: int = 0
     per_chain_rmsd_mean: float | None = None
     per_chain_rmsd_list: str = ""
-    rmsd_engine: str = "biopython"
+    rmsd_engine: str = "eumbra_kabsch_f64"
 
     native_complex_sasa: float | None = None
     model_complex_sasa: float | None = None
@@ -65,7 +98,11 @@ class PairResult:
     sasa_engine: str = "biopython"
 
     chain_mapping: str = ""
+    tm_chain_mapping: str = ""
+    rmsd_chain_mapping: str = ""
+    mappings_diverge: bool = False
     chains: list[ChainResult] = field(default_factory=list)
+    rmsd_chains: list[ChainRMSDResult] = field(default_factory=list)
     # 2D chain-centroid schematic (core/topology.py): status, swaps, native/model projected centroids
     topology: dict[str, Any] | None = None
     elapsed_sec: float = 0.0
@@ -112,11 +149,16 @@ class BatchJob:
 PairAnalyzerFn = Callable[[StructurePair, Path, AppConfig], PairResult]
 
 
+MAX_VIEWER_STRUCT_CACHE = 24
+
+
 class JobManager:
     """In-memory registry and executor for batch analysis jobs."""
 
     def __init__(self) -> None:
         self._jobs: dict[str, BatchJob] = {}
+        self._viewer_cache: dict[tuple[str, str], ViewerPairCache] = {}
+        self._viewer_struct_lru: list[tuple[str, str]] = []
         self._lock = threading.RLock()
 
     def create_work_dir(self, job_id: str | None = None) -> tuple[str, Path]:
@@ -137,6 +179,32 @@ class JobManager:
             if r.pair_id == pair_id:
                 return r
         return None
+
+    def set_viewer_cache(self, job_id: str, pair_id: str, cache: ViewerPairCache) -> None:
+        key = (job_id, pair_id)
+        with self._lock:
+            self._viewer_cache[key] = cache
+            if key in self._viewer_struct_lru:
+                self._viewer_struct_lru.remove(key)
+            if cache.native_structure is not None or cache.model_structure is not None:
+                self._viewer_struct_lru.append(key)
+                while len(self._viewer_struct_lru) > MAX_VIEWER_STRUCT_CACHE:
+                    old_key = self._viewer_struct_lru.pop(0)
+                    old = self._viewer_cache.get(old_key)
+                    if old is not None:
+                        old.native_structure = None
+                        old.model_structure = None
+                        old.superposed_payloads.clear()
+
+    def get_viewer_cache(self, job_id: str, pair_id: str) -> ViewerPairCache | None:
+        key = (job_id, pair_id)
+        with self._lock:
+            cache = self._viewer_cache.get(key)
+            if cache is not None and (cache.native_structure is not None or cache.model_structure is not None):
+                if key in self._viewer_struct_lru:
+                    self._viewer_struct_lru.remove(key)
+                self._viewer_struct_lru.append(key)
+            return cache
 
     def submit_batch(
         self,
@@ -200,6 +268,10 @@ class JobManager:
                 for fut in as_completed(future_to_idx):
                     idx, pair = future_to_idx[fut]
                     res = fut.result()
+                    vc = getattr(res, "_viewer_cache", None)
+                    if isinstance(vc, ViewerPairCache):
+                        self.set_viewer_cache(job.job_id, res.pair_id, vc)
+                        delattr(res, "_viewer_cache")
                     with self._lock:
                         ordered_results[idx] = res
                         job.completed += 1

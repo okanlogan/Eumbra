@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ChevronDown, Terminal, Trash2 } from "lucide-react";
 import { completeConsoleInput } from "../../lib/autocomplete";
+import { splitConsoleScriptLines } from "../../lib/commands";
 
 export interface ConsoleEntry {
   id: number;
@@ -17,7 +18,7 @@ interface CommandConsoleProps {
   commandHistory?: string[];
   onCommandHistoryChange?: (items: string[]) => void;
   onHint: (text: string) => void;
-  onExecute: (cmdLine: string) => void;
+  onExecute: (cmdLine: string) => void | Promise<void>;
   onClear: () => void;
   onCollapse: () => void;
 }
@@ -41,6 +42,7 @@ export default function CommandConsole({
   const [histIdx, setHistIdx] = useState(-1);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const execQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -48,19 +50,49 @@ export default function CommandConsole({
     }
   }, [logs]);
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const val = input.trim();
-    if (!val) return;
-    const nextHist = [val, ...cmdHistory.slice(0, 49)];
+  const pushHistory = (entries: string[]) => {
+    if (entries.length === 0) return;
+    const nextHist = [...[...entries].reverse(), ...cmdHistory].slice(0, 50);
     if (onCommandHistoryChange) {
       onCommandHistoryChange(nextHist);
     } else {
       setLocalHistory(nextHist);
     }
+  };
+
+  const enqueueCommands = (cmds: string[]) => {
+    if (cmds.length === 0) return;
+    execQueueRef.current = execQueueRef.current.then(async () => {
+      for (const cmd of cmds) {
+        await onExecute(cmd);
+      }
+    });
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const val = input.trim();
+    if (!val) return;
+    pushHistory([val]);
     setHistIdx(-1);
     setInput("");
-    onExecute(val);
+    enqueueCommands([val]);
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    const pasted = e.clipboardData?.getData("text") ?? "";
+    if (!/[\r\n]/.test(pasted)) return;
+    e.preventDefault();
+    const el = e.currentTarget;
+    const start = el.selectionStart ?? input.length;
+    const end = el.selectionEnd ?? input.length;
+    const combined = input.slice(0, start) + pasted + input.slice(end);
+    const cmds = splitConsoleScriptLines(combined);
+    setHistIdx(-1);
+    setInput("");
+    if (cmds.length === 0) return;
+    pushHistory(cmds);
+    enqueueCommands(cmds);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -155,7 +187,8 @@ export default function CommandConsole({
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder="fetch 4L0P | preset secstruct | turn y, 45 | ramachandran | run script.py | Tab to autocomplete"
+          onPaste={handlePaste}
+          placeholder="fetch 4L0P | preset secstruct | rms_chains | multi-line paste | Tab to autocomplete"
           className="flex-1 bg-transparent py-1 text-[11px] text-[#f2eae4] placeholder:text-[#7c6d62] focus:outline-none"
         />
       </form>

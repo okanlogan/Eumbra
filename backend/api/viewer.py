@@ -10,7 +10,8 @@ from pydantic import BaseModel
 
 from ..config import get_jobs_dir, load_config
 from ..core.chain_relabel import ChainRelabelError, describe_mapping, relabel_chains_atomic
-from ..core.jobs import JOB_MANAGER
+from ..core.editor import SESSIONS
+from ..core.jobs import JOB_MANAGER, ViewerPairCache
 from ..core.structure_io import (
     prepare_mmcif,
     pdb_text_is_lossless,
@@ -20,7 +21,8 @@ from ..core.structure_io import (
     read_raw_text,
     strip_gz_suffix,
 )
-from ..engines.usalign import USALIGN_ENGINE
+from ..core.superpose import compute_optimal_rmsd
+from ..engines.usalign import USALIGN_ENGINE, apply_transform_to_structure, serialize_for_viewer
 
 router = APIRouter(prefix="/viewer", tags=["viewer"])
 
@@ -29,8 +31,10 @@ class SuperposeRequest(BaseModel):
     job_id: str
     pair_id: str
     mode: Literal["complex", "chain"] = "complex"
+    frame: Literal["tm", "rmsd"] = "tm"
     model_chain: str | None = None
     native_chain: str | None = None
+    open_sessions: bool = False
 
 
 class LocalPathRequest(BaseModel):
@@ -90,33 +94,179 @@ def superpose_pair(req: SuperposeRequest):
         raise HTTPException(status_code=404, detail="Pair not found")
 
     try:
-        nat_loaded = load_structure(Path(pair_res.native_path))
-        mod_loaded = load_structure(Path(pair_res.model_path))
-        sup_dir = job.work_dir / "viewer" / req.pair_id / req.mode
-        cfg = load_config()
-
         m_ch = req.model_chain
         n_ch = req.native_chain
         if req.mode == "chain" and (not m_ch or not n_ch) and pair_res.chains:
             m_ch = pair_res.chains[0].model_chain
             n_ch = pair_res.chains[0].native_chain
 
-        payload = USALIGN_ENGINE.superpose_structures(
-            mod_loaded,
-            nat_loaded,
-            sup_dir,
-            mode=req.mode,
-            model_chain=m_ch,
-            native_chain=n_ch,
-            cfg=cfg,
-        )
+        cache = JOB_MANAGER.get_viewer_cache(req.job_id, req.pair_id)
+        if cache is None:
+            cache = ViewerPairCache()
+            JOB_MANAGER.set_viewer_cache(req.job_id, req.pair_id, cache)
+
+        cache_key = (req.mode, req.frame, m_ch if req.mode == "chain" else None, n_ch if req.mode == "chain" else None)
+
+        # Ensure structures are available (in-memory cache hit avoids disk read & re-parse)
+        nat_loaded = None
+        mod_loaded = None
+        nat_st = cache.native_structure
+        mod_st = cache.model_structure
+        if nat_st is None or mod_st is None:
+            nat_loaded = load_structure(Path(pair_res.native_path))
+            mod_loaded = load_structure(Path(pair_res.model_path))
+            nat_st = nat_loaded.gemmi_structure
+            mod_st = mod_loaded.gemmi_structure
+            cache.native_structure = nat_st
+            cache.model_structure = mod_st
+            cache.native_warnings = list(nat_loaded.warnings)
+            cache.model_warnings = list(mod_loaded.warnings)
+            JOB_MANAGER.set_viewer_cache(req.job_id, req.pair_id, cache)
+
+        # Resolve cached transform for the requested mode/frame
+        transform: tuple | None = None
+        alignment_info = ""
+        if req.mode == "complex" and req.frame == "rmsd":
+            if cache.complex_rmsd_transform is None:
+                rep = compute_optimal_rmsd(mod_st, nat_st, fit=True, objective="rmsd")
+                cache.complex_rmsd_transform = (rep.t, rep.R)
+            transform = cache.complex_rmsd_transform
+            alignment_info = (
+                f"Complex RMSD-optimal (RMSD={pair_res.complex_rmsd:.2f} Å)"
+                if pair_res.complex_rmsd is not None
+                else "Complex RMSD-optimal"
+            )
+        elif req.mode == "complex":
+            transform = cache.complex_tm_transform
+            alignment_info = (
+                f"Complex TM (TM={pair_res.complex_tm:.3f})"
+                if pair_res.complex_tm is not None
+                else "Complex TM"
+            )
+        elif m_ch and n_ch:
+            transform = cache.chain_transforms.get((m_ch, n_ch))
+            tm_info = next(
+                (c for c in pair_res.chains if c.model_chain == m_ch and c.native_chain == n_ch),
+                None,
+            )
+            alignment_info = (
+                f"Chain {m_ch} -> {n_ch} (monomer TM={tm_info.tm_score:.3f})"
+                if tm_info and tm_info.tm_score is not None
+                else f"Chain {m_ch} -> {n_ch}"
+            )
+
+        payload: dict
+        if req.open_sessions:
+            if transform is not None:
+                t, U = transform
+                sup_model = apply_transform_to_structure(mod_st, t, U)
+                nat_sess = SESSIONS.open_structure(
+                    f"{pair_res.pdb_id}_native",
+                    nat_st,
+                    source_path=pair_res.native_path,
+                    warnings=cache.native_warnings,
+                )
+                mod_sess = SESSIONS.open_structure(
+                    f"{pair_res.pdb_id}_model",
+                    sup_model,
+                    source_path=pair_res.model_path,
+                    warnings=cache.model_warnings,
+                )
+                payload = {
+                    "native_data": "",
+                    "native_format": nat_sess["format"],
+                    "model_data": "",
+                    "model_format": mod_sess["format"],
+                    "mode": req.mode,
+                    "alignment_info": alignment_info,
+                    "native_session": nat_sess,
+                    "model_session": mod_sess,
+                    # Only the model moves; the Workbench may keep its existing native object on a
+                    # frame/mode switch instead of re-parsing identical coordinates.
+                    "native_untransformed": True,
+                }
+            else:
+                if nat_loaded is None:
+                    nat_loaded = load_structure(Path(pair_res.native_path))
+                if mod_loaded is None:
+                    mod_loaded = load_structure(Path(pair_res.model_path))
+                sup_dir = job.work_dir / "viewer" / req.pair_id / req.mode
+                raw_payload = USALIGN_ENGINE.superpose_structures(
+                    mod_loaded,
+                    nat_loaded,
+                    sup_dir,
+                    mode=req.mode,
+                    model_chain=m_ch,
+                    native_chain=n_ch,
+                    cfg=load_config(),
+                )
+                nat_sess = SESSIONS.open_text(
+                    f"{pair_res.pdb_id}_native",
+                    raw_payload["native_data"],
+                    raw_payload["native_format"],
+                )
+                mod_sess = SESSIONS.open_text(
+                    f"{pair_res.pdb_id}_model",
+                    raw_payload["model_data"],
+                    raw_payload["model_format"],
+                )
+                payload = {
+                    "native_data": "",
+                    "native_format": nat_sess["format"],
+                    "model_data": "",
+                    "model_format": mod_sess["format"],
+                    "mode": req.mode,
+                    "alignment_info": raw_payload["alignment_info"],
+                    "native_session": nat_sess,
+                    "model_session": mod_sess,
+                }
+        else:
+            cached_payload = cache.superposed_payloads.get(cache_key)
+            if cached_payload is not None:
+                payload = dict(cached_payload)
+            elif transform is not None:
+                t, U = transform
+                sup_model = apply_transform_to_structure(mod_st, t, U)
+                nat_text, nat_fmt = serialize_for_viewer(nat_st)
+                mod_text, mod_fmt = serialize_for_viewer(sup_model)
+                payload = {
+                    "native_data": nat_text,
+                    "native_format": nat_fmt,
+                    "model_data": mod_text,
+                    "model_format": mod_fmt,
+                    "mode": req.mode,
+                    "alignment_info": alignment_info,
+                }
+                cache.superposed_payloads[cache_key] = dict(payload)
+            else:
+                if nat_loaded is None:
+                    nat_loaded = load_structure(Path(pair_res.native_path))
+                if mod_loaded is None:
+                    mod_loaded = load_structure(Path(pair_res.model_path))
+                sup_dir = job.work_dir / "viewer" / req.pair_id / req.mode
+                payload = USALIGN_ENGINE.superpose_structures(
+                    mod_loaded,
+                    nat_loaded,
+                    sup_dir,
+                    mode=req.mode,
+                    model_chain=m_ch,
+                    native_chain=n_ch,
+                    cfg=load_config(),
+                )
+                cache.superposed_payloads[cache_key] = dict(payload)
+
         payload.update(
             {
                 "pdb_id": pair_res.pdb_id,
                 "category": pair_res.category,
+                "frame": req.frame,
                 "complex_tm": pair_res.complex_tm,
                 "complex_rmsd": pair_res.complex_rmsd,
+                "complex_pruned_rmsd": pair_res.complex_pruned_rmsd,
                 "chain_mapping": pair_res.chain_mapping,
+                "tm_chain_mapping": pair_res.tm_chain_mapping or pair_res.chain_mapping,
+                "rmsd_chain_mapping": pair_res.rmsd_chain_mapping or pair_res.chain_mapping,
+                "mappings_diverge": pair_res.mappings_diverge,
                 "chains": [
                     {
                         "model_chain": c.model_chain,
@@ -125,6 +275,17 @@ def superpose_pair(req: SuperposeRequest):
                         "rmsd": c.rmsd,
                     }
                     for c in pair_res.chains
+                ],
+                "rmsd_chains": [
+                    {
+                        "model_chain": c.model_chain,
+                        "native_chain": c.native_chain,
+                        "rmsd": c.rmsd,
+                        "pruned_rmsd": c.pruned_rmsd,
+                        "pruned_ca": c.pruned_ca,
+                        "aligned_ca": c.aligned_ca,
+                    }
+                    for c in pair_res.rmsd_chains
                 ],
             }
         )
@@ -164,6 +325,7 @@ class CorrectedModelRequest(BaseModel):
     pair_id: str
     output_path: str | None = None
     format: Literal["pdb", "cif"] | None = None
+    objective: Literal["rmsd", "tm"] = "rmsd"
 
 
 @router.post("/corrected-model")
@@ -179,9 +341,12 @@ def corrected_model(req: CorrectedModelRequest):
     pair_res = JOB_MANAGER.get_pair(req.job_id, req.pair_id)
     if not pair_res:
         raise HTTPException(status_code=404, detail="Pair not found")
-    if not pair_res.chains:
+    if not pair_res.chains and not pair_res.rmsd_chains:
         raise HTTPException(status_code=400, detail="Pair has no chain mapping (analysis failed?)")
-    mapping = {c.model_chain: c.native_chain for c in pair_res.chains}
+    if req.objective == "rmsd" and pair_res.rmsd_chains:
+        mapping = {c.model_chain: c.native_chain for c in pair_res.rmsd_chains}
+    else:
+        mapping = {c.model_chain: c.native_chain for c in pair_res.chains}
     try:
         loaded = load_structure(Path(pair_res.model_path))
         st = loaded.gemmi_structure.clone()
@@ -220,6 +385,7 @@ def corrected_model(req: CorrectedModelRequest):
         "format": fmt,
         "data": text,
         "mapping": mapping,
+        "objective": req.objective,
         "description": describe_mapping(mapping) or "already matches native IDs",
         "displaced": displaced,
         "path": written,

@@ -96,18 +96,20 @@ export async function fetchJob(jobId: string): Promise<BatchJob> {
 /** Relabel the mobile's chain IDs to its optimal partners in the target (undoable on the backend). */
 export async function editorApplyChainMapping(
   mobile_sid: string,
-  target_sid: string
+  target_sid: string,
+  objective: "rmsd" | "tm" = "rmsd"
 ): Promise<{
   mobile: EditorSessionSummary;
   mapping: Record<string, string>;
   changed: boolean;
   description: string;
   displaced: Record<string, string>;
+  objective?: "rmsd" | "tm";
 }> {
   return requestJson("/api/editor/apply-chain-mapping", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ mobile_sid, target_sid }),
+    body: JSON.stringify({ mobile_sid, target_sid, objective }),
   });
 }
 
@@ -117,12 +119,14 @@ export async function fetchCorrectedModel(payload: {
   pair_id: string;
   output_path?: string;
   format?: "pdb" | "cif";
+  objective?: "rmsd" | "tm";
 }): Promise<{
   name: string;
   filename: string;
   format: string;
   data: string;
   mapping: Record<string, string>;
+  objective?: "rmsd" | "tm";
   description: string;
   displaced: Record<string, string>;
   path: string | null;
@@ -138,8 +142,10 @@ export async function superposePair(payload: {
   job_id: string;
   pair_id: string;
   mode: "complex" | "chain";
+  frame?: "tm" | "rmsd";
   model_chain?: string;
   native_chain?: string;
+  open_sessions?: boolean;
 }): Promise<SuperposeResponse> {
   return requestJson("/api/viewer/superpose", {
     method: "POST",
@@ -430,12 +436,50 @@ export function describeRmsd(rmsd: number, nCa: number, info: PrunedRmsdInfo): s
 
 export async function editorRmsd(
   sid_a: string,
-  sid_b: string
-): Promise<{ rmsd: number; aligned_ca: number; chain_pairs: string[] } & PrunedRmsdInfo> {
+  sid_b: string,
+  opts?: { chain_a?: string; chain_b?: string; objective?: "rmsd" | "tm" }
+): Promise<{ rmsd: number; aligned_ca: number; chain_pairs: string[]; objective?: string } & PrunedRmsdInfo> {
   return requestJson("/api/editor/rmsd", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ sid_a, sid_b }),
+    body: JSON.stringify({
+      sid_a,
+      sid_b,
+      chain_a: opts?.chain_a ?? null,
+      chain_b: opts?.chain_b ?? null,
+      objective: opts?.objective ?? "rmsd",
+    }),
+  });
+}
+
+export async function editorRmsdChains(
+  sid_a: string,
+  sid_b: string,
+  objective: "rmsd" | "tm" = "rmsd"
+): Promise<{
+  objective: "rmsd" | "tm";
+  complex_rmsd: number;
+  complex_aligned_ca: number;
+  complex_pruned_rmsd: number;
+  complex_pruned_ca: number;
+  complex_pruned_cycles: number;
+  mean_rmsd: number;
+  mean_pruned_rmsd: number;
+  chain_pairs: string[];
+  chains: Array<{
+    model_chain: string;
+    native_chain: string;
+    rmsd: number;
+    aligned_ca: number;
+    pruned_rmsd: number;
+    pruned_ca: number;
+    pruned_cycles: number;
+  }>;
+}> {
+  return requestJson("/api/editor/rmsd-chains", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sid_a, sid_b, objective }),
   });
 }
 
@@ -477,12 +521,19 @@ export async function saveCommandPdfToPath(
 
 export async function editorRmsCur(
   sid_a: string,
-  sid_b: string
-): Promise<{ rmsd: number; aligned_ca: number; chain_pairs: string[] }> {
+  sid_b: string,
+  opts?: { chain_a?: string; chain_b?: string; objective?: "rmsd" | "tm" }
+): Promise<{ rmsd: number; aligned_ca: number; chain_pairs: string[]; objective?: string }> {
   return requestJson("/api/editor/rms-cur", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ sid_a, sid_b }),
+    body: JSON.stringify({
+      sid_a,
+      sid_b,
+      chain_a: opts?.chain_a ?? null,
+      chain_b: opts?.chain_b ?? null,
+      objective: opts?.objective ?? "rmsd",
+    }),
   });
 }
 

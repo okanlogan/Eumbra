@@ -28,6 +28,8 @@ ALL_DATA_COLUMNS = [
     "Chain_Mapping",
     "Per_Chain_TM_List",
     "Per_Chain_RMSD_List",
+    "RMSD_Chain_Mapping",
+    "Complex_Pruned_RMSD",
 ]
 
 NUMERIC_METRIC_COLUMNS = [
@@ -43,6 +45,7 @@ NUMERIC_METRIC_COLUMNS = [
     "Native_Interface_SASA",
     "Model_Interface_SASA",
     "Native_Norm_Interface_SASA",
+    "Complex_Pruned_RMSD",
 ]
 
 PER_CHAIN_COLUMNS = [
@@ -97,6 +100,10 @@ def build_export_dataframes(job: BatchJob) -> dict[str, pd.DataFrame]:
                 "Chain_Mapping": r.chain_mapping if r.status == "ok" else f"ERROR: {r.error or 'failed'}",
                 "Per_Chain_TM_List": r.per_chain_tm_list,
                 "Per_Chain_RMSD_List": r.per_chain_rmsd_list,
+                "RMSD_Chain_Mapping": (r.rmsd_chain_mapping or r.chain_mapping)
+                if r.status == "ok"
+                else f"ERROR: {r.error or 'failed'}",
+                "Complex_Pruned_RMSD": r.complex_pruned_rmsd,
             }
         )
         for ch in r.chains:

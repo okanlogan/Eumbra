@@ -96,6 +96,7 @@ interface WorkbenchViewerProps {
   onReinitialize?: () => void;
   lastRecentSession?: { name: string; path: string } | null;
   onResumeLastSession?: () => void;
+  loadingMessage?: string | null;
 }
 
 function plddtColor(atom: any): string {
@@ -277,6 +278,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
       onReinitialize,
       lastRecentSession,
       onResumeLastSession,
+      loadingMessage = null,
     },
     ref
   ) {
@@ -284,7 +286,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
     const axisSvgRef = useRef<SVGSVGElement | null>(null);
     const menuRef = useRef<HTMLDivElement | null>(null);
     const viewerRef = useRef<any>(null);
-    const glModelsRef = useRef<Map<string, { glModel: any; version: number }>>(new Map());
+    const glModelsRef = useRef<Map<string, { glModel: any; version: number; clickable?: boolean }>>(new Map());
     const renderGenRef = useRef(0);
     const rockRafRef = useRef<number | null>(null);
     const rockActiveRef = useRef(false);
@@ -622,20 +624,26 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
       viewerRef.current = viewer;
       updateGizmoFromView(viewer.getView?.());
 
+      let resizeRaf: number | null = null;
       const ro = new ResizeObserver(() => {
-        try {
-          viewer.resize();
-          viewer.render();
-          updateGizmoFromView(viewer.getView?.());
-        } catch {
-          // ignore if unmounting
-        }
+        if (resizeRaf !== null) return;
+        resizeRaf = requestAnimationFrame(() => {
+          resizeRaf = null;
+          try {
+            viewer.resize();
+            viewer.render();
+            updateGizmoFromView(viewer.getView?.());
+          } catch {
+            // ignore if unmounting
+          }
+        });
       });
       ro.observe(containerRef.current);
 
       return () => {
         stopRock();
         cancelCameraAnim();
+        if (resizeRaf !== null) cancelAnimationFrame(resizeRaf);
         ro.disconnect();
         glModelsRef.current.clear();
         viewerRef.current = null;
@@ -646,7 +654,9 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
       if (!viewerRef.current) return;
       viewerRef.current.setBackgroundColor(bgColor || "#000000");
       applyDepthFog(viewerRef.current, bgColor || "#000000");
-      viewerRef.current.render();
+      if (glModelsRef.current.size > 0) {
+        viewerRef.current.render();
+      }
     }, [bgColor]);
 
     useEffect(() => {
@@ -662,7 +672,9 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         viewer.setViewStyle(
           outlineMode ? { style: "outline", color: "#111111", width: 0.04 } : {}
         );
-        viewer.render();
+        if (glModelsRef.current.size > 0) {
+          viewer.render();
+        }
       } catch {
         // ignore
       }
@@ -695,8 +707,10 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
           } else {
             addedNewModel = true;
           }
+          const atomCount = obj.session.counts?.atoms ?? 0;
+          const cartoonQuality = atomCount > 10000 ? 6 : atomCount > 4000 ? 10 : 14;
           const glModel = viewer.addModel(obj.session.data, obj.session.format, {
-            cartoonQuality: 16,
+            cartoonQuality,
           });
           syncModelSecondaryStructure(glModel, obj.session.chains);
           glModelsRef.current.set(sid, { glModel, version: obj.version });
@@ -717,32 +731,35 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
 
         glModel.setStyle({}, {});
 
-        // Clickable handler
+        // Clickable handler (skip 10k+ atom iteration when already in the desired state)
         const clickable = mouseMode !== "rotate";
-        glModel.setClickable({}, clickable, (atom: any) => {
-          if (!atom) return;
-          const modeNow = callbacksRef.current.mouseMode;
-          if (modeNow === "pick") {
-            callbacksRef.current.onPickAtom({
-              atom: String(atom.atom || ""),
-              resn: String(atom.resn || ""),
-              resi: Number(atom.resi || 0),
-              chain: String(atom.chain || ""),
-              x: Number(atom.x || 0),
-              y: Number(atom.y || 0),
-              z: Number(atom.z || 0),
-              b: Number(atom.b || 0),
-              elem: String(atom.elem || ""),
-            });
-          } else if (modeNow === "measure") {
-            callbacksRef.current.onMeasurePoint({
-              x: Number(atom.x || 0),
-              y: Number(atom.y || 0),
-              z: Number(atom.z || 0),
-              label: `${atom.chain || ""}:${atom.resn || ""}${atom.resi || ""}.${atom.atom || ""}`,
-            });
-          }
-        });
+        if (entry.clickable !== clickable && (entry.clickable !== undefined || clickable)) {
+          glModel.setClickable({}, clickable, (atom: any) => {
+            if (!atom) return;
+            const modeNow = callbacksRef.current.mouseMode;
+            if (modeNow === "pick") {
+              callbacksRef.current.onPickAtom({
+                atom: String(atom.atom || ""),
+                resn: String(atom.resn || ""),
+                resi: Number(atom.resi || 0),
+                chain: String(atom.chain || ""),
+                x: Number(atom.x || 0),
+                y: Number(atom.y || 0),
+                z: Number(atom.z || 0),
+                b: Number(atom.b || 0),
+                elem: String(atom.elem || ""),
+              });
+            } else if (modeNow === "measure") {
+              callbacksRef.current.onMeasurePoint({
+                x: Number(atom.x || 0),
+                y: Number(atom.y || 0),
+                z: Number(atom.z || 0),
+                label: `${atom.chain || ""}:${atom.resn || ""}${atom.resi || ""}.${atom.atom || ""}`,
+              });
+            }
+          });
+        }
+        entry.clickable = clickable;
 
         if (!obj.visible) continue;
 
@@ -771,6 +788,15 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
           return copyModel ? chainCoincides(glModel, copyModel, ch) : false;
         });
         const occludedSpec = occluded.length > 0 ? { chain: occluded } : null;
+        const drawnReps = new Set<string>();
+        const clearIfDrawn = (keys: string[]) => {
+          const toClear = keys.filter((k) => drawnReps.has(k));
+          if (toClear.length > 0) {
+            clearAtomStyleKeys(glModel, selSpecRef, toClear);
+          }
+          for (const k of keys) drawnReps.add(k);
+        };
+        let selSpecRef: Record<string, any> = {};
 
         for (const layer of obj.layers) {
           if (!layer.visible) continue;
@@ -781,6 +807,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
             onWarning(err instanceof Error ? err.message : "Invalid selection");
             continue;
           }
+          selSpecRef = selSpec;
 
           const colProps = buildLayerColorProps(layer, obj);
 
@@ -824,7 +851,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
               }
             );
           } else if (isSmallMol || layer.method === "ball_stick") {
-            clearAtomStyleKeys(glModel, selSpec, ["stick", "sphere"]);
+            clearIfDrawn(["stick", "sphere"]);
             glModel.setStyle(
               selSpec,
               {
@@ -834,7 +861,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
               true
             );
           } else if (layer.method === "stick") {
-            clearAtomStyleKeys(glModel, selSpec, ["stick"]);
+            clearIfDrawn(["stick"]);
             glModel.setStyle(
               selSpec,
               { stick: { radius: 0.18, opacity: layer.opacity, ...colProps } },
@@ -842,7 +869,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
             );
           } else if (layer.method === "cartoon") {
             const useVmdRibbon = activePreset === "vmd" || layer.colorMethod === "ss_vmd";
-            clearAtomStyleKeys(glModel, selSpec, ["cartoon"]);
+            clearIfDrawn(["cartoon"]);
             glModel.setStyle(
               selSpec,
               {
@@ -857,14 +884,14 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
               true
             );
           } else if (layer.method === "line") {
-            clearAtomStyleKeys(glModel, selSpec, ["line"]);
+            clearIfDrawn(["line"]);
             glModel.setStyle(
               selSpec,
               { line: { linewidth: 1.5, opacity: layer.opacity, ...colProps } },
               true
             );
           } else if (layer.method === "sphere") {
-            clearAtomStyleKeys(glModel, selSpec, ["sphere"]);
+            clearIfDrawn(["sphere"]);
             glModel.setStyle(
               selSpec,
               { sphere: { scale: 1.0, opacity: layer.opacity, ...colProps } },
@@ -1276,6 +1303,15 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         className="relative flex-1 min-h-[280px] bg-black"
       >
         <div ref={containerRef} className="h-full w-full" />
+        {loadingMessage && (
+          <div
+            data-testid="viewer-loading-indicator"
+            className="pointer-events-none absolute top-3 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-full border border-[#c68b59]/60 bg-[#161210]/95 px-3.5 py-1.5 text-[11px] font-medium text-[#f2eae4] shadow-xl backdrop-blur-sm"
+          >
+            <span className="h-3 w-3 animate-spin rounded-full border-2 border-[#c68b59] border-t-transparent" />
+            <span>{loadingMessage}</span>
+          </div>
+        )}
         {showAxes && (
           <div
             data-testid="axis-gizmo"

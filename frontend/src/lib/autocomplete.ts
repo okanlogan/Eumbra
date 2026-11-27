@@ -46,6 +46,7 @@ export const CONSOLE_COMMAND_NAMES: string[] = [
   "move",
   "open_session",
   "orient",
+  "per_chain_rms",
   "png",
   "preset",
   "profiles",
@@ -57,6 +58,7 @@ export const CONSOLE_COMMAND_NAMES: string[] = [
   "remove",
   "reset",
   "rms",
+  "rms_chains",
   "rms_cur",
   "rock",
   "run",
@@ -212,7 +214,17 @@ function buildCandidates(cmdRaw: string, hasCommaBefore: boolean, ctx: Autocompl
     return CONSOLE_COMMAND_NAMES;
   }
 
-  if (cmd === "align" || cmd === "fit" || cmd === "rms" || cmd === "rms_cur") {
+  if (
+    cmd === "align" ||
+    cmd === "fit" ||
+    cmd === "rms" ||
+    cmd === "rms_cur" ||
+    cmd === "rms_chains" ||
+    cmd === "per_chain_rms" ||
+    cmd === "match_chains" ||
+    cmd === "fix_chains" ||
+    cmd === "remap_chains"
+  ) {
     return dedupPreserve(ctx.objectNames);
   }
 

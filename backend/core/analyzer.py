@@ -1,4 +1,4 @@
-"""Unified per-pair structural analysis orchestrator."""
+"""Unified per-pair structural analysis orchestrator (decoupled TM-score vs RMSD engines)."""
 
 from __future__ import annotations
 
@@ -6,12 +6,14 @@ from pathlib import Path
 from statistics import mean
 
 from ..config import AppConfig
-from ..engines.rmsd import compute_rmsd
+from ..engines.pymol import PYMOL_ENGINE
+from ..engines.rmsd import _aligned_ca_pairs, compute_rmsd
 from ..engines.sasa import compute_sasa
 from ..engines.usalign import USALIGN_ENGINE
-from .jobs import ChainResult, PairResult
+from .jobs import ChainRMSDResult, ChainResult, PairResult, ViewerPairCache
 from .matcher import StructurePair
-from .structure_io import load_structure
+from .structure_io import load_structure, to_biopython
+from .superpose import apply_transform, compute_optimal_rmsd, iterative_pruned_fit, kabsch, rmsd
 from .topology import compute_subunit_topology
 
 
@@ -20,22 +22,53 @@ def analyze_structure_pair(
     work_dir: Path,
     cfg: AppConfig,
 ) -> PairResult:
-    """Run structure loading, USalign TM-score, RMSD, and SASA for one Native/Model pair."""
+    """Run structure loading, USalign TM-score, decoupled float64 RMSD, and SASA for one pair."""
     native_loaded = load_structure(pair.native_path)
     model_loaded = load_structure(pair.model_path)
 
     warnings = list(dict.fromkeys(native_loaded.warnings + model_loaded.warnings))
 
+    # 1. TM-score pipeline (exclusively USalign)
     tm_res = USALIGN_ENGINE.analyze_complex(model_loaded, native_loaded, work_dir, cfg)
     warnings.extend(tm_res.warnings)
+    tm_pairs = [(c.model_chain, c.native_chain) for c in tm_res.chain_pairs]
 
-    mapped_pairs = [(c.model_chain, c.native_chain) for c in tm_res.chain_pairs]
-    rmsd_res = compute_rmsd(model_loaded, native_loaded, mapped_pairs, work_dir, cfg)
-    warnings.extend(rmsd_res.warnings)
+    # 2. Dedicated RMSD-optimal pipeline (completely independent of USalign's TM chain mapping)
+    rmsd_rep = compute_optimal_rmsd(
+        model_loaded.analysis_structure,
+        native_loaded.analysis_structure,
+        fit=True,
+        objective="rmsd",
+    )
+    rmsd_pairs = list(rmsd_rep.pairs)
+    rmsd_engine_used = "eumbra_kabsch_f64"
+
+    complex_rmsd_val = rmsd_rep.complex_rmsd
+    complex_pruned_val = rmsd_rep.pruned_rmsd
+    complex_pruned_ca = rmsd_rep.pruned_ca
+    complex_aligned_ca = rmsd_rep.aligned_ca
+    rmsd_per_chain = list(rmsd_rep.per_chain)
+
+    if cfg.use_pymol_rmsd:
+        pymol_status = PYMOL_ENGINE.detect(cfg)
+        if pymol_status.found:
+            py_res = compute_rmsd(model_loaded, native_loaded, rmsd_pairs, work_dir, cfg)
+            warnings.extend(py_res.warnings)
+            if py_res.engine_used == "pymol":
+                rmsd_engine_used = "pymol"
+                complex_rmsd_val = py_res.complex_rmsd
+                for idx, ch_py in enumerate(py_res.per_chain):
+                    if idx < len(rmsd_per_chain):
+                        rmsd_per_chain[idx].rmsd = ch_py.rmsd
+        else:
+            warnings.append("PyMOL RMSD enabled in settings, but PyMOL was not found; used Eumbra float64 Kabsch.")
+
+    rmsd_by_pair = {(c.model_chain, c.native_chain): c for c in rmsd_per_chain}
+    mappings_diverge = set(tm_pairs) != set(rmsd_pairs)
 
     try:
         topology = compute_subunit_topology(
-            model_loaded.analysis_structure, native_loaded.analysis_structure, mapped_pairs
+            model_loaded.analysis_structure, native_loaded.analysis_structure, rmsd_pairs
         )
     except Exception as exc:  # never fail a pair because of the schematic
         topology = None
@@ -44,35 +77,81 @@ def analyze_structure_pair(
     sasa_res = compute_sasa(model_loaded, native_loaded, work_dir, cfg)
     warnings.extend(sasa_res.warnings)
 
+    # Per-chain TM list (under TM mapping), with fallback per-chain RMSD if mapping diverges
+    bio_m = None
+    bio_n = None
     chain_results: list[ChainResult] = []
-    for tm_ch, rmsd_ch in zip(tm_res.chain_pairs, rmsd_res.per_chain):
+    for tm_ch in tm_res.chain_pairs:
         nat_sasa = sasa_res.native.per_chain_sasa.get(tm_ch.native_chain)
         mod_sasa = sasa_res.model.per_chain_sasa.get(tm_ch.model_chain)
+        matched_rmsd = rmsd_by_pair.get((tm_ch.model_chain, tm_ch.native_chain))
+        if matched_rmsd is not None:
+            ch_rmsd = matched_rmsd.rmsd
+            ch_ca = matched_rmsd.aligned_ca
+            ch_pruned = matched_rmsd.pruned_rmsd
+            ch_pruned_ca = matched_rmsd.pruned_ca
+        else:
+            if bio_m is None or bio_n is None:
+                bio_m = to_biopython(model_loaded.analysis_structure, "m")[0]
+                bio_n = to_biopython(native_loaded.analysis_structure, "n")[0]
+            cm, cn = _aligned_ca_pairs(bio_m[tm_ch.model_chain], bio_n[tm_ch.native_chain])
+            if len(cm) >= 3:
+                import numpy as np
+
+                P = np.asarray([a.get_coord() for a in cm], dtype=np.float64)
+                Q = np.asarray([b.get_coord() for b in cn], dtype=np.float64)
+                Rc, tc = kabsch(P, Q)
+                ch_rmsd = rmsd(apply_transform(P, Rc, tc), Q)
+                pf = iterative_pruned_fit(P, Q)
+                ch_pruned = pf.rmsd
+                ch_pruned_ca = pf.retained
+                ch_ca = len(cm)
+            else:
+                ch_rmsd = None
+                ch_pruned = None
+                ch_pruned_ca = 0
+                ch_ca = len(cm)
+
         chain_results.append(
             ChainResult(
                 model_chain=tm_ch.model_chain,
                 native_chain=tm_ch.native_chain,
                 tm_score=round(tm_ch.tm_score, 4),
-                rmsd=round(rmsd_ch.rmsd, 4),
-                aligned_ca=rmsd_ch.aligned_ca,
+                rmsd=round(ch_rmsd, 4) if ch_rmsd is not None else None,
+                aligned_ca=ch_ca,
                 native_sasa=round(nat_sasa, 2) if nat_sasa is not None else None,
                 model_sasa=round(mod_sasa, 2) if mod_sasa is not None else None,
                 auto_paired=tm_ch.auto_paired,
                 tm_aligned_len=tm_ch.aligned_len,
                 tm_core_rmsd=round(tm_ch.core_rmsd, 3) if tm_ch.core_rmsd is not None else None,
+                pruned_rmsd=round(ch_pruned, 4) if ch_pruned is not None else None,
+                pruned_ca=ch_pruned_ca,
             )
         )
 
+    rmsd_chain_results = [
+        ChainRMSDResult(
+            model_chain=c.model_chain,
+            native_chain=c.native_chain,
+            rmsd=round(c.rmsd, 4),
+            pruned_rmsd=round(c.pruned_rmsd, 4),
+            pruned_ca=c.pruned_ca,
+            aligned_ca=c.aligned_ca,
+        )
+        for c in rmsd_per_chain
+    ]
+
     per_chain_tms = [c.tm_score for c in tm_res.chain_pairs]
-    per_chain_rmsds = [c.rmsd for c in rmsd_res.per_chain]
+    per_chain_rmsds = [c.rmsd for c in rmsd_per_chain]
     nat_chain_sasas = list(sasa_res.native.per_chain_sasa.values())
     mod_chain_sasas = list(sasa_res.model.per_chain_sasa.values())
 
-    chain_mapping = ";".join(f"{c.model_chain}->{c.native_chain}" for c in chain_results)
+    tm_chain_mapping = ";".join(f"{m}->{n}" for m, n in tm_pairs)
+    rmsd_chain_mapping = ";".join(f"{m}->{n}" for m, n in rmsd_pairs)
     tm_list_str = "/".join(f"{v:.3f}" for v in per_chain_tms)
     rmsd_list_str = "/".join(f"{v:.3f}" for v in per_chain_rmsds)
 
-    return PairResult(
+    res = PairResult(
         pair_id=pair.pair_id,
         category=pair.category,
         pdb_id=pair.pdb_id,
@@ -80,14 +159,17 @@ def analyze_structure_pair(
         model_path=str(pair.model_path),
         status="ok",
         warnings=list(dict.fromkeys(warnings)),
-        chain_count=len(chain_results),
+        chain_count=max(len(chain_results), len(rmsd_chain_results)),
         complex_tm=round(tm_res.complex_tm, 4),
         per_chain_tm_mean=round(mean(per_chain_tms), 4) if per_chain_tms else None,
         per_chain_tm_list=tm_list_str,
-        complex_rmsd=round(rmsd_res.complex_rmsd, 4),
+        complex_rmsd=round(complex_rmsd_val, 4),
+        complex_pruned_rmsd=round(complex_pruned_val, 4),
+        complex_pruned_ca=complex_pruned_ca,
+        complex_aligned_ca=complex_aligned_ca,
         per_chain_rmsd_mean=round(mean(per_chain_rmsds), 4) if per_chain_rmsds else None,
         per_chain_rmsd_list=rmsd_list_str,
-        rmsd_engine=rmsd_res.engine_used,
+        rmsd_engine=rmsd_engine_used,
         native_complex_sasa=round(sasa_res.native.complex_sasa, 2),
         model_complex_sasa=round(sasa_res.model.complex_sasa, 2),
         native_per_chain_sasa_mean=round(mean(nat_chain_sasas), 2) if nat_chain_sasas else None,
@@ -96,7 +178,21 @@ def analyze_structure_pair(
         model_interface_sasa=round(sasa_res.model.interface_sasa, 2),
         native_norm_interface_sasa=round(sasa_res.native.norm_interface_sasa, 4),
         sasa_engine=sasa_res.engine_used,
-        chain_mapping=chain_mapping,
+        chain_mapping=tm_chain_mapping,
+        tm_chain_mapping=tm_chain_mapping,
+        rmsd_chain_mapping=rmsd_chain_mapping,
+        mappings_diverge=mappings_diverge,
         chains=chain_results,
+        rmsd_chains=rmsd_chain_results,
         topology=topology,
     )
+    res._viewer_cache = ViewerPairCache(  # type: ignore[attr-defined]
+        complex_tm_transform=tm_res.complex_transform,
+        complex_rmsd_transform=(rmsd_rep.t, rmsd_rep.R),
+        chain_transforms=dict(tm_res.chain_transforms),
+        native_structure=native_loaded.gemmi_structure,
+        model_structure=model_loaded.gemmi_structure,
+        native_warnings=list(native_loaded.warnings),
+        model_warnings=list(model_loaded.warnings),
+    )
+    return res

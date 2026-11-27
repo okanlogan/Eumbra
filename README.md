@@ -1,6 +1,6 @@
-# Eumbra — Structural Bioinformatics Desktop Suite (`v0.3.1`)
+# Eumbra — Structural Bioinformatics Desktop Suite (`v0.3.2`)
 
-![Version](https://img.shields.io/badge/version-v0.3.1-c68b59)
+![Version](https://img.shields.io/badge/version-v0.3.2-c68b59)
 ![License](https://img.shields.io/badge/license-MIT-10b981)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-0284c7)
 ![Python](https://img.shields.io/badge/python-3.11%2B-3776ab)
@@ -56,11 +56,11 @@ Repository: **https://github.com/okanlogan/Eumbra**
 
 ## Quick Start
 
-### Option A: Standalone Cross-Platform Releases (`v0.3.1`)
+### Option A: Standalone Cross-Platform Releases (`v0.3.2`)
 1. Download the archive for your OS from **[Eumbra Releases](https://github.com/okanlogan/Eumbra/releases)**:
-   - **Windows (x64):** `Eumbra-v0.3.1-win64.zip` → extract and run **`Eumbra\Eumbra.exe`**
-   - **Linux (x64):** `Eumbra-v0.3.1-linux-x64.tar.gz` → extract and run **`./Eumbra/Eumbra`**
-   - **macOS (Apple Silicon):** `Eumbra-v0.3.1-macos-arm64.zip` → extract and open **`Eumbra.app`**
+   - **Windows (x64):** `Eumbra-v0.3.2-win64.zip` → extract and run **`Eumbra\Eumbra.exe`**
+   - **Linux (x64):** `Eumbra-v0.3.2-linux-x64.tar.gz` → extract and run **`./Eumbra/Eumbra`**
+   - **macOS (Apple Silicon):** `Eumbra-v0.3.2-macos-arm64.zip` → extract and open **`Eumbra.app`**
 2. Runtime notes:
    - Windows 10/11 uses Microsoft Edge **WebView2 Runtime** (pre-installed on modern Windows).
    - User configuration, installed tools (`bin/`), and temporary workspaces are stored in `%APPDATA%\Eumbra` (Windows), `~/.local/share/Eumbra` (Linux), or `~/Library/Application Support/Eumbra` (macOS).
@@ -89,7 +89,7 @@ python eumbra.py
 ```powershell
 python packaging/build.py
 ```
-This regenerates `docs/Eumbra_Command_Reference.pdf`, builds `frontend/dist`, runs PyInstaller (`packaging/eumbra.spec`), outputs `dist/Eumbra/`, and packages the OS release archive under `release/` (`Eumbra-v0.3.1-win64.zip`, `Eumbra-v0.3.1-linux-x64.tar.gz`, or `Eumbra-v0.3.1-macos-arm64.zip`).
+This regenerates `docs/Eumbra_Command_Reference.pdf`, builds `frontend/dist`, runs PyInstaller (`packaging/eumbra.spec`), outputs `dist/Eumbra/`, and packages the OS release archive under `release/` (`Eumbra-v0.3.2-win64.zip`, `Eumbra-v0.3.2-linux-x64.tar.gz`, or `Eumbra-v0.3.2-macos-arm64.zip`).
 
 ---
 
@@ -99,7 +99,7 @@ This regenerates `docs/Eumbra_Command_Reference.pdf`, builds `frontend/dist`, ru
 Eumbra/
 ├── backend/
 │   ├── app.py                  # FastAPI factory, health check & SPA static mount
-│   ├── config.py               # App version (v0.3.1), frozen _MEIPASS & data paths
+│   ├── config.py               # App version (v0.3.2), frozen _MEIPASS & data paths
 │   ├── api/                    # REST routers: editor, analysis, scripts, batch, viewer, fetch, convert, export, help_docs, tools
 │   ├── core/                   # structure_io, editor, plots, pdf_manual, matcher, analyzer, jobs, export
 │   ├── engines/                # USalign, RMSD, SASA, PyMOL, VMD & external bioinformatics plugins

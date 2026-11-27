@@ -1,7 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { chainResidueKeys, fullySelectedChains, nextChainSelection } from "../../lib/chainSelection";
 import { getPymolChainColor } from "../../lib/pymolColors";
 import type { EditorChain, ResidueKey, SequenceMode } from "../../types/api";
+
+const COL_W = 11; // px per residue column
+const SEQ_OVERSCAN = 32;
+const SEQ_VIRTUAL_THRESHOLD = 200;
+const CHAIN_LABEL_PX = 64;
 
 export type ChainTokenAction = "rename" | "copy" | "hide" | "show";
 
@@ -35,7 +40,7 @@ function keyStr(chain: string, seq: number, icode: string): string {
   return `${chain}:${seq}:${icode || ""}`;
 }
 
-export default function SequenceStrip({
+const SequenceStrip = memo(function SequenceStrip({
   objectName,
   editable,
   chains,
@@ -56,7 +61,45 @@ export default function SequenceStrip({
   const [dragStart, setDragStart] = useState<{ chain: string; index: number } | null>(null);
   const lastClickRef = useRef<{ chain: string; index: number } | null>(null);
   const chainAnchorRef = useRef<string | null>(null);
+  const stripRef = useRef<HTMLDivElement | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const [viewport, setViewport] = useState<{ left: number; width: number }>({ left: 0, width: 1200 });
   const [chainMenu, setChainMenu] = useState<{ x: number; y: number; chains: string[] } | null>(null);
+
+  useEffect(() => {
+    const el = stripRef.current;
+    if (!el) return;
+    const updateSize = () => {
+      const w = el.clientWidth || 1200;
+      setViewport((prev) => (prev.width === w ? prev : { left: el.scrollLeft, width: w }));
+    };
+    updateSize();
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+      }
+    };
+  }, [objects.length, sequenceMode]);
+
+  const handleStripScroll = () => {
+    const el = stripRef.current;
+    if (!el || scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const node = stripRef.current;
+      if (!node) return;
+      const nextLeft = node.scrollLeft;
+      const nextWidth = node.clientWidth || 1200;
+      setViewport((prev) =>
+        Math.abs(prev.left - nextLeft) < COL_W * 4 && prev.width === nextWidth
+          ? prev
+          : { left: nextLeft, width: nextWidth }
+      );
+    });
+  };
 
   useEffect(() => {
     if (!chainMenu) return;
@@ -195,7 +238,9 @@ export default function SequenceStrip({
 
   return (
     <div
+      ref={stripRef}
       data-testid="seq-strip"
+      onScroll={handleStripScroll}
       onMouseUp={() => setDragStart(null)}
       onMouseLeave={() => setDragStart(null)}
       className="max-h-[132px] overflow-auto border-b border-[#362b24] bg-[#120e0c] px-3 py-1.5 font-mono text-[11px] select-none"
@@ -334,63 +379,88 @@ export default function SequenceStrip({
         </div>
       ) : (
         <div className="space-y-1">
-          {chains.map((ch) => (
-            <div key={ch.name} className="flex items-start gap-2 whitespace-nowrap">
-              <span
-                className="inline-block w-14 shrink-0 pt-3 text-[11px] font-bold"
-                style={{
-                  color: colorByChain
-                    ? getPymolChainColor(ch.name, paletteIndex)
-                    : activeObjMeta?.baseColor || "#c68b59",
-                }}
-              >
-                /{ch.name}
-              </span>
-              <div className="inline-flex flex-col">
-                {/* Ruler */}
-                <div className="flex text-[9px] leading-none text-[#7c6d62]">
-                  {ch.residues.map((res, idx) => {
-                    const showNum = idx === 0 || (res.seq % 10 === 0 && !res.water);
-                    const lbl = showNum ? String(res.seq) : "";
-                    return (
-                      <span
-                        key={`rul-${idx}`}
-                        className="inline-block w-[11px] overflow-visible text-left"
-                      >
-                        {lbl}
-                      </span>
-                    );
-                  })}
-                </div>
-                {/* Sequence Letters */}
-                <div className="flex">
-                  {ch.residues.map((res, idx) => {
-                    const isSel = selectedSet.has(keyStr(ch.name, res.seq, res.icode));
-                    const cls = isSel
-                      ? "bg-[#8c5a32] text-[#f2eae4]"
-                      : res.water
-                        ? "text-sky-400/70 hover:bg-[#2b231e]"
-                        : res.het
-                          ? "text-amber-300 hover:bg-[#2b231e]"
-                          : "text-[#f2eae4] hover:bg-[#2b231e]";
-                    return (
-                      <span
-                        key={`${ch.name}-${res.seq}-${res.icode}-${idx}`}
-                        title={`${ch.name}:${res.resn} ${res.seq}${res.icode}`}
-                        onMouseDown={(e) => handleMouseDown(e, ch, idx)}
-                        onMouseEnter={() => handleMouseEnter(ch, idx)}
-                        className={`inline-block w-[11px] cursor-pointer text-center leading-4 ${cls}`}
-                      >
-                        {res.code}
-                      </span>
-                    );
-                  })}
+          {chains.map((ch) => {
+            const totalRes = ch.residues.length;
+            const virtualize = totalRes > SEQ_VIRTUAL_THRESHOLD;
+            const rawStart = virtualize
+              ? Math.floor(Math.max(0, viewport.left - CHAIN_LABEL_PX) / COL_W)
+              : 0;
+            const visCount = virtualize ? Math.ceil(Math.max(320, viewport.width) / COL_W) : totalRes;
+            const startIdx = virtualize ? Math.max(0, rawStart - SEQ_OVERSCAN) : 0;
+            const endIdx = virtualize ? Math.min(totalRes, rawStart + visCount + SEQ_OVERSCAN) : totalRes;
+            const visibleResidues = virtualize ? ch.residues.slice(startIdx, endIdx) : ch.residues;
+            const trackStyle = virtualize
+              ? { width: totalRes * COL_W, position: "relative" as const }
+              : undefined;
+            const offsetStyle =
+              virtualize && startIdx > 0
+                ? { transform: `translateX(${startIdx * COL_W}px)` }
+                : undefined;
+
+            return (
+              <div key={ch.name} className="flex items-start gap-2 whitespace-nowrap">
+                <span
+                  className="inline-block w-14 shrink-0 pt-3 text-[11px] font-bold"
+                  style={{
+                    color: colorByChain
+                      ? getPymolChainColor(ch.name, paletteIndex)
+                      : activeObjMeta?.baseColor || "#c68b59",
+                  }}
+                >
+                  /{ch.name}
+                </span>
+                <div className="inline-flex flex-col" style={trackStyle}>
+                  <div style={offsetStyle}>
+                    {/* Ruler */}
+                    <div className="flex text-[9px] leading-none text-[#7c6d62]">
+                      {visibleResidues.map((res, localIdx) => {
+                        const idx = startIdx + localIdx;
+                        const showNum = idx === 0 || (res.seq % 10 === 0 && !res.water);
+                        const lbl = showNum ? String(res.seq) : "";
+                        return (
+                          <span
+                            key={`rul-${idx}`}
+                            className="inline-block w-[11px] overflow-visible text-left"
+                          >
+                            {lbl}
+                          </span>
+                        );
+                      })}
+                    </div>
+                    {/* Sequence Letters */}
+                    <div className="flex">
+                      {visibleResidues.map((res, localIdx) => {
+                        const idx = startIdx + localIdx;
+                        const isSel = selectedSet.has(keyStr(ch.name, res.seq, res.icode));
+                        const cls = isSel
+                          ? "bg-[#8c5a32] text-[#f2eae4]"
+                          : res.water
+                            ? "text-sky-400/70 hover:bg-[#2b231e]"
+                            : res.het
+                              ? "text-amber-300 hover:bg-[#2b231e]"
+                              : "text-[#f2eae4] hover:bg-[#2b231e]";
+                        return (
+                          <span
+                            key={`${ch.name}-${res.seq}-${res.icode}-${idx}`}
+                            title={`${ch.name}:${res.resn} ${res.seq}${res.icode}`}
+                            onMouseDown={(e) => handleMouseDown(e, ch, idx)}
+                            onMouseEnter={() => handleMouseEnter(ch, idx)}
+                            className={`inline-block w-[11px] cursor-pointer text-center leading-4 ${cls}`}
+                          >
+                            {res.code}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </div>
                 </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>
   );
-}
+});
+
+export default SequenceStrip;

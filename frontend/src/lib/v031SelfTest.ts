@@ -27,6 +27,7 @@ import {
   COMMAND_TOPIC_HELP,
   parseCommand,
   splitCommandStatements,
+  splitConsoleScriptLines,
   type ParsedCommand,
 } from "./commands";
 import {
@@ -37,12 +38,14 @@ import {
   normalizeSequenceMode,
 } from "./chainSelection";
 import { applyNonDestructiveColor } from "./layerStyling";
+import { EMPTY_SUPERPOSE_STATE, formatPairLoadLog, summarizePairMetrics } from "./pairMetrics";
 import { resolvePymolColor } from "./pymolColors";
 import {
   chainCopyName,
   extractSingleChainTarget,
   occludedChainsFor,
   parseSelectionExpr,
+  resolveObjectChainRef,
   resolveObjectPrefixExpr,
 } from "./selection";
 import {
@@ -765,6 +768,149 @@ function testChainsMode(): void {
   check(freeObjectName("5FJV_chain_A", ["5fjv_chain_a", "5FJV_chain_A_2"]) === "5FJV_chain_A_3", "collision -> next suffix");
 }
 
+function testMultiLinePasteAndChainRms(): void {
+  // Multi-line console script splitting: skips blanks & # comment lines, keeps #hex colors & quote-aware ;
+  const pasted = [
+    "# Setup scene",
+    "",
+    "  color #FF5500, 2F0A_model and chain A ; show cartoon, 2F0A_model",
+    'select lbl, "a;b" # trailing text stays with statement',
+    "# another comment",
+    "rms 2F0A_model/A, 2F0A_native/A",
+    "rms_chains 2F0A_model, 2F0A_native",
+    "per_chain_rms 2F0A_model, 2F0A_native, tm",
+  ].join("\r\n");
+  const stmts = splitConsoleScriptLines(pasted);
+  check(
+    stmts.length === 6 &&
+      stmts[0] === "color #FF5500, 2F0A_model and chain A" &&
+      stmts[1] === "show cartoon, 2F0A_model" &&
+      stmts[2] === 'select lbl, "a;b" # trailing text stays with statement' &&
+      stmts[3] === "rms 2F0A_model/A, 2F0A_native/A" &&
+      stmts[4] === "rms_chains 2F0A_model, 2F0A_native" &&
+      stmts[5] === "per_chain_rms 2F0A_model, 2F0A_native, tm",
+    `splitConsoleScriptLines failed: ${JSON.stringify(stmts)}`
+  );
+
+  // Parsing rms_chains / per_chain_rms / match_chains objective / chain-scoped rms
+  parses("rms_chains", (p) => p.type === "rms_chains" && !p.mobile && !p.objective);
+  parses("rms_chains tm", (p) => p.type === "rms_chains" && !p.mobile && p.objective === "tm");
+  parses(
+    "rms_chains 2F0A_model, 2F0A_native",
+    (p) => p.type === "rms_chains" && p.mobile === "2F0A_model" && p.target === "2F0A_native"
+  );
+  parses(
+    "per_chain_rms 2F0A_model, 2F0A_native, rmsd",
+    (p) => p.type === "rms_chains" && p.mobile === "2F0A_model" && p.objective === "rmsd"
+  );
+  parses(
+    "match_chains 2F0A_model, 2F0A_native, rmsd",
+    (p) => p.type === "match_chains" && p.mobile === "2F0A_model" && p.objective === "rmsd"
+  );
+  parses(
+    "match_chains tm",
+    (p) => p.type === "match_chains" && !p.mobile && p.objective === "tm"
+  );
+  parses(
+    "rms 2F0A_model/A, 2F0A_native/A",
+    (p) => p.type === "rms" && p.objA === "2F0A_model/A" && p.objB === "2F0A_native/A"
+  );
+  parses(
+    "rms_cur 2F0A_model chain B, 2F0A_native chain D",
+    (p) => p.type === "rms_cur" && p.objA === "2F0A_model chain B" && p.objB === "2F0A_native chain D"
+  );
+  rejects("rms_chains foo");
+
+  // resolveObjectChainRef across whole objects & chain-scoped syntax
+  const objs = [
+    { sessionId: "s1", name: "2F0A_model" },
+    { sessionId: "s2", name: "2F0A_native" },
+  ];
+  const r0 = resolveObjectChainRef("2F0A_model", objs);
+  check(r0?.sessionId === "s1" && !r0.chain, "whole object ref");
+  const r1 = resolveObjectChainRef("2F0A_model/A", objs);
+  check(r1?.sessionId === "s1" && r1.chain === "A", "slash chain ref");
+  const r2 = resolveObjectChainRef("/2F0A_model//C", objs);
+  check(r2?.sessionId === "s1" && r2.chain === "C", "triple-slash chain ref");
+  const r3 = resolveObjectChainRef("2F0A_model and chain B", objs);
+  check(r3?.sessionId === "s1" && r3.chain === "B", "and-chain ref");
+  const r4 = resolveObjectChainRef("2F0A_native chain D", objs);
+  check(r4?.sessionId === "s2" && r4.chain === "D", "space-chain ref");
+  check(resolveObjectChainRef("unknown_obj/A", objs) === null, "unknown object returns null");
+  let threwSub = false;
+  try {
+    resolveObjectChainRef("2F0A_model and resi 10", objs);
+  } catch {
+    threwSub = true;
+  }
+  check(threwSub, "non-chain residue selection rejects in resolveObjectChainRef");
+
+  check(CONSOLE_COMMAND_NAMES.includes("rms_chains"), "autocomplete includes rms_chains");
+  check(CONSOLE_COMMAND_NAMES.includes("per_chain_rms"), "autocomplete includes per_chain_rms");
+  check(Boolean(COMMAND_TOPIC_HELP.rms_chains), "help topic includes rms_chains");
+}
+
+function testPairMetricsAndPasteStorm(): void {
+  // Both TM and RMSD are always summarised together.
+  const sup = {
+    pdb_id: "2F0A",
+    category: "Homo4Mers",
+    complex_tm: 0.8123,
+    complex_rmsd: 3.214,
+    complex_pruned_rmsd: 1.1,
+    chains: [
+      { model_chain: "A", native_chain: "B", tm_score: 0.9, rmsd: 1.0 },
+      { model_chain: "B", native_chain: "A", tm_score: 0.7, rmsd: 3.0 },
+    ],
+    rmsd_chains: [
+      { model_chain: "A", native_chain: "A", rmsd: 2.0, pruned_rmsd: 1.0 },
+      { model_chain: "B", native_chain: "B", rmsd: 4.0, pruned_rmsd: 2.0 },
+    ],
+  };
+  const m = summarizePairMetrics(sup);
+  check(m.complexTm === 0.8123 && m.complexRmsd === 3.214, "pair metrics keep complex TM + RMSD");
+  check(Math.abs((m.perChainTmMean ?? 0) - 0.8) < 1e-9, "per-chain TM mean");
+  check(Math.abs((m.perChainRmsdMean ?? 0) - 3.0) < 1e-9, "per-chain RMSD mean prefers RMSD-optimal chains");
+  check(Math.abs((m.perChainPrunedMean ?? 0) - 1.5) < 1e-9, "per-chain pruned mean");
+  const log = formatPairLoadLog(m, "tm", "complex", true);
+  check(/TM 0\.812/.test(log) && /RMSD 3\.21 Å/.test(log), `load log shows TM and RMSD: ${log}`);
+  check(/pruned 1\.10 Å/.test(log) && /per-chain RMSD 3\.00 Å/.test(log), "load log has pruned + per-chain RMSD");
+  check(/maps differ/.test(log), "load log flags diverging maps");
+  check(/RMSD \(Kabsch\)/.test(formatPairLoadLog(m, "rmsd", "complex", false)), "load log names RMSD frame");
+  const empty = summarizePairMetrics({ chains: [], complex_tm: null, complex_rmsd: Number.NaN });
+  check(empty.complexTm === null && empty.complexRmsd === null && empty.perChainRmsdMean === null, "missing metrics -> null");
+  check(/TM — • RMSD —/.test(formatPairLoadLog(empty, "tm", "complex", false)), "missing metrics render as dashes");
+  check(EMPTY_SUPERPOSE_STATE.active === false && EMPTY_SUPERPOSE_STATE.metrics === null, "empty superpose state");
+
+  // Oversized hostile paste: 64 lines, invalid commands mixed in; parse must never throw out of the splitter.
+  const lines: string[] = [];
+  for (let i = 0; i < 64; i++) {
+    if (i % 8 === 0) lines.push(`# comment ${i}`);
+    else if (i % 8 === 1) lines.push("");
+    else if (i % 8 === 2) lines.push(`bogus_cmd_${i} ;;; ???`);
+    else if (i % 8 === 3) lines.push(`color #ff00${(i % 10).toString()}0, chain A; show sticks, resi ${i}`);
+    else if (i % 8 === 4) lines.push(`alter chain A, chain='TOOLONG'`);
+    else if (i % 8 === 5) lines.push(`select s${i}, resi ${i}-${i + 5}`);
+    else if (i % 8 === 6) lines.push(`rms_chains m${i}, n${i}`);
+    else lines.push("../../etc/passwd");
+  }
+  const stmts = splitConsoleScriptLines(lines.join(String.fromCharCode(13, 10)));
+  check(stmts.length === 8 * 8, `paste storm statements = ${stmts.length}`);
+  check(!stmts.some((x) => x.startsWith("#") || x === ""), "comments/blank lines skipped");
+  check(stmts.includes("color #ff0030, chain A"), "#hex color kept intact by the splitter");
+  let ok = 0;
+  let rejected = 0;
+  for (const st of stmts) {
+    try {
+      parseCommand(st);
+      ok++;
+    } catch {
+      rejected++;
+    }
+  }
+  check(ok + rejected === stmts.length && rejected >= 24, `paste storm: ${ok} parsed, ${rejected} rejected cleanly`);
+}
+
 export function runV031SelfTest(): string {
   failures.length = 0;
   checks = 0;
@@ -777,6 +923,8 @@ export function runV031SelfTest(): string {
     ["camera", testCameraMath],
     ["undo-redo", testUndoRedoEndurance],
     ["chains-mode", testChainsMode],
+    ["multiline-chain-rms", testMultiLinePasteAndChainRms],
+    ["pair-metrics-paste-storm", testPairMetricsAndPasteStorm],
   ];
   for (const [name, fn] of sections) {
     try {
