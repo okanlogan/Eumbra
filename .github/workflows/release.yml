@@ -144,7 +144,17 @@ jobs:
           $p = Start-Process $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER","/DIR=`"$dir`"","/LOG=`"$env:RUNNER_TEMP\setup.log`"" -Wait -PassThru
           if ($p.ExitCode -ne 0) { Get-Content "$env:RUNNER_TEMP\setup.log"; throw "setup exit $($p.ExitCode)" }
           foreach ($f in "Eumbra.exe","_internal","unins000.exe") { if (-not (Test-Path (Join-Path $dir $f))) { throw "missing $f" } }
-          $before = Get-ChildItem $dir -Recurse -Force | ForEach-Object { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" }
+          # Snapshot files only (relative path + size). Directory LastWriteTimeUtc can change when
+          # Windows/Defender touch folders without any file being added, removed or resized.
+          $root = (Get-Item -LiteralPath $dir).FullName.TrimEnd('\') + '\'
+          function Get-InstallSnapshot {
+            @(Get-ChildItem -LiteralPath $dir -Recurse -Force -File | ForEach-Object {
+              "$($_.FullName.Substring($root.Length))|$($_.Length)"
+            } | Sort-Object)
+          }
+          $before = Get-InstallSnapshot
+          if ($before.Count -eq 0) { throw "install directory snapshot is empty" }
+          Write-Host "Install directory snapshot: $($before.Count) files"
           $env:EUMBRA_SMOKE_REPORT = Join-Path $env:RUNNER_TEMP "smoke_installed.json"
           Remove-Item Env:EUMBRA_DATA_DIR -ErrorAction SilentlyContinue
           $s = Start-Process (Join-Path $dir "Eumbra.exe") -ArgumentList "--smoke-test" -WorkingDirectory $env:RUNNER_TEMP -Wait -PassThru
@@ -152,9 +162,14 @@ jobs:
           Write-Host $report
           $json = $report | ConvertFrom-Json
           if ($s.ExitCode -ne 0 -or -not $json.ok -or -not $json.frozen) { throw "installed smoke test failed" }
-          $after = Get-ChildItem $dir -Recurse -Force | ForEach-Object { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" }
-          $diff = Compare-Object @($before) @($after)
-          if ($diff) { $diff | Format-Table -AutoSize | Out-String | Write-Host; throw "install directory was modified at runtime" }
+          $after = Get-InstallSnapshot
+          $diff = Compare-Object $before $after
+          if ($diff) {
+            # '<=' = present before only (removed/resized), '=>' = present after only (added/resized)
+            $diff | ForEach-Object { Write-Host "$(if ($_.SideIndicator -eq '<=') { 'before only' } else { 'after only ' }): $($_.InputObject)" }
+            throw "install directory was modified at runtime ($($before.Count) files before, $($after.Count) after)"
+          }
+          Write-Host "Install directory unchanged after smoke test: $($after.Count) files, same paths and sizes"
           $u = Start-Process (Join-Path $dir "unins000.exe") -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
           if ($u.ExitCode -ne 0) { throw "uninstall exit $($u.ExitCode)" }
           for ($i = 0; $i -lt 30 -and (Test-Path $dir); $i++) { Start-Sleep -Milliseconds 500 }

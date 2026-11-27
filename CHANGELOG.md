@@ -5,6 +5,25 @@ All notable changes to **Eumbra** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-11-27
+
+### Added
+- **Windows installer:** `Eumbra-v0.3.3-win64-setup.exe`, built with Inno Setup 6 from `packaging/eumbra.iss`. The fixed AppId `{348922AE-6874-4D88-AEA4-B7F9255499E2}` makes upgrades install in place. It installs per-user by default (`%LOCALAPPDATA%\Programs\Eumbra`), or for all users under `Program Files` when run as admin. It adds the `.eumbra` file association, a Start Menu entry and an optional Desktop shortcut, and closes a running Eumbra on upgrade and uninstall.
+- **macOS disk image:** `Eumbra-v0.3.3-macos-arm64.dmg` (compressed UDZO), containing `Eumbra.app` and an `Applications` shortcut for drag-and-drop install. `Info.plist` declares the `org.eumbra.session` document type for `.eumbra` files, and `argv_emulation` passes a Finder-opened file to the app.
+- **Linux package:** `Eumbra-v0.3.3-linux-x64.deb` installs the app to `/opt/eumbra` with an `/usr/bin/eumbra` launcher, a `.desktop` menu entry, the `application/x-eumbra` MIME definition and hicolor icons. Remove it with `apt remove eumbra`.
+- **Open on launch:** double-clicking a `.eumbra` file, or running `Eumbra <file>.eumbra`, opens that session in the Workbench through a one-shot `POST /api/sessions/launch-file` handoff.
+- **Installer and path tests:** `backend/tests/test_frozen_paths.py` covers the frozen data and working-directory rules on Windows, macOS and Linux, plus the installer scripts, the file names and the `.deb` layout.
+
+### Changed
+- **Frozen data directory:**
+  - Windows: `%LOCALAPPDATA%\Eumbra`, with a one-time migration from `%APPDATA%\Eumbra`.
+  - Linux: `$XDG_DATA_HOME/eumbra`, by default `~/.local/share/eumbra`, with a one-time migration from `~/.local/share/Eumbra`.
+  - macOS: unchanged (`~/Library/Application Support/Eumbra`).
+  - The app never writes inside its install directory.
+- **Working directory:** when Eumbra is launched from its read-only install directory or from a non-writable folder, it starts in `~/Documents` (or `~`), so relative save paths still work.
+- **`--smoke` output:** the GUI smoke result (`smoke_result.json`) is now written to the data directory, or to `EUMBRA_SMOKE_RESULT` when that is set.
+- **Release workflow:** `.github/workflows/release.yml` builds all six platform assets (installer plus portable archive per OS) and checks each installer by installing it, running the smoke test, confirming the install directory is unchanged, and uninstalling or detaching. It then publishes all six.
+
 ## [0.3.2] - 2026-11-27
 
 ### Added

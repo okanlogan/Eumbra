@@ -1,6 +1,6 @@
-# Eumbra — Structural Bioinformatics Desktop Suite (`v0.3.2`)
+# Eumbra — Structural Bioinformatics Desktop Suite (`v0.3.3`)
 
-![Version](https://img.shields.io/badge/version-v0.3.2-c68b59)
+![Version](https://img.shields.io/badge/version-v0.3.3-c68b59)
 ![License](https://img.shields.io/badge/license-MIT-10b981)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-0284c7)
 ![Python](https://img.shields.io/badge/python-3.11%2B-3776ab)
@@ -56,14 +56,14 @@ Repository: **https://github.com/okanlogan/Eumbra**
 
 ## Quick Start
 
-### Option A: Standalone Cross-Platform Releases (`v0.3.2`)
+### Option A: Standalone Cross-Platform Releases (`v0.3.3`)
 1. Download the archive for your OS from **[Eumbra Releases](https://github.com/okanlogan/Eumbra/releases)**:
-   - **Windows (x64), recommended — installer:** `Eumbra-v<version>-win64-setup.exe` (from the first release after v0.3.2) → run it, no admin rights needed. It installs per-user to `%LOCALAPPDATA%\Programs\Eumbra` (administrators can choose `Program Files` for all users), adds a Start Menu entry, an optional Desktop shortcut and the `.eumbra` file association, and upgrades in place. Uninstall from *Settings → Apps*; your data in `%LOCALAPPDATA%\Eumbra` is kept. Silent: `setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER`.
-   - **Windows (x64), portable:** `Eumbra-v0.3.2-win64.zip` → extract anywhere and run **`Eumbra\Eumbra.exe`** (leave the `_internal` folder next to it).
-   - **macOS (Apple Silicon), recommended — disk image:** `Eumbra-v<version>-macos-arm64.dmg` (from the first release after v0.3.2) → open it and drag **`Eumbra.app`** onto the **Applications** shortcut. `.eumbra` files open in Eumbra on double-click.
-   - **macOS (Apple Silicon), portable:** `Eumbra-v0.3.2-macos-arm64.zip` → extract and open **`Eumbra.app`**
-   - **Linux (x64, Debian/Ubuntu), recommended — package:** `Eumbra-v<version>-linux-x64.deb` (from the first release after v0.3.2) → `sudo apt install ./Eumbra-v<version>-linux-x64.deb`. Installs to `/opt/eumbra` with an `eumbra` command (`eumbra session.eumbra`), an application-menu entry and the `.eumbra` MIME type; remove with `sudo apt remove eumbra` (your data is kept).
-   - **Linux (x64), portable:** `Eumbra-v0.3.2-linux-x64.tar.gz` → extract and run **`./Eumbra/Eumbra`**
+   - **Windows (x64), recommended — installer:** `Eumbra-v0.3.3-win64-setup.exe` → run it, no admin rights needed. It installs per-user to `%LOCALAPPDATA%\Programs\Eumbra` (administrators can choose `Program Files` for all users), adds a Start Menu entry, an optional Desktop shortcut and the `.eumbra` file association, and upgrades in place. Uninstall from *Settings → Apps*; your data in `%LOCALAPPDATA%\Eumbra` is kept. Silent: `setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER`.
+   - **Windows (x64), portable:** `Eumbra-v0.3.3-win64.zip` → extract anywhere and run **`Eumbra\Eumbra.exe`** (leave the `_internal` folder next to it).
+   - **macOS (Apple Silicon), recommended — disk image:** `Eumbra-v0.3.3-macos-arm64.dmg` → open it and drag **`Eumbra.app`** onto the **Applications** shortcut. `.eumbra` files open in Eumbra on double-click.
+   - **macOS (Apple Silicon), portable:** `Eumbra-v0.3.3-macos-arm64.zip` → extract and open **`Eumbra.app`**
+   - **Linux (x64, Debian/Ubuntu), recommended — package:** `Eumbra-v0.3.3-linux-x64.deb` → `sudo apt install ./Eumbra-v0.3.3-linux-x64.deb`. Installs to `/opt/eumbra` with an `eumbra` command (`eumbra session.eumbra`), an application-menu entry and the `.eumbra` MIME type; remove with `sudo apt remove eumbra` (your data is kept).
+   - **Linux (x64), portable:** `Eumbra-v0.3.3-linux-x64.tar.gz` → extract and run **`./Eumbra/Eumbra`**
 2. Runtime notes:
    - Windows 10/11 uses Microsoft Edge **WebView2 Runtime** (pre-installed on modern Windows).
    - User configuration, installed tools (`bin/`), and temporary workspaces are stored per user, never in the install folder: `%LOCALAPPDATA%\Eumbra` (Windows; an older `%APPDATA%\Eumbra` config is migrated once), `$XDG_DATA_HOME/eumbra`, by default `~/.local/share/eumbra` (Linux; an older `~/.local/share/Eumbra` is migrated once), or `~/Library/Application Support/Eumbra` (macOS). Relative save paths resolve against `~/Documents` (or `~`) when Eumbra is started from a shortcut, the Dock or a file association.
@@ -92,7 +92,7 @@ python eumbra.py
 ```powershell
 python packaging/build.py
 ```
-This regenerates `docs/Eumbra_Command_Reference.pdf`, builds `frontend/dist`, runs PyInstaller (`packaging/eumbra.spec`), outputs `dist/Eumbra/`, and packages the OS release archive under `release/` (`Eumbra-v0.3.2-win64.zip`, `Eumbra-v0.3.2-linux-x64.tar.gz`, or `Eumbra-v0.3.2-macos-arm64.zip`). It then builds the native installer for the host OS (skip with `--skip-installer`; a missing tool is logged and skipped):
+This regenerates `docs/Eumbra_Command_Reference.pdf`, builds `frontend/dist`, runs PyInstaller (`packaging/eumbra.spec`), outputs `dist/Eumbra/`, and packages the OS release archive under `release/` (`Eumbra-v0.3.3-win64.zip`, `Eumbra-v0.3.3-linux-x64.tar.gz`, or `Eumbra-v0.3.3-macos-arm64.zip`). It then builds the native installer for the host OS (skip with `--skip-installer`; a missing tool is logged and skipped):
 
 | OS | Installer | Built with |
 |---|---|---|
@@ -108,7 +108,7 @@ This regenerates `docs/Eumbra_Command_Reference.pdf`, builds `frontend/dist`, ru
 Eumbra/
 ├── backend/
 │   ├── app.py                  # FastAPI factory, health check & SPA static mount
-│   ├── config.py               # App version (v0.3.2), frozen _MEIPASS & data paths
+│   ├── config.py               # App version (v0.3.3), frozen _MEIPASS & data paths
 │   ├── api/                    # REST routers: editor, analysis, scripts, batch, viewer, fetch, convert, export, help_docs, tools
 │   ├── core/                   # structure_io, editor, plots, pdf_manual, matcher, analyzer, jobs, export
 │   ├── engines/                # USalign, RMSD, SASA, PyMOL, VMD & external bioinformatics plugins
