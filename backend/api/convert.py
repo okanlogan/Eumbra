@@ -8,7 +8,12 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from ..core.structure_io import StructureError, convert_structure_file, is_analysis_structure_file
+from ..core.structure_io import (
+    SUPPORTED_ANALYSIS_FORMATS_LABEL,
+    StructureError,
+    convert_structure_file,
+    is_analysis_structure_file,
+)
 
 router = APIRouter(tags=["convert"])
 
@@ -37,7 +42,10 @@ def convert_batch(req: ConvertRequest):
             expanded.append(p)
 
     if not expanded:
-        raise HTTPException(status_code=400, detail="No supported structure files (.pdb/.ent/.cif/.mmcif/.gz) found")
+        raise HTTPException(
+            status_code=400,
+            detail=f"No supported structure files ({SUPPORTED_ANALYSIS_FORMATS_LABEL}) found",
+        )
 
     results = []
     for src in expanded:

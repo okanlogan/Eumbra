@@ -67,7 +67,7 @@ export async function installTool(toolId: string): Promise<{ tool: ToolStatus }>
 export async function uploadFiles(
   files: File[],
   relativePaths?: string[]
-): Promise<{ upload_id: string; count: number; files: string[]; is_zip: boolean }> {
+): Promise<{ upload_id: string; count: number; files: string[]; is_archive?: boolean; is_zip: boolean }> {
   const fd = new FormData();
   files.forEach((f) => fd.append("files", f));
   if (relativePaths && relativePaths.length === files.length) {
@@ -77,7 +77,7 @@ export async function uploadFiles(
 }
 
 export async function startBatch(payload: {
-  source_type: "sample" | "zip" | "folder" | "files" | "upload";
+  source_type: "sample" | "archive" | "zip" | "folder" | "files" | "upload";
   path?: string;
   paths?: string[];
   upload_id?: string;
@@ -154,16 +154,34 @@ export async function superposePair(payload: {
   });
 }
 
-export async function fetchRemoteStructure(query: string): Promise<{
+export async function fetchRemoteStructure(
+  query: string,
+  options?: {
+    source?: "auto" | "rcsb" | "alphafold";
+    assembly?: "assembly1" | "asymmetric";
+    fmt?: "cif" | "pdb";
+    includePae?: boolean;
+  }
+): Promise<{
   source: string;
   id: string;
+  uniprot?: string;
   filename: string;
   format: string;
+  assembly?: string;
   data: string;
   organism?: string;
   gene?: string;
+  warnings?: string[];
+  pae?: import("../types/api").PaeData | null;
+  pae_warning?: string | null;
 }> {
-  return requestJson(`/api/fetch?query=${encodeURIComponent(query)}`);
+  const params = new URLSearchParams({ query });
+  if (options?.source) params.set("source", options.source);
+  if (options?.assembly) params.set("assembly", options.assembly);
+  if (options?.fmt) params.set("fmt", options.fmt);
+  if (options?.includePae !== undefined) params.set("include_pae", String(options.includePae));
+  return requestJson(`/api/fetch?${params.toString()}`);
 }
 
 export async function convertFiles(payload: {
@@ -207,6 +225,59 @@ export async function exportDataAsBlob(kind: "xlsx" | "csv", jobId: string): Pro
     throw new Error(`Export failed: HTTP ${resp.status}`);
   }
   return await resp.blob();
+}
+
+export async function exportTextReport(
+  kind: "markdown" | "latex",
+  jobId: string,
+  outputPath?: string
+): Promise<{ status: string; filename: string; path: string | null; content: string }> {
+  return requestJson(`/api/export/${kind}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ job_id: jobId, output_path: outputPath || null }),
+  });
+}
+
+export async function uploadPaeJson(
+  file: File,
+  sessionId?: string
+): Promise<import("../types/api").PaeData> {
+  const fd = new FormData();
+  fd.append("file", file);
+  if (sessionId) fd.append("session_id", sessionId);
+  return requestJson("/api/analysis/pae", { method: "POST", body: fd });
+}
+
+export async function parsePaeText(
+  data: string,
+  sessionId?: string
+): Promise<import("../types/api").PaeData> {
+  return requestJson("/api/analysis/pae-text", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ data, session_id: sessionId || null }),
+  });
+}
+
+export async function fetchCaDeviation(payload: {
+  native_sid: string;
+  model_sid: string;
+  fit?: boolean;
+  chain_mapping?: Record<string, string>;
+  objective?: "rmsd" | "tm";
+}): Promise<import("../types/api").CaDeviationResponse> {
+  return requestJson("/api/analysis/ca-deviation", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchPlddtSummary(
+  sid: string
+): Promise<import("../types/api").PlddtSummary> {
+  return requestJson(`/api/analysis/${encodeURIComponent(sid)}/plddt`);
 }
 
 export async function exportChartToPath(dataUrl: string, outputPath: string): Promise<void> {
@@ -333,6 +404,21 @@ export async function editorApplyOp(
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
+  });
+}
+
+export async function editorRenameChains(
+  sid: string,
+  mapping: Record<string, string>
+): Promise<
+  EditorSessionSummary & {
+    op_info?: { mapping?: Record<string, string>; description?: string };
+  }
+> {
+  return requestJson(`/api/editor/${encodeURIComponent(sid)}/rename-chains`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mapping }),
   });
 }
 

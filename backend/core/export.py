@@ -30,6 +30,8 @@ ALL_DATA_COLUMNS = [
     "Per_Chain_RMSD_List",
     "RMSD_Chain_Mapping",
     "Complex_Pruned_RMSD",
+    "Complex_lDDT",
+    "Per_Chain_lDDT",
 ]
 
 NUMERIC_METRIC_COLUMNS = [
@@ -46,6 +48,8 @@ NUMERIC_METRIC_COLUMNS = [
     "Model_Interface_SASA",
     "Native_Norm_Interface_SASA",
     "Complex_Pruned_RMSD",
+    "Complex_lDDT",
+    "Per_Chain_lDDT",
 ]
 
 PER_CHAIN_COLUMNS = [
@@ -55,6 +59,7 @@ PER_CHAIN_COLUMNS = [
     "Native_Chain",
     "TM",
     "RMSD",
+    "lDDT",
     "Native_SASA",
     "Model_SASA",
 ]
@@ -104,6 +109,8 @@ def build_export_dataframes(job: BatchJob) -> dict[str, pd.DataFrame]:
                 if r.status == "ok"
                 else f"ERROR: {r.error or 'failed'}",
                 "Complex_Pruned_RMSD": r.complex_pruned_rmsd,
+                "Complex_lDDT": r.complex_lddt,
+                "Per_Chain_lDDT": r.per_chain_lddt_mean,
             }
         )
         for ch in r.chains:
@@ -115,6 +122,7 @@ def build_export_dataframes(job: BatchJob) -> dict[str, pd.DataFrame]:
                     "Native_Chain": ch.native_chain,
                     "TM": ch.tm_score,
                     "RMSD": ch.rmsd,
+                    "lDDT": ch.lddt,
                     "Native_SASA": ch.native_sasa,
                     "Model_SASA": ch.model_sasa,
                 }
@@ -128,7 +136,7 @@ def build_export_dataframes(job: BatchJob) -> dict[str, pd.DataFrame]:
             all_df[col] = pd.to_numeric(all_df[col], errors="coerce").astype("float64")
 
     per_chain_df = pd.DataFrame(chain_rows, columns=PER_CHAIN_COLUMNS)
-    for col in ("TM", "RMSD", "Native_SASA", "Model_SASA"):
+    for col in ("TM", "RMSD", "lDDT", "Native_SASA", "Model_SASA"):
         per_chain_df[col] = pd.to_numeric(per_chain_df[col], errors="coerce").astype("float64")
 
     # Category_Summary sheet (Category, N, Mean & SD for every numeric metric)
@@ -189,3 +197,170 @@ def export_csv(job: BatchJob, output_path: Path) -> Path:
     all_df = build_export_dataframes(job)["All_Data"]
     all_df.to_csv(output_path, index=False)
     return output_path
+
+
+def _fmt_num(val: float | int | None, digits: int = 3) -> str:
+    if val is None or pd.isna(val):
+        return "—"
+    return f"{float(val):.{digits}f}"
+
+
+def _escape_md(text: str) -> str:
+    return str(text).replace("|", "\\|").replace("\n", " ").strip()
+
+
+def _escape_tex(text: str) -> str:
+    s = str(text)
+    for ch, rep in (
+        ("\\", r"\textbackslash{}"),
+        ("&", r"\&"),
+        ("%", r"\%"),
+        ("$", r"\$"),
+        ("#", r"\#"),
+        ("_", r"\_"),
+        ("{", r"\{"),
+        ("}", r"\}"),
+        ("~", r"\textasciitilde{}"),
+        ("^", r"\textasciicircum{}"),
+    ):
+        s = s.replace(ch, rep)
+    return s
+
+
+def export_markdown(job: BatchJob, output_path: Path | None = None) -> str:
+    """Render clean GitHub-Flavored Markdown benchmark and category summary tables."""
+    lines: list[str] = [
+        f"# Eumbra Benchmark Report — {_escape_md(job.source_label)}",
+        "",
+        "## Per-Complex Results",
+        "",
+        "| Category | PDB ID | Chains | Complex TM | Complex lDDT | Complex RMSD (Å) | Per-Chain RMSD (Å) | Native ΔSASA (Å²) | Model ΔSASA (Å²) | Chain Mapping |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---|",
+    ]
+    for r in job.results:
+        mapping = r.rmsd_chain_mapping or r.chain_mapping or "—"
+        if r.status != "ok":
+            mapping = f"ERROR: {r.error or 'failed'}"
+        lines.append(
+            "| "
+            + " | ".join(
+                [
+                    _escape_md(r.category),
+                    _escape_md(r.pdb_id),
+                    str(int(r.chain_count)),
+                    _fmt_num(r.complex_tm, 3),
+                    _fmt_num(r.complex_lddt, 3),
+                    _fmt_num(r.complex_rmsd, 2),
+                    _fmt_num(r.per_chain_rmsd_mean, 2),
+                    _fmt_num(r.native_interface_sasa, 1),
+                    _fmt_num(r.model_interface_sasa, 1),
+                    _escape_md(mapping),
+                ]
+            )
+            + " |"
+        )
+
+    sheets = build_export_dataframes(job)
+    summary_df = sheets.get("Category_Summary")
+    if summary_df is not None and not summary_df.empty:
+        lines.extend(
+            [
+                "",
+                "## Category Averages",
+                "",
+                "| Category | N | Mean Complex TM | Mean Complex lDDT | Mean Complex RMSD (Å) | Mean Native ΔSASA (Å²) | Mean Model ΔSASA (Å²) |",
+                "|---|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for _, row in summary_df.iterrows():
+            lines.append(
+                "| "
+                + " | ".join(
+                    [
+                        _escape_md(str(row["Category"])),
+                        str(int(row["N"])),
+                        _fmt_num(row.get("Complex_TM_Mean"), 3),
+                        _fmt_num(row.get("Complex_lDDT_Mean"), 3),
+                        _fmt_num(row.get("Complex_RMSD_Mean"), 2),
+                        _fmt_num(row.get("Native_Interface_SASA_Mean"), 1),
+                        _fmt_num(row.get("Model_Interface_SASA_Mean"), 1),
+                    ]
+                )
+                + " |"
+            )
+
+    md_text = "\n".join(lines) + "\n"
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(md_text, encoding="utf-8")
+    return md_text
+
+
+def export_latex(job: BatchJob, output_path: Path | None = None) -> str:
+    """Render publication-ready LaTeX (booktabs) benchmark and category summary tables."""
+    caption = _escape_tex(f"Structural benchmark results ({job.source_label})")
+    lines: list[str] = [
+        r"% Requires: \usepackage{booktabs}",
+        r"\begin{table}[htbp]",
+        r"\centering",
+        f"\\caption{{{caption}}}",
+        r"\begin{tabular}{llrrrrrrrr}",
+        r"\toprule",
+        r"Category & PDB ID & Chains & Complex TM & Complex lDDT & Complex RMSD (\AA) & Per-Chain RMSD (\AA) & Native $\Delta$SASA (\AA$^2$) & Model $\Delta$SASA (\AA$^2$) \\",
+        r"\midrule",
+    ]
+    for r in job.results:
+        lines.append(
+            " & ".join(
+                [
+                    _escape_tex(r.category),
+                    _escape_tex(r.pdb_id),
+                    str(int(r.chain_count)),
+                    _fmt_num(r.complex_tm, 3) if r.complex_tm is not None else "--",
+                    _fmt_num(r.complex_lddt, 3) if r.complex_lddt is not None else "--",
+                    _fmt_num(r.complex_rmsd, 2) if r.complex_rmsd is not None else "--",
+                    _fmt_num(r.per_chain_rmsd_mean, 2) if r.per_chain_rmsd_mean is not None else "--",
+                    _fmt_num(r.native_interface_sasa, 1) if r.native_interface_sasa is not None else "--",
+                    _fmt_num(r.model_interface_sasa, 1) if r.model_interface_sasa is not None else "--",
+                ]
+            )
+            + r" \\"
+        )
+
+    sheets = build_export_dataframes(job)
+    summary_df = sheets.get("Category_Summary")
+    if summary_df is not None and not summary_df.empty:
+        lines.append(r"\midrule")
+        lines.append(
+            r"\multicolumn{9}{l}{\textit{Category Averages}} \\"
+        )
+        for _, row in summary_df.iterrows():
+            lines.append(
+                " & ".join(
+                    [
+                        _escape_tex(str(row["Category"])),
+                        f"N={int(row['N'])}",
+                        "--",
+                        _fmt_num(row.get("Complex_TM_Mean"), 3).replace("—", "--"),
+                        _fmt_num(row.get("Complex_lDDT_Mean"), 3).replace("—", "--"),
+                        _fmt_num(row.get("Complex_RMSD_Mean"), 2).replace("—", "--"),
+                        _fmt_num(row.get("Per_Chain_RMSD_Mean"), 2).replace("—", "--"),
+                        _fmt_num(row.get("Native_Interface_SASA_Mean"), 1).replace("—", "--"),
+                        _fmt_num(row.get("Model_Interface_SASA_Mean"), 1).replace("—", "--"),
+                    ]
+                )
+                + r" \\"
+            )
+
+    lines.extend(
+        [
+            r"\bottomrule",
+            r"\end{tabular}",
+            r"\end{table}",
+        ]
+    )
+    tex_text = "\n".join(lines) + "\n"
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(tex_text, encoding="utf-8")
+    return tex_text

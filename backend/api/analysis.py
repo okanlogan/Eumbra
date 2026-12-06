@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from pydantic import BaseModel
 
 from ..core.editor import SESSIONS, EditorError, SessionNotFoundError
+from ..core.pae import PAEError, parse_pae_json
 from ..core.plots import (
+    compute_ca_deviation,
     compute_contact_map,
+    compute_plddt_summary,
     compute_ramachandran,
     compute_residue_profiles,
 )
@@ -16,10 +20,23 @@ from ..core.plots import (
 router = APIRouter(prefix="/analysis", tags=["analysis"])
 
 
+class PaeJsonPayloadRequest(BaseModel):
+    data: str
+    session_id: str | None = None
+
+
+class CaDeviationRequest(BaseModel):
+    native_sid: str
+    model_sid: str
+    fit: bool = False
+    chain_mapping: dict[str, str] | None = None
+    objective: Literal["rmsd", "tm"] = "rmsd"
+
+
 def _handle_err(exc: Exception) -> HTTPException:
     if isinstance(exc, SessionNotFoundError):
         return HTTPException(status_code=404, detail=str(exc))
-    if isinstance(exc, (EditorError, ValueError)):
+    if isinstance(exc, (EditorError, ValueError, PAEError)):
         return HTTPException(status_code=400, detail=str(exc))
     return HTTPException(status_code=500, detail=str(exc))
 
@@ -65,6 +82,69 @@ def get_residue_profiles(sid: str):
             sess.session_id,
             sess.name,
             source_path=sess.source_path,
+        )
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
+@router.get("/{sid}/plddt")
+def get_plddt_summary(sid: str):
+    try:
+        _sess, st = SESSIONS.get_editable_clone(sid)
+        return compute_plddt_summary(st)
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
+@router.post("/pae")
+async def parse_pae_upload(
+    file: UploadFile = File(...),
+    session_id: str | None = Form(default=None),
+):
+    raw = await file.read()
+    expected: int | None = None
+    if session_id:
+        try:
+            _sess, st = SESSIONS.get_editable_clone(session_id)
+            if len(st) > 0:
+                expected = sum(len(ch.get_polymer()) for ch in st[0])
+        except Exception:
+            expected = None
+    try:
+        return parse_pae_json(raw, expected_residues=expected)
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
+@router.post("/pae-text")
+def parse_pae_text(req: PaeJsonPayloadRequest):
+    expected: int | None = None
+    if req.session_id:
+        try:
+            _sess, st = SESSIONS.get_editable_clone(req.session_id)
+            if len(st) > 0:
+                expected = sum(len(ch.get_polymer()) for ch in st[0])
+        except Exception:
+            expected = None
+    try:
+        return parse_pae_json(req.data, expected_residues=expected)
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
+@router.post("/ca-deviation")
+def post_ca_deviation(req: CaDeviationRequest):
+    try:
+        nat_sess, nat_st = SESSIONS.get_editable_clone(req.native_sid)
+        mod_sess, mod_st = SESSIONS.get_editable_clone(req.model_sid)
+        return compute_ca_deviation(
+            nat_st,
+            mod_st,
+            native_name=nat_sess.name,
+            model_name=mod_sess.name,
+            fit=req.fit,
+            chain_mapping=req.chain_mapping,
+            objective=req.objective,
         )
     except Exception as exc:
         raise _handle_err(exc) from exc

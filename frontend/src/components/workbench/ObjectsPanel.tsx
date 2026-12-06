@@ -146,7 +146,7 @@ export default function ObjectsPanel({
               onClick: () => onAction(s.session_id, "delete_chain"),
             },
             {
-              label: "Rename Chain...",
+              label: "Rename / Swap Chains...",
               disabled: !s.editable,
               onClick: () => onAction(s.session_id, "rename_chain"),
             },

@@ -1,6 +1,6 @@
-# Eumbra — Structural Bioinformatics Desktop Suite (`v0.3.3`)
+# Eumbra — Structural Bioinformatics Desktop Suite (`v0.3.4`)
 
-![Version](https://img.shields.io/badge/version-v0.3.3-c68b59)
+![Version](https://img.shields.io/badge/version-v0.3.4-c68b59)
 ![License](https://img.shields.io/badge/license-MIT-10b981)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-0284c7)
 ![Python](https://img.shields.io/badge/python-3.11%2B-3776ab)
@@ -15,10 +15,11 @@ Repository: **https://github.com/okanlogan/Eumbra**
 ## Feature Highlights
 
 ### 1. Fovea 3D Workbench (`/`)
-- **Multi-Object Loading & Fetching:** Open `.pdb`, `.ent`, `.cif`, `.mmcif`, `.gz`, `.sdf`, `.mol2`, `.pdbqt`, `.pqr`, `.gro`, and `.xyz` files via **File → Open Structure...**, drag-and-drop, or `fetch <PDB_ID | UniProt_ID>` directly from **RCSB PDB** and **AlphaFold DB**.
+- **Multi-Object Loading & Fetching:** Open `.pdb`, `.ent`, `.pdb1`–`.pdb9` biological assemblies, `.cif`, `.mmcif`, BinaryCIF (`.bcif`), PDBML (`.xml`), gzip-compressed variants (`.gz`), `.sdf`, `.mol2`, `.pdbqt`, `.pqr`, `.gro`, and `.xyz` files via **File → Open Structure...**, drag-and-drop, or the Fovea 3D **Fetch** bar & console (`fetch <PDB_ID | UniProt_ID>`) supporting **RCSB PDB** (Biological Assembly 1 or Asymmetric Unit) and **AlphaFold DB** (model `.cif` + PAE `.json`).
+- **AlphaFold Confidence & Per-Residue Tools:** One-click **pLDDT Color** toggle with standard AlphaFold confidence palette (`>90`, `70–90`, `50–70`, `<50`) and viewport legend + mean pLDDT overlay, interactive 2D **PAE Heatmap** (`AF2`/`ColabFold`/`AF3` `.json`) alongside 3D, and an interactive **Per-Residue Cα Deviation** line plot whose points zoom directly to that residue in 3D.
 - **Molecular Styling & Presets:** Vibrant chain/element palettes (`48` categorized standard colors + custom runtime `set_color`), and one-click **`Cartoon`**, **`SecStruct`**, **`Surface (SES)`**, **`Atoms (VDW)`**, **`Sticks`**, and **`Publication`** presets.
 - **5-State Kabsch–Sander Secondary Structure & Live 3D Axis Gizmo:** Vectorized backbone `N-H···O=C` hydrogen-bond assignment classifying **α-Helix (`H`)**, **3₁₀-Helix (`G`)**, **β-Sheet (`E`)**, **Turn (`T`)**, and **Coil (`C`)** (`By SecStruct (5-State)`) even on structures without `HELIX`/`SHEET` header records, paired with an RGB `X / Y / Z` orientation triad synced live to the 3D camera.
-- **Non-Destructive Structure Editor & Alignment:** Clean up structures (`remove solvent`, `remove hydrogens`, `remove hetatm` preserving polymeric `MSE`, `keep standard AA`), delete/rename chains, crop or split chains into independent objects (`create`, `extract`, `split_chains`), step through **50-level unified Workbench Undo / Redo**, superpose multiple proteins in place with **BLOSUM62 + Kabsch Cα alignment** (`align`, `fit`, `rms`, `rms_cur`), and export clean `.pdb` or valid `.cif` files (`prepare_mmcif`).
+- **Non-Destructive Structure Editor & Alignment:** Clean up structures (`remove solvent`, `remove hydrogens`, `remove hetatm` preserving polymeric `MSE`, `keep standard AA`), delete/atomically rename & swap chains (`A ↔ B`, cycles), use clean **Chains**-only or **Residues** top strip views, crop or split chains into independent objects (`create`, `extract`, `split_chains`), step through **50-level unified Workbench Undo / Redo**, superpose multiple proteins in place with **BLOSUM62 + Kabsch Cα alignment** (`align`, `fit`, `rms`, `rms_cur`), and export clean `.pdb` or valid `.cif` files (`prepare_mmcif`).
 
 ### 2. `Eumbra >` Command Console & Script Runner
 - **Context-Aware `Tab` Autocomplete:** Completes commands, loaded object names, named selections, representations, presets (`cartoon`, `secstruct`, `surface`, `atoms`, `sticks`, `publication`), and palette colors with longest-common-prefix expansion.
@@ -35,8 +36,8 @@ Repository: **https://github.com/okanlogan/Eumbra**
 - **1-Click `Export All PNGs` (3×):** Exports `<name>_ramachandran_2d.png`, `<name>_ramachandran_3d.png`, `<name>_contact_map.png`, and `<name>_profiles.png` at 3× resolution into a chosen folder (or zipped bundle in browser mode), alongside per-tab **PNG (3×)**, **SVG**, and **CSV** exports.
 
 ### 4. Multimeric Batch Benchmarking & Format Converter (`/batch`, `/converter`, `/tools`)
-- **Batch Analysis:** Accepts ZIP archives, nested directories, or file pairs with case-insensitive PDB ID & AlphaFold (`fold_...`) pairing, computing **USalign** Complex & Per-Chain TM-score (with Hungarian monomer-TM fallback), BLOSUM62+Kabsch RMSD, Complex/Chain SASA, and half-BSA Interface SASA.
-- **Clean Machine-Readable Exports:** Produces multi-sheet Excel (`.xlsx`) and `.csv` workbooks (`All_Data`, `Per_Chain`, `Category_Summary`, and per-category sheets) with pure numeric cells ready for downstream analysis.
+- **Batch Analysis:** Accepts `.zip`, `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz2`, `.tar.xz`/`.txz`, `.tar`, `.7z`, and `.rar` archives, nested directories, or file pairs (including `.pdb1`–`.pdb9`, `.bcif`, PDBML `.xml`, and `.gz`) with case-insensitive PDB ID & AlphaFold (`fold_...`) pairing, computing **USalign** Complex & Per-Chain TM-score, decoupled float64 **RMSD**, superposition-independent **Cα-lDDT**, Shrake–Rupley Complex/Chain SASA, and Native/Model Interface $\Delta\text{SASA}$.
+- **Publication & Machine-Readable Exports:** One-click export to multi-sheet Excel (`.xlsx`), `.csv`, **Markdown**, and `booktabs` **LaTeX** tables, **SVG / PNG (3×)** Spatial Chain Topology diagrams, and interactive *TM-Score vs. Complex RMSD* scatter + category charts.
 - **Modular Plugin Registry:** Manage external binaries (`USalign`, `PyMOL`, `VMD`, `BLAST+`, `MUSCLE`, `Clustal Omega`, `HMMER`, `mkdssp`, `MODELLER`) from **Tool Manager**.
 
 ---
@@ -56,14 +57,14 @@ Repository: **https://github.com/okanlogan/Eumbra**
 
 ## Quick Start
 
-### Option A: Standalone Cross-Platform Releases (`v0.3.3`)
+### Option A: Standalone Cross-Platform Releases (`v0.3.4`)
 1. Download the archive for your OS from **[Eumbra Releases](https://github.com/okanlogan/Eumbra/releases)**:
-   - **Windows (x64), recommended — installer:** `Eumbra-v0.3.3-win64-setup.exe` → run it, no admin rights needed. It installs per-user to `%LOCALAPPDATA%\Programs\Eumbra` (administrators can choose `Program Files` for all users), adds a Start Menu entry, an optional Desktop shortcut and the `.eumbra` file association, and upgrades in place. Uninstall from *Settings → Apps*; your data in `%LOCALAPPDATA%\Eumbra` is kept. Silent: `setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER`.
-   - **Windows (x64), portable:** `Eumbra-v0.3.3-win64.zip` → extract anywhere and run **`Eumbra\Eumbra.exe`** (leave the `_internal` folder next to it).
-   - **macOS (Apple Silicon), recommended — disk image:** `Eumbra-v0.3.3-macos-arm64.dmg` → open it and drag **`Eumbra.app`** onto the **Applications** shortcut. `.eumbra` files open in Eumbra on double-click.
-   - **macOS (Apple Silicon), portable:** `Eumbra-v0.3.3-macos-arm64.zip` → extract and open **`Eumbra.app`**
-   - **Linux (x64, Debian/Ubuntu), recommended — package:** `Eumbra-v0.3.3-linux-x64.deb` → `sudo apt install ./Eumbra-v0.3.3-linux-x64.deb`. Installs to `/opt/eumbra` with an `eumbra` command (`eumbra session.eumbra`), an application-menu entry and the `.eumbra` MIME type; remove with `sudo apt remove eumbra` (your data is kept).
-   - **Linux (x64), portable:** `Eumbra-v0.3.3-linux-x64.tar.gz` → extract and run **`./Eumbra/Eumbra`**
+   - **Windows (x64), recommended — installer:** `Eumbra-v0.3.4-win64-setup.exe` → run it, no admin rights needed. It installs per-user to `%LOCALAPPDATA%\Programs\Eumbra` (administrators can choose `Program Files` for all users), adds a Start Menu entry, an optional Desktop shortcut and the `.eumbra` file association, and upgrades in place. Uninstall from *Settings → Apps*; your data in `%LOCALAPPDATA%\Eumbra` is kept. Silent: `setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER`.
+   - **Windows (x64), portable:** `Eumbra-v0.3.4-win64.zip` → extract anywhere and run **`Eumbra\Eumbra.exe`** (leave the `_internal` folder next to it).
+   - **macOS (Apple Silicon), recommended — disk image:** `Eumbra-v0.3.4-macos-arm64.dmg` → open it and drag **`Eumbra.app`** onto the **Applications** shortcut. `.eumbra` files open in Eumbra on double-click.
+   - **macOS (Apple Silicon), portable:** `Eumbra-v0.3.4-macos-arm64.zip` → extract and open **`Eumbra.app`**
+   - **Linux (x64, Debian/Ubuntu), recommended — package:** `Eumbra-v0.3.4-linux-x64.deb` → `sudo apt install ./Eumbra-v0.3.4-linux-x64.deb`. Installs to `/opt/eumbra` with an `eumbra` command (`eumbra session.eumbra`), an application-menu entry and the `.eumbra` MIME type; remove with `sudo apt remove eumbra` (your data is kept).
+   - **Linux (x64), portable:** `Eumbra-v0.3.4-linux-x64.tar.gz` → extract and run **`./Eumbra/Eumbra`**
 2. Runtime notes:
    - Windows 10/11 uses Microsoft Edge **WebView2 Runtime** (pre-installed on modern Windows).
    - User configuration, installed tools (`bin/`), and temporary workspaces are stored per user, never in the install folder: `%LOCALAPPDATA%\Eumbra` (Windows; an older `%APPDATA%\Eumbra` config is migrated once), `$XDG_DATA_HOME/eumbra`, by default `~/.local/share/eumbra` (Linux; an older `~/.local/share/Eumbra` is migrated once), or `~/Library/Application Support/Eumbra` (macOS). Relative save paths resolve against `~/Documents` (or `~`) when Eumbra is started from a shortcut, the Dock or a file association.
@@ -92,7 +93,7 @@ python eumbra.py
 ```powershell
 python packaging/build.py
 ```
-This regenerates `docs/Eumbra_Command_Reference.pdf`, builds `frontend/dist`, runs PyInstaller (`packaging/eumbra.spec`), outputs `dist/Eumbra/`, and packages the OS release archive under `release/` (`Eumbra-v0.3.3-win64.zip`, `Eumbra-v0.3.3-linux-x64.tar.gz`, or `Eumbra-v0.3.3-macos-arm64.zip`). It then builds the native installer for the host OS (skip with `--skip-installer`; a missing tool is logged and skipped):
+This regenerates `docs/Eumbra_Command_Reference.pdf`, builds `frontend/dist`, runs PyInstaller (`packaging/eumbra.spec`), outputs `dist/Eumbra/`, and packages the OS release archive under `release/` (`Eumbra-v0.3.4-win64.zip`, `Eumbra-v0.3.4-linux-x64.tar.gz`, or `Eumbra-v0.3.4-macos-arm64.zip`). It then builds the native installer for the host OS (skip with `--skip-installer`; a missing tool is logged and skipped):
 
 | OS | Installer | Built with |
 |---|---|---|
@@ -108,7 +109,7 @@ This regenerates `docs/Eumbra_Command_Reference.pdf`, builds `frontend/dist`, ru
 Eumbra/
 ├── backend/
 │   ├── app.py                  # FastAPI factory, health check & SPA static mount
-│   ├── config.py               # App version (v0.3.3), frozen _MEIPASS & data paths
+│   ├── config.py               # App version (v0.3.4), frozen _MEIPASS & data paths
 │   ├── api/                    # REST routers: editor, analysis, scripts, batch, viewer, fetch, convert, export, help_docs, tools
 │   ├── core/                   # structure_io, editor, plots, pdf_manual, matcher, analyzer, jobs, export
 │   ├── engines/                # USalign, RMSD, SASA, PyMOL, VMD & external bioinformatics plugins

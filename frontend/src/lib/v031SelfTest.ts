@@ -37,6 +37,17 @@ import {
   nextChainSelection,
   normalizeSequenceMode,
 } from "./chainSelection";
+import {
+  buildTopologyPublicationSvg,
+  parsePaeJson,
+  parsePlddtFromStructureText,
+} from "./alphafoldMetrics";
+import {
+  describeChainMapping,
+  remapDerivedChain,
+  swapDraftChains,
+  validateChainRenameDraft,
+} from "./chainRename";
 import { applyNonDestructiveColor } from "./layerStyling";
 import { EMPTY_SUPERPOSE_STATE, formatPairLoadLog, summarizePairMetrics } from "./pairMetrics";
 import { resolvePymolColor } from "./pymolColors";
@@ -48,6 +59,22 @@ import {
   resolveObjectChainRef,
   resolveObjectPrefixExpr,
 } from "./selection";
+import {
+  ANALYSIS_ACCEPT_ATTR,
+  ARCHIVE_ACCEPT_ATTR,
+  NATIVE_ANALYSIS_FILTERS,
+  NATIVE_ARCHIVE_FILTERS,
+  NATIVE_WORKBENCH_FILTERS,
+  SUPPORTED_ARCHIVES_TEXT,
+  SUPPORTED_BATCH_FORMATS_TEXT,
+  WORKBENCH_ACCEPT_ATTR,
+  filterBatchUploadFiles,
+  isArchiveFilename,
+  isSupportedAnalysisFilename,
+  isSupportedWorkbenchFilename,
+  stripGzSuffix,
+  stripStructureSuffix,
+} from "./structureFormats";
 import {
   bumpRestoredVersions,
   createEmptyHistory,
@@ -911,6 +938,243 @@ function testPairMetricsAndPasteStorm(): void {
   check(ok + rejected === stmts.length && rejected >= 24, `paste storm: ${ok} parsed, ${rejected} rejected cleanly`);
 }
 
+function testRcsbStructureFormats(): void {
+  for (const name of [
+    "4hhb.pdb",
+    "4HHB.PDB1",
+    "4hhb.pdb9",
+    "4hhb.pdb12",
+    "4hhb.ent",
+    "4hhb-assembly1.cif",
+    "4hhb.mmcif",
+    "4hhb.bcif",
+    "4hhb.xml",
+    "4hhb.pdb.gz",
+    "4hhb.ENT.GZ",
+    "4hhb.PDB1.GZ",
+    "4hhb-assembly1.cif.gz",
+    "4hhb.mmcif.gz",
+    "4hhb.BCIF.gz",
+    "4hhb.xml.gz",
+  ]) {
+    check(isSupportedAnalysisFilename(name), `analysis supports ${name}`);
+    check(isSupportedWorkbenchFilename(name), `workbench supports ${name}`);
+  }
+  for (const nonCoord of ["1abc.fasta", "1abc.fasta.gz", "1abc.pdf", "1abc.mtz", "notes.txt"]) {
+    check(!isSupportedAnalysisFilename(nonCoord), `analysis rejects ${nonCoord}`);
+    check(!isSupportedWorkbenchFilename(nonCoord), `workbench rejects ${nonCoord}`);
+  }
+  check(isSupportedWorkbenchFilename("lig.sdf.gz") && isSupportedWorkbenchFilename("work.eumbra"), "workbench extra formats");
+  check(stripStructureSuffix("C:/data/1abc-assembly1.CIF.gz") === "1abc-assembly1", "stripStructureSuffix assembly gz");
+  check(stripStructureSuffix("4HHB.pdb1.gz") === "4HHB", "stripStructureSuffix pdb1.gz");
+
+  for (const ext of [".pdb1", ".pdb9", ".cif", ".mmcif", ".bcif", ".xml", ".pdb1.gz", ".bcif.gz", ".xml.gz", ".gz"]) {
+    check(ANALYSIS_ACCEPT_ATTR.includes(ext), `ANALYSIS_ACCEPT_ATTR includes ${ext}`);
+    check(WORKBENCH_ACCEPT_ATTR.includes(ext), `WORKBENCH_ACCEPT_ATTR includes ${ext}`);
+  }
+  check(WORKBENCH_ACCEPT_ATTR.includes(".eumbra") && WORKBENCH_ACCEPT_ATTR.includes(".sdf"), "WORKBENCH_ACCEPT_ATTR extra");
+
+  const pywebviewFilterRe = /^[\w ]+\(\*(?:\.(?:\w+|\*))+(?:;\*(?:\.(?:\w+|\*))+)*\)$/;
+  for (const f of [...NATIVE_ANALYSIS_FILTERS, ...NATIVE_WORKBENCH_FILTERS, ...NATIVE_ARCHIVE_FILTERS]) {
+    check(pywebviewFilterRe.test(f), `pywebview valid filter: ${f.slice(0, 48)}`);
+  }
+
+  // Compound archive priority: .tar.gz must NOT be treated as a single .gz structure file
+  for (const archName of [
+    "MBG428_OLVN.tar.gz",
+    "dataset.TGZ",
+    "bundle.tar.bz2",
+    "bundle.tbz2",
+    "bundle.tar.xz",
+    "bundle.txz",
+    "bundle.tar",
+    "bundle.ZIP",
+    "bundle.7z",
+    "bundle.rar",
+  ]) {
+    check(isArchiveFilename(archName), `isArchiveFilename accepts ${archName}`);
+    check(stripGzSuffix(archName).isGz === false, `stripGzSuffix preserves archive ${archName}`);
+    check(!isSupportedAnalysisFilename(archName), `archive not treated as single analysis file: ${archName}`);
+    check(!isSupportedWorkbenchFilename(archName), `archive not treated as workbench file: ${archName}`);
+    const singleArch = filterBatchUploadFiles([{ name: archName }]);
+    check(
+      singleArch.error === null && singleArch.validFiles.length === 1,
+      `single archive accepted by batch filter: ${archName}`
+    );
+    check(
+      SUPPORTED_ARCHIVES_TEXT.includes(archName.split(".").pop()!.toLowerCase()) ||
+        archName.toLowerCase().endsWith(".tar.gz"),
+      `SUPPORTED_ARCHIVES_TEXT lists format for ${archName}`
+    );
+  }
+  for (const archExt of [".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar", ".zip", ".7z", ".rar"]) {
+    check(ARCHIVE_ACCEPT_ATTR.includes(archExt), `ARCHIVE_ACCEPT_ATTR includes ${archExt}`);
+  }
+  check(
+    stripGzSuffix("8wwe.pdb1.gz").isGz === true && stripGzSuffix("8wwe.pdb1.gz").inner === "8wwe.pdb1",
+    "stripGzSuffix still strips single structure .gz"
+  );
+
+  // Batch upload & dropzone validator guarantees (using shared filterBatchUploadFiles)
+  check(
+    SUPPORTED_BATCH_FORMATS_TEXT ===
+      "Supports .pdb, .pdb1–.pdb9, .ent, .cif, .mmcif, .bcif, .xml, and .gz",
+    "batch formats subtitle matches spec"
+  );
+  const pairOk = filterBatchUploadFiles([
+    { name: "8wwe.pdb1" },
+    { name: "fold_8wwe_af_model_0.cif" },
+  ]);
+  check(
+    pairOk.error === null && pairOk.validFiles.length === 2 && pairOk.ignoredNames.length === 0,
+    "8wwe.pdb1 + fold_8wwe_af_model_0.cif accepted with 0 ignored"
+  );
+  const folderWithJunk = filterBatchUploadFiles(
+    [{ name: ".DS_Store" }, { name: "8wwe.pdb1.gz" }, { name: "fold_8wwe_af_model_0.cif.gz" }],
+    ["Homo4Mers/.DS_Store", "Homo4Mers/8wwe.pdb1.gz", "Homo4Mers/fold_8wwe_af_model_0.cif.gz"]
+  );
+  check(
+    folderWithJunk.error === null &&
+      folderWithJunk.validFiles.length === 2 &&
+      folderWithJunk.ignoredNames.length === 0,
+    "folder with OS dotfile filters cleanly without ignoring structures"
+  );
+  const singleZip = filterBatchUploadFiles([{ name: "dataset.zip" }]);
+  check(singleZip.error === null && singleZip.validFiles.length === 1, "single ZIP accepted");
+  const badPair = filterBatchUploadFiles([{ name: "1abc.fasta" }, { name: "1abc.pdf" }]);
+  check(
+    Boolean(badPair.error && badPair.error.includes("3D atomic coordinates")),
+    "non-coordinate files rejected clearly"
+  );
+  const singleStruct = filterBatchUploadFiles([{ name: "8wwe.pdb1" }]);
+  check(
+    Boolean(singleStruct.error && singleStruct.error.includes("at least 2 structure files")),
+    "single non-zip structure prompts for pair"
+  );
+}
+
+function testPhase1MetricsHelpers(): void {
+  // 1. pLDDT summary from PDB text (including fractional 0-1 vs 0-100 scale)
+  const pdbSample = [
+    "ATOM      1  CA  ALA A   1       1.000   2.000   3.000  1.00 95.00           C",
+    "ATOM      2  CA  GLY A   2       4.000   5.000   6.000  1.00 78.00           C",
+    "ATOM      3  CA  SER A   3       7.000   8.000   9.000  1.00 62.00           C",
+    "ATOM      4  CA  VAL A   4      10.000  11.000  12.000  1.00 35.00           C",
+  ].join("\n");
+  const plddt = parsePlddtFromStructureText(pdbSample, "pdb");
+  check(plddt.residue_count === 4, "parsePlddt reads 4 CA residues");
+  check(Math.abs(plddt.mean_plddt - 67.5) < 0.1, `parsePlddt mean 67.5 (got ${plddt.mean_plddt})`);
+  check(plddt.bins.very_high.count === 1 && plddt.bins.very_low.count === 1, "parsePlddt bins counts");
+
+  const unitPdb = [
+    "ATOM      1  CA  ALA A   1       1.000   2.000   3.000  1.00  0.94           C",
+    "ATOM      2  CA  GLY A   2       4.000   5.000   6.000  1.00  0.40           C",
+  ].join("\n");
+  const unitRes = parsePlddtFromStructureText(unitPdb, "pdb");
+  check(unitRes.scale === "0-1" && Math.abs(unitRes.mean_plddt - 67.0) < 0.2, "parsePlddt unit scale");
+
+  // 2. PAE JSON parsing (AF2 list, AF3 object with chain boundaries, sparse triplet, errors)
+  const af2 = parsePaeJson(JSON.stringify([{ predicted_aligned_error: [[0, 2], [2, 0]], max_predicted_aligned_error: 31.75 }]), 2);
+  check(af2.schema === "af2" && af2.length === 2 && af2.mean_pae === 1 && af2.length_mismatch_warning === null, "PAE AF2 valid");
+
+  const af3 = parsePaeJson(JSON.stringify({ pae: [[0, 1, 8], [1, 0, 7], [8, 7, 0]], token_chain_ids: ["A", "A", "B"] }), 5);
+  check(af3.schema === "af3" && af3.chain_boundaries?.length === 2, "PAE AF3 chain boundaries");
+  check(Boolean(af3.length_mismatch_warning?.includes("5")), "PAE length mismatch warning");
+
+  const sparse = parsePaeJson(
+    JSON.stringify({ residue1: [1, 1, 2, 2], residue2: [1, 2, 1, 2], distance: [0.5, 4.5, 4.5, 0.5] })
+  );
+  check(sparse.schema === "af2_sparse" && sparse.length === 2 && sparse.mean_pae === 2.5, "PAE sparse triplet");
+
+  for (const [label, badJson] of [
+    ["empty", ""],
+    ["non-square", JSON.stringify({ pae: [[0, 1], [1]] })],
+    ["nan-like", '{"pae": [[0, "NaN"], [1, 0]]}'],
+    ["wrong-keys", JSON.stringify({ hello: "world" })],
+  ]) {
+    let threw = false;
+    try {
+      parsePaeJson(badJson);
+    } catch {
+      threw = true;
+    }
+    check(threw, `PAE rejects invalid payload (${label})`);
+  }
+
+  // 3. Topology publication SVG generation (including XML escaping)
+  const svg = buildTopologyPublicationSvg(
+    {
+      status: "chain_ids_swapped",
+      label: "Swapped Chains",
+      swaps: "A->B; B->A",
+      threshold: 5.0,
+      max_offset: 1.2,
+      min_separation: 0.4,
+      native_topology: [
+        { chain: "A", x: -0.5, y: 0 },
+        { chain: "B", x: 0.5, y: 0 },
+      ],
+      model_topology: [
+        { chain: "B", mapped_to: "A", x: -0.5, y: 0, offset: 0.2 },
+        { chain: "A", mapped_to: "B", x: 0.5, y: 0, offset: 0.3 },
+      ],
+    },
+    "8WWE & test"
+  );
+  check(svg.startsWith("<svg ") && svg.includes("8WWE &amp; test") && svg.includes("NATIVE"), "buildTopologyPublicationSvg valid & escaped");
+}
+
+function testChainRename(): void {
+  const chains3 = ["A", "B", "C"];
+  const swapDraft = { A: "B", B: "A", C: "C" };
+  const swapRes = validateChainRenameDraft(chains3, swapDraft);
+  check(swapRes.ok && swapRes.changed, "2-way swap draft is valid and changed");
+  check(
+    describeChainMapping(swapRes.mapping) === "A<->B",
+    `describeChainMapping swap: got ${describeChainMapping(swapRes.mapping)}`
+  );
+
+  const cycleRes = validateChainRenameDraft(chains3, { A: "B", B: "C", C: "A" });
+  check(cycleRes.ok && cycleRes.changed, "3-way cycle draft is valid");
+  check(
+    describeChainMapping(cycleRes.mapping) === "A->B->C->A",
+    `describeChainMapping cycle: got ${describeChainMapping(cycleRes.mapping)}`
+  );
+
+  const dupRes = validateChainRenameDraft(chains3, { A: "B", B: "B", C: "C" });
+  check(
+    !dupRes.ok && Boolean(dupRes.errors.A) && Boolean(dupRes.errors.B) && !dupRes.errors.C,
+    "duplicate target ID marks both colliding rows"
+  );
+
+  const emptyRes = validateChainRenameDraft(chains3, { A: " ", B: "B", C: "C" });
+  check(!emptyRes.ok && Boolean(emptyRes.errors.A), "empty chain ID rejected");
+
+  const badCharRes = validateChainRenameDraft(chains3, { A: "@", B: "B", C: "C" });
+  check(!badCharRes.ok && Boolean(badCharRes.errors.A), "invalid char '@' rejected");
+
+  // Unchanged multi-char chain ID (e.g. from biological assembly B1) stays valid
+  const unchangedMulti = validateChainRenameDraft(["A", "B1"], { A: "X", B1: "B1" });
+  check(
+    unchangedMulti.ok && unchangedMulti.mapping.A === "X" && !unchangedMulti.mapping.B1,
+    "unchanged multi-char ID B1 remains valid"
+  );
+
+  const noopRes = validateChainRenameDraft(chains3, { A: "A", B: "B", C: "C" });
+  check(noopRes.ok && !noopRes.changed, "unchanged draft reports changed=false");
+
+  const once = swapDraftChains({ A: "A", B: "B", C: "C" }, chains3, "A", "B");
+  const twice = swapDraftChains(once, chains3, "A", "B");
+  check(once.A === "B" && once.B === "A" && twice.A === "A" && twice.B === "B", "swap twice returns identity");
+
+  check(remapDerivedChain("A", { A: "B", B: "A" }) === "B", "remapDerivedChain maps renamed child");
+  check(remapDerivedChain("C", { A: "B", B: "A" }) === "C", "remapDerivedChain keeps unmapped child");
+  check(
+    describeChainMapping({ A: "X" }) === "A->X",
+    "describeChainMapping formats single rename"
+  );
+}
+
 export function runV031SelfTest(): string {
   failures.length = 0;
   checks = 0;
@@ -925,6 +1189,9 @@ export function runV031SelfTest(): string {
     ["chains-mode", testChainsMode],
     ["multiline-chain-rms", testMultiLinePasteAndChainRms],
     ["pair-metrics-paste-storm", testPairMetricsAndPasteStorm],
+    ["rcsb-formats", testRcsbStructureFormats],
+    ["phase1-metrics-helpers", testPhase1MetricsHelpers],
+    ["chain-rename", testChainRename],
   ];
   for (const [name, fn] of sections) {
     try {

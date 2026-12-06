@@ -42,8 +42,12 @@ def _compute_single_shrake_rupley(loaded: LoadedStructure, struct_id: str) -> SA
         per_chain[chain.id] = float(chain.sasa)
 
     sum_isolated = sum(per_chain.values())
-    interface_sasa = max(0.0, (sum_isolated - complex_sasa) / 2.0)
-    norm_iface = (interface_sasa / complex_sasa) if complex_sasa > 0 else 0.0
+    if len(per_chain) <= 1 or complex_sasa <= 0.0:
+        interface_sasa = 0.0
+        norm_iface = 0.0
+    else:
+        interface_sasa = max(0.0, (sum_isolated - complex_sasa) / 2.0)
+        norm_iface = interface_sasa / complex_sasa
     return SASASummary(
         complex_sasa=complex_sasa,
         per_chain_sasa=per_chain,
@@ -60,8 +64,12 @@ def _compute_single_vmd(loaded: LoadedStructure, out_dir: Path, prefix: str, cfg
         for ch_id, val in raw_per_chain.items()
     }
     sum_isolated = sum(per_chain.values())
-    interface_sasa = max(0.0, (sum_isolated - comp_sasa) / 2.0)
-    norm_iface = (interface_sasa / comp_sasa) if comp_sasa > 0 else 0.0
+    if len(per_chain) <= 1 or comp_sasa <= 0.0:
+        interface_sasa = 0.0
+        norm_iface = 0.0
+    else:
+        interface_sasa = max(0.0, (sum_isolated - comp_sasa) / 2.0)
+        norm_iface = interface_sasa / comp_sasa
     return SASASummary(
         complex_sasa=comp_sasa,
         per_chain_sasa=per_chain,

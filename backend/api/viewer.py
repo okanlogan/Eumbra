@@ -12,14 +12,18 @@ from ..config import get_jobs_dir, load_config
 from ..core.chain_relabel import ChainRelabelError, describe_mapping, relabel_chains_atomic
 from ..core.editor import SESSIONS
 from ..core.jobs import JOB_MANAGER, ViewerPairCache
+from ..core.rcsb_formats import check_non_coordinate_payload
 from ..core.structure_io import (
     prepare_mmcif,
     pdb_text_is_lossless,
     StructureError,
     classify_viewer_file,
+    decode_structure_bytes,
     load_structure,
+    read_decompressed_bytes,
     read_raw_text,
     strip_gz_suffix,
+    structure_stem,
 )
 from ..core.superpose import compute_optimal_rmsd
 from ..engines.usalign import USALIGN_ENGINE, apply_transform_to_structure, serialize_for_viewer
@@ -53,7 +57,34 @@ def _serialize_loaded_for_viewer(path: Path) -> dict:
             ),
         }
     if kind == "unsupported":
-        raise HTTPException(status_code=400, detail=f"Unsupported structure format: {path.name}")
+        from ..core.archives import is_archive_file
+
+        if is_archive_file(path):
+            raise HTTPException(
+                status_code=400,
+                detail=f"'{path.name}' is a compressed archive. Open archives via Batch Analysis instead of the 3D Viewer.",
+            )
+        try:
+            raw_bytes, _ = read_decompressed_bytes(path)
+            if raw_bytes[:5] == b"%PDF-":
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"'{path.name}' is a PDF validation/report document and does not contain 3D atomic coordinates.",
+                )
+            text, _ = decode_structure_bytes(raw_bytes, path.name)
+            msg = check_non_coordinate_payload(raw_bytes, text, path.name)
+            if msg:
+                raise HTTPException(status_code=400, detail=msg)
+        except HTTPException:
+            raise
+        except StructureError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception:
+            pass
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported file '{path.name}': file format does not contain 3D atomic coordinates.",
+        )
 
     if kind == "viewer_extra":
         text, warnings = read_raw_text(path)
@@ -73,7 +104,7 @@ def _serialize_loaded_for_viewer(path: Path) -> dict:
         data = st.make_pdb_string()
         fmt = "pdb"
     else:
-        data = st.make_mmcif_document().as_string()
+        data = prepare_mmcif(st, structure_stem(path.name)).as_string()
         fmt = "cif"
     return {
         "kind": "structure",
@@ -354,10 +385,7 @@ def corrected_model(req: CorrectedModelRequest):
     except (StructureError, ChainRelabelError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    stem = Path(pair_res.model_path).name
-    for suffix in (".gz", ".cif", ".mmcif", ".pdb", ".ent"):
-        if stem.lower().endswith(suffix):
-            stem = stem[: -len(suffix)]
+    stem = structure_stem(Path(pair_res.model_path).name)
     out_path = Path(req.output_path) if req.output_path else None
     fmt = req.format
     if fmt is None and out_path is not None:

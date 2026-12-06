@@ -22,6 +22,7 @@ class ChainResult:
     native_chain: str
     tm_score: float | None = None
     rmsd: float | None = None
+    lddt: float | None = None
     aligned_ca: int = 0
     native_sasa: float | None = None
     model_sasa: float | None = None
@@ -41,6 +42,7 @@ class ChainRMSDResult:
     model_chain: str
     native_chain: str
     rmsd: float | None = None
+    lddt: float | None = None
     pruned_rmsd: float | None = None
     pruned_ca: int = 0
     aligned_ca: int = 0
@@ -87,6 +89,10 @@ class PairResult:
     per_chain_rmsd_mean: float | None = None
     per_chain_rmsd_list: str = ""
     rmsd_engine: str = "eumbra_kabsch_f64"
+
+    complex_lddt: float | None = None
+    per_chain_lddt_mean: float | None = None
+    per_chain_lddt_list: str = ""
 
     native_complex_sasa: float | None = None
     model_complex_sasa: float | None = None

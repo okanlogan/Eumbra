@@ -89,6 +89,10 @@ def missing_bundle_assets(platform: str | None = None, root: Path | None = None)
     assets = dist / "assets"
     if (dist / "index.html").is_file() and not (assets.is_dir() and any(assets.iterdir())):
         missing.append("frontend/dist/assets/*")
+    if (res_root / "Bio").is_dir():
+        blosum62 = res_root / "Bio" / "Align" / "substitution_matrices" / "data" / "BLOSUM62"
+        if not blosum62.is_file():
+            missing.append("Bio/Align/substitution_matrices/data/BLOSUM62")
     return missing
 
 

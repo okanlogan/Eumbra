@@ -67,6 +67,22 @@ def relabel_chains_atomic(st: gemmi.Structure, mapping: dict[str, str]) -> dict[
     return displaced
 
 
+def reorder_chains(st: gemmi.Structure, order: list[str]) -> None:
+    """Reorder chains of model 0 according to ``order`` (keeps chain data intact)."""
+    if len(st) == 0:
+        return
+    model = st[0]
+    by_name = {ch.name: ch.clone() for ch in model}
+    while len(model):
+        del model[len(model) - 1]
+    for name in order:
+        ch = by_name.pop(name, None)
+        if ch is not None:
+            model.add_chain(ch)
+    for ch in by_name.values():
+        model.add_chain(ch)
+
+
 def describe_mapping(mapping: dict[str, str]) -> str:
     """Human summary: swaps as ``A<->B``, cycles as ``A->B->C->A``, plain renames as ``A->B``."""
     m = {k: v for k, v in mapping.items() if k != v}

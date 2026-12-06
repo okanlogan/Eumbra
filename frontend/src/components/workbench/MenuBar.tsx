@@ -159,7 +159,7 @@ export default function MenuBar(props: MenuBarProps) {
     { divider: true },
     { header: "Chains & Residues" },
     { label: "Delete Chain...", disabled: !editable, onClick: props.onPromptDeleteChain },
-    { label: "Rename Chain...", disabled: !editable, onClick: props.onPromptRenameChain },
+    { label: "Rename / Swap Chains...", disabled: !editable, onClick: props.onPromptRenameChain },
     {
       label: "Delete Selected Residues",
       disabled: !editable || !hasSelection,

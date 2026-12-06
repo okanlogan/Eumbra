@@ -14,20 +14,43 @@ import gemmi
 from Bio.PDB import MMCIFParser, PDBParser
 from Bio.PDB.Structure import Structure as BioStructure
 
-ANALYSIS_EXTENSIONS = {".pdb", ".ent", ".cif", ".mmcif"}
+from .rcsb_formats import (
+    StructureError,
+    check_non_coordinate_payload,
+    has_pdbml_atom_site,
+    is_bcif_bytes,
+    parse_bcif_bytes,
+    parse_pdbml_bytes,
+)
+
+ANALYSIS_EXTENSIONS = {
+    ".pdb",
+    ".ent",
+    *(f".pdb{i}" for i in range(1, 10)),
+    ".cif",
+    ".mmcif",
+    ".bcif",
+    ".xml",
+}
 VIEWER_EXTRA_EXTENSIONS = {".sdf", ".mol2", ".pdbqt", ".pqr", ".gro", ".xyz"}
 MD_PLACEHOLDER_EXTENSIONS = {".psf", ".dcd", ".xtc"}
 ALL_SUPPORTED_VIEWER_EXTENSIONS = (
     ANALYSIS_EXTENSIONS | VIEWER_EXTRA_EXTENSIONS | MD_PLACEHOLDER_EXTENSIONS
 )
 
+_RE_PDB_EXT = re.compile(r"^\.(?:pdb\d*|ent)$", re.IGNORECASE)
+_RE_PDB_ASSEMBLY_EXT = re.compile(r"^\.pdb\d+$", re.IGNORECASE)
+_RE_CIF_ASSEMBLY_NAME = re.compile(r"(?:^|[-_])assembly\d+$", re.IGNORECASE)
+_RE_STRIP_STRUCTURE_EXT = re.compile(
+    r"\.(?:cif|mmcif|bcif|xml|pdb\d*|ent|sdf|mol2|pdbqt|pqr|gro|xyz)$",
+    re.IGNORECASE,
+)
+
+SUPPORTED_ANALYSIS_FORMATS_LABEL = ".pdb, .pdb1-.pdb9, .ent, .cif, .mmcif, .bcif, .xml, and .gz"
+
 _CHAIN_POOL = list(string.ascii_uppercase + string.ascii_lowercase + string.digits)
 _RE_CIF_DATA = re.compile(r"^\s*data_\S*", re.IGNORECASE)
 _RE_CIF_KEY = re.compile(r"^\s*_(?:atom_site|entry|cell|audit_author)\b", re.IGNORECASE)
-
-
-class StructureError(Exception):
-    """Raised when a structure file is empty, corrupted, or unparseable."""
 
 
 # PDB fixed columns hold coordinates as %8.3f: anything outside [-999.999, 9999.999] loses decimals
@@ -87,24 +110,71 @@ class PdbBridgeResult:
 
 
 def strip_gz_suffix(filename: str) -> tuple[str, bool]:
-    """Return (inner_filename, is_gzipped)."""
+    """Return (inner_filename, is_gzipped).
+
+    Compound compressed archives (e.g. ``.tar.gz``) are checked first so they are
+    never misclassified as single gzip-compressed structure files.
+    """
+    from .archives import is_archive_file
+
+    if is_archive_file(filename):
+        return filename, False
     lower = filename.lower()
     if lower.endswith(".gz"):
         return filename[:-3], True
     return filename, False
 
 
+def is_pdb_like_ext(ext: str) -> bool:
+    """True for .pdb, .ent, and biological assembly extensions .pdb1-.pdb9+ (case-insensitive)."""
+    return bool(_RE_PDB_EXT.match(ext.strip()))
+
+
+def is_analysis_ext(ext: str) -> bool:
+    """True for RCSB coordinate extensions supported across analysis, editing, and conversion."""
+    low = ext.strip().lower()
+    return is_pdb_like_ext(low) or low in {".cif", ".mmcif", ".bcif", ".xml"}
+
+
+def structure_stem(filename: str) -> str:
+    """Return base filename stem after stripping optional .gz and recognized structure extension."""
+    inner, _ = strip_gz_suffix(Path(filename).name)
+    return _RE_STRIP_STRUCTURE_EXT.sub("", inner)
+
+
+def is_biological_assembly_filename(filename: str) -> bool:
+    """True for biological assembly filenames such as 1abc.pdb1, 1abc.pdb1.gz, or 1abc-assembly1.cif."""
+    inner, _ = strip_gz_suffix(Path(filename).name)
+    p = Path(inner)
+    if _RE_PDB_ASSEMBLY_EXT.match(p.suffix):
+        return True
+    return bool(_RE_CIF_ASSEMBLY_NAME.search(p.stem))
+
+
 def is_analysis_structure_file(path: Path) -> bool:
-    """Return True if filename matches supported structural analysis formats."""
+    """Return True if filename matches supported structural analysis formats (including PDBML XML)."""
+    from .archives import is_archive_file
+
+    if is_archive_file(path.name):
+        return False
     inner, _ = strip_gz_suffix(path.name)
-    return Path(inner).suffix.lower() in ANALYSIS_EXTENSIONS
+    ext = Path(inner).suffix.lower()
+    if not is_analysis_ext(ext):
+        return False
+    if ext == ".xml" and path.exists() and path.is_file():
+        return has_pdbml_atom_site(path)
+    return True
 
 
 def classify_viewer_file(path: Path) -> Literal["analysis", "viewer_extra", "md_placeholder", "unsupported"]:
     """Classify a file extension for the 3D Viewer."""
+    from .archives import is_archive_file
+
+    if is_archive_file(path.name):
+        return "unsupported"
     inner, _ = strip_gz_suffix(path.name)
     ext = Path(inner).suffix.lower()
-    if ext in ANALYSIS_EXTENSIONS:
+    if is_analysis_ext(ext):
         return "analysis"
     if ext in VIEWER_EXTRA_EXTENSIONS:
         return "viewer_extra"
@@ -113,9 +183,8 @@ def classify_viewer_file(path: Path) -> Literal["analysis", "viewer_extra", "md_
     return "unsupported"
 
 
-def read_raw_text(path: Path) -> tuple[str, list[str]]:
-    """Read a structure file, handling .gz decompression, 0-byte checks, and BOM stripping."""
-    warnings: list[str] = []
+def read_decompressed_bytes(path: Path) -> tuple[bytes, bool]:
+    """Read raw file bytes, transparently decompressing gzip archives and validating non-empty content."""
     if not path.exists() or not path.is_file():
         raise StructureError(f"File not found: {path}")
 
@@ -129,7 +198,8 @@ def read_raw_text(path: Path) -> tuple[str, list[str]]:
 
     _, has_gz_ext = strip_gz_suffix(path.name)
     has_gz_magic = raw_bytes[:2] == b"\x1f\x8b"
-    if has_gz_ext or has_gz_magic:
+    is_gz = has_gz_ext or has_gz_magic
+    if is_gz:
         try:
             raw_bytes = gzip.decompress(raw_bytes)
         except Exception as exc:
@@ -137,27 +207,39 @@ def read_raw_text(path: Path) -> tuple[str, list[str]]:
         if len(raw_bytes) == 0:
             raise StructureError(f"Empty (0-byte) decompressed content in {path.name}")
 
+    return raw_bytes, is_gz
+
+
+def decode_structure_bytes(raw_bytes: bytes, filename: str) -> tuple[str, list[str]]:
+    """Decode text payload with UTF-8 BOM stripping and latin-1 fallback."""
+    warnings: list[str] = []
     try:
         text = raw_bytes.decode("utf-8-sig")
     except UnicodeDecodeError:
         text = raw_bytes.decode("latin-1", errors="replace")
-        warnings.append(f"{path.name}: decoded with latin-1 fallback")
+        warnings.append(f"{filename}: decoded with latin-1 fallback")
 
     if text.startswith("\ufeff"):
         text = text.lstrip("\ufeff")
-        warnings.append(f"{path.name}: stripped UTF-8 BOM")
+        warnings.append(f"{filename}: stripped UTF-8 BOM")
 
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     if not text.strip():
-        raise StructureError(f"File contains only whitespace: {path.name}")
-
+        raise StructureError(f"File contains only whitespace: {filename}")
     return text, warnings
 
 
-def sniff_format(text: str, filename: str = "") -> Literal["pdb", "cif", "unknown"]:
-    """Detect whether text is mmCIF or PDB by inspecting content rather than extension."""
+def read_raw_text(path: Path) -> tuple[str, list[str]]:
+    """Read a structure file, handling .gz decompression, 0-byte checks, and BOM stripping."""
+    raw_bytes, _ = read_decompressed_bytes(path)
+    return decode_structure_bytes(raw_bytes, path.name)
+
+
+def sniff_format(text: str, filename: str = "") -> Literal["pdb", "cif", "xml", "unknown"]:
+    """Detect whether text is mmCIF, PDB, or PDBML XML by inspecting content rather than extension."""
     pdb_hits = 0
     cif_hits = 0
+    xml_hits = 0
     checked = 0
 
     for line in text.splitlines():
@@ -166,7 +248,9 @@ def sniff_format(text: str, filename: str = "") -> Literal["pdb", "cif", "unknow
             continue
         checked += 1
 
-        if _RE_CIF_DATA.match(stripped) or stripped.lower() == "loop_" or _RE_CIF_KEY.match(stripped):
+        if stripped.startswith("<?xml") or "<PDBx:datablock" in stripped or "<datablock" in stripped or "<PDBx:atom_site" in stripped or "<atom_site" in stripped:
+            xml_hits += 1
+        elif _RE_CIF_DATA.match(stripped) or stripped.lower() == "loop_" or _RE_CIF_KEY.match(stripped):
             cif_hits += 1
         elif line.startswith(
             ("ATOM  ", "HETATM", "HEADER", "TITLE ", "COMPND", "REMARK", "MODEL ", "CRYST1", "SEQRES")
@@ -176,6 +260,8 @@ def sniff_format(text: str, filename: str = "") -> Literal["pdb", "cif", "unknow
         if checked >= 150:
             break
 
+    if xml_hits > 0 and cif_hits == 0 and pdb_hits == 0:
+        return "xml"
     if cif_hits > 0 and cif_hits >= pdb_hits:
         return "cif"
     if pdb_hits > 0:
@@ -185,13 +271,20 @@ def sniff_format(text: str, filename: str = "") -> Literal["pdb", "cif", "unknow
     ext = Path(inner).suffix.lower()
     if ext in {".cif", ".mmcif"}:
         return "cif"
-    if ext in {".pdb", ".ent"}:
+    if is_pdb_like_ext(ext):
         return "pdb"
+    if ext == ".xml":
+        return "xml"
     return "unknown"
 
 
-def sanitize_pdb_text(text: str, filename: str = "structure.pdb") -> tuple[str, list[str]]:
-    """Clean concatenated HEADER/END/MASTER records and keep only the first MODEL."""
+def sanitize_pdb_text(
+    text: str,
+    filename: str = "structure.pdb",
+    *,
+    keep_all_models: bool = False,
+) -> tuple[str, list[str]]:
+    """Clean concatenated HEADER/END/MASTER records, optionally keeping all MODEL blocks (assemblies)."""
     warnings: list[str] = []
     out_lines: list[str] = []
     saw_header = False
@@ -204,7 +297,7 @@ def sanitize_pdb_text(text: str, filename: str = "structure.pdb") -> tuple[str, 
     for line in text.splitlines():
         if line.startswith("MODEL ") or line.strip() == "MODEL":
             model_count += 1
-            if model_count > 1:
+            if not keep_all_models and model_count > 1:
                 skipping_extra_model = True
                 continue
             out_lines.append(line)
@@ -233,11 +326,11 @@ def sanitize_pdb_text(text: str, filename: str = "structure.pdb") -> tuple[str, 
         out_lines.append(line)
 
     if atom_lines == 0:
-        raise StructureError(f"No ATOM or HETATM records found in {filename}")
+        raise StructureError(f"'{filename}' does not contain 3D atomic coordinates (no ATOM or HETATM records found).")
 
     if dropped_headers > 0:
         warnings.append(f"{filename}: removed {dropped_headers} duplicate mid-file HEADER record(s)")
-    if model_count > 1:
+    if not keep_all_models and model_count > 1:
         warnings.append(f"{filename}: kept first MODEL out of {model_count}")
 
     while out_lines and not out_lines[-1].strip():
@@ -307,46 +400,181 @@ def _parse_cif_with_fallback(text: str, filename: str) -> tuple[gemmi.Structure,
             ) from bio_exc
 
 
-def load_structure(path: Path) -> LoadedStructure:
-    """Read, sniff, sanitize, and parse a PDB or mmCIF structure file."""
-    text, warnings = read_raw_text(path)
-    fmt = sniff_format(text, path.name)
-    if fmt == "unknown":
-        raise StructureError(f"Unrecognized structure format: {path.name}")
+def _merge_assembly_models(st: gemmi.Structure, filename: str) -> list[str]:
+    """Flatten multi-MODEL biological assembly into a single model while preserving symmetry mates."""
+    if len(st) <= 1:
+        return []
+    n_models = len(st)
+    merged = st[0].clone()
+    used_ids: set[str] = {ch.name for ch in merged}
+    renamed_notes: list[str] = []
 
-    inner, _ = strip_gz_suffix(path.name)
+    def _alloc_chain_id(orig: str, model_idx: int) -> str:
+        if orig not in used_ids:
+            return orig
+        for cand in _CHAIN_POOL:
+            if cand not in used_ids:
+                return cand
+        base = orig.strip() or "X"
+        k = model_idx + 1
+        while f"{base}_{k}" in used_ids:
+            k += 1
+        return f"{base}_{k}"
+
+    for m_idx in range(1, n_models):
+        for ch in st[m_idx]:
+            new_ch = ch.clone()
+            orig_id = new_ch.name
+            new_id = _alloc_chain_id(orig_id, m_idx)
+            new_ch.name = new_id
+            used_ids.add(new_id)
+            merged.add_chain(new_ch)
+            if new_id != orig_id:
+                renamed_notes.append(f"M{m_idx + 1}:{orig_id}->{new_id}")
+
+    del st[1:]
+    # Replace model 0 chains in place with merged model's chains
+    while len(st[0]) > 0:
+        del st[0][0]
+    for ch in merged:
+        st[0].add_chain(ch.clone())
+    st.entities.clear()
+    st.assign_subchains(force=True)
+    st.setup_entities()
+
+    msg = f"{filename}: merged {n_models} biological assembly MODELs into {len(st[0])} chain(s)"
+    if renamed_notes:
+        sample = ", ".join(renamed_notes[:12])
+        if len(renamed_notes) > 12:
+            sample += f", ... (+{len(renamed_notes) - 12} more)"
+        msg += f" (symmetry chains assigned: {sample})"
+    return [msg]
+
+
+def _decompress_bytes_if_needed(raw_bytes: bytes, filename: str) -> tuple[bytes, bool]:
+    """Transparently gunzip compressed payloads (detected by header or .gz extension)."""
+    if len(raw_bytes) == 0:
+        raise StructureError(f"'{filename}' is empty (0 bytes).")
+    _inner, is_gz_name = strip_gz_suffix(filename)
+    is_gz_magic = raw_bytes[:2] == b"\x1f\x8b"
+    if not (is_gz_name or is_gz_magic):
+        return raw_bytes, False
+    try:
+        out = gzip.decompress(raw_bytes)
+    except Exception as exc:
+        raise StructureError(f"Failed to decompress gzip file '{filename}': {exc}") from exc
+    if not out:
+        raise StructureError(f"Decompressed '{filename}' is empty (0 bytes).")
+    return out, True
+
+
+def _load_from_raw_bytes(
+    raw_bytes: bytes, filename: str, source_path: Path
+) -> LoadedStructure:
+    """Sniff, sanitize, merge biological assemblies, and build analysis copy from bytes."""
+    warnings: list[str] = []
+
+    inner, _ = strip_gz_suffix(filename)
     ext = Path(inner).suffix.lower()
-    if fmt == "pdb" and ext in {".cif", ".mmcif"}:
-        warnings.append(f"{path.name}: detected PDB content inside {ext} file")
-    elif fmt == "cif" and ext in {".pdb", ".ent"}:
-        warnings.append(f"{path.name}: detected mmCIF content inside {ext} file")
+    is_assembly = is_biological_assembly_filename(filename)
 
-    if fmt == "pdb":
-        clean_text, san_warnings = sanitize_pdb_text(text, path.name)
-        warnings.extend(san_warnings)
-        try:
-            st = gemmi.read_pdb_string(clean_text)
-        except Exception as exc:
-            raise StructureError(f"Failed to parse PDB {path.name}: {exc}") from exc
-        if len(st) == 0 or sum(len(r) for c in st[0] for r in c) == 0:
-            raise StructureError(f"{path.name}: PDB parsed with 0 atoms")
+    if raw_bytes[:5] == b"%PDF-" or ext == ".pdf":
+        raise StructureError(
+            f"'{filename}' is a PDF validation/report document and does not contain 3D atomic coordinates."
+        )
+
+    clean_text = ""
+    detected_format: Literal["pdb", "cif"] = "cif"
+
+    if ext == ".bcif" or is_bcif_bytes(raw_bytes):
+        st = parse_bcif_bytes(raw_bytes, filename)
+        detected_format = "cif"
     else:
-        clean_text = text
-        st, cif_warnings = _parse_cif_with_fallback(text, path.name)
-        warnings.extend(cif_warnings)
+        text, dec_warnings = decode_structure_bytes(raw_bytes, filename)
+        warnings.extend(dec_warnings)
+        fmt = sniff_format(text, filename)
+
+        if fmt == "xml" or ext == ".xml":
+            st = parse_pdbml_bytes(raw_bytes, filename)
+            detected_format = "cif"
+        else:
+            non_coord_msg = check_non_coordinate_payload(raw_bytes, text, filename)
+            if non_coord_msg is not None:
+                raise StructureError(non_coord_msg)
+
+            if fmt == "unknown":
+                raise StructureError(
+                    f"'{filename}' does not contain recognizable 3D atomic coordinates (unsupported or non-coordinate file)."
+                )
+
+            if fmt == "pdb" and ext in {".cif", ".mmcif"}:
+                warnings.append(f"{filename}: detected PDB content inside {ext} file")
+            elif fmt == "cif" and is_pdb_like_ext(ext):
+                warnings.append(f"{filename}: detected mmCIF content inside {ext} file")
+
+            if fmt == "pdb":
+                clean_text, san_warnings = sanitize_pdb_text(
+                    text, filename, keep_all_models=is_assembly
+                )
+                warnings.extend(san_warnings)
+                try:
+                    st = gemmi.read_pdb_string(clean_text)
+                except Exception as exc:
+                    raise StructureError(f"Failed to parse PDB {filename}: {exc}") from exc
+                if len(st) == 0 or sum(len(r) for c in st[0] for r in c) == 0:
+                    raise StructureError(
+                        f"'{filename}' does not contain 3D atomic coordinates (0 atoms parsed)."
+                    )
+                detected_format = "pdb"
+            else:
+                clean_text = text
+                st, cif_warnings = _parse_cif_with_fallback(text, filename)
+                warnings.extend(cif_warnings)
+                detected_format = "cif"
+
+    if not st.name or not st.name.strip():
+        st.name = safe_block_name(structure_stem(filename))
 
     if len(st) > 1:
-        del st[1:]
+        if is_assembly:
+            warnings.extend(_merge_assembly_models(st, filename))
+        else:
+            del st[1:]
 
-    analysis_st = _build_analysis_copy(st, path.name)
+    if ext in {".bcif", ".xml"} or (is_assembly and len(st) == 1 and warnings):
+        if detected_format == "pdb" and pdb_text_is_lossless(st):
+            clean_text = st.make_pdb_string()
+        else:
+            detected_format = "cif"
+            clean_text = prepare_mmcif(st, st.name).as_string()
+    elif not clean_text:
+        if detected_format == "pdb" and pdb_text_is_lossless(st):
+            clean_text = st.make_pdb_string()
+        else:
+            detected_format = "cif"
+            clean_text = prepare_mmcif(st, st.name).as_string()
+
+    analysis_st = _build_analysis_copy(st, filename)
     return LoadedStructure(
-        path=path,
-        detected_format=fmt,
+        path=source_path,
+        detected_format=detected_format,
         raw_clean_text=clean_text,
         gemmi_structure=st,
         analysis_structure=analysis_st,
         warnings=warnings,
     )
+
+
+def load_structure_bytes(raw_bytes: bytes, filename: str) -> LoadedStructure:
+    """Decompress (.gz if needed), sniff, sanitize, and parse any RCSB 3D format from bytes."""
+    decompressed, _ = _decompress_bytes_if_needed(raw_bytes, filename)
+    return _load_from_raw_bytes(decompressed, filename, Path(filename))
+
+
+def load_structure(path: Path) -> LoadedStructure:
+    """Read, decompress (.gz), sniff, sanitize, and parse any supported RCSB 3D structure format."""
+    raw_bytes, _is_gz = read_decompressed_bytes(path)
+    return _load_from_raw_bytes(raw_bytes, path.name, path)
 
 
 def _normalize_chains_for_pdb(st: gemmi.Structure) -> tuple[gemmi.Structure, dict[str, str], dict[str, str], list[str]]:
@@ -515,15 +743,15 @@ def convert_structure_file(
     inner_name, is_gz = strip_gz_suffix(src_path.name)
 
     if decompress_only:
+        loaded = load_structure(src_path)
         if not is_gz:
-            loaded = load_structure(src_path)
             out_path = out_dir / inner_name
             out_path.write_text(loaded.raw_clean_text, encoding="utf-8")
             return out_path, loaded.warnings
-        text, warnings = read_raw_text(src_path)
+        raw_bytes, _ = read_decompressed_bytes(src_path)
         out_path = out_dir / inner_name
-        out_path.write_text(text, encoding="utf-8")
-        return out_path, warnings
+        out_path.write_bytes(raw_bytes)
+        return out_path, loaded.warnings
 
     loaded = load_structure(src_path)
     warnings = list(loaded.warnings)

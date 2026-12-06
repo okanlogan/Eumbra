@@ -8,7 +8,7 @@ const SEQ_OVERSCAN = 32;
 const SEQ_VIRTUAL_THRESHOLD = 200;
 const CHAIN_LABEL_PX = 64;
 
-export type ChainTokenAction = "rename" | "copy" | "hide" | "show";
+export type ChainTokenAction = "rename" | "zoom" | "copy" | "hide" | "show";
 
 export interface SequenceObjectOption {
   sessionId: string;
@@ -313,66 +313,73 @@ const SequenceStrip = memo(function SequenceStrip({
         )}
       </div>
 
-      {chains.length > 0 && sequenceMode === "chains" ? (
-        <div className="flex flex-wrap items-center gap-1 py-0.5" data-testid="seq-chain-tokens">
-          <span className="mr-1 text-[11px] font-bold text-[#b0a195]">/{objectName}//</span>
-          {chains.map((ch) => {
-            const color = getPymolChainColor(ch.name, colorByChain ? paletteIndex : 0);
-            const isSel = selectedChains.includes(ch.name);
-            const poly = ch.residues.filter((r) => !r.het && !r.water).length;
-            const other = ch.residues.length - poly;
-            return (
-              <button
-                key={ch.name}
-                type="button"
-                data-testid={`seq-chain-token-${ch.name}`}
-                data-selected={isSel ? "true" : "false"}
-                title={`Chain ${ch.name}: ${poly} residue(s)${other ? ` + ${other} het/water` : ""} — click to select, right-click for actions`}
-                onMouseDown={(e) => e.button === 0 && handleChainClick(e, ch.name)}
-                onContextMenu={(e) => handleChainContext(e, ch.name)}
-                className={`min-w-[26px] rounded border px-1.5 py-0.5 text-center text-[11px] font-bold leading-4 ${
-                  isSel ? "border-[#f2eae4] text-[#0e0b0a]" : "border-transparent text-[#0e0b0a] opacity-85 hover:opacity-100"
-                }`}
-                style={{ backgroundColor: color, boxShadow: isSel ? "0 0 0 2px rgba(242,234,228,0.55)" : undefined }}
-              >
-                {ch.name}
-              </button>
-            );
-          })}
-          {chainMenu && onChainAction && (
-            <div
-              data-testid="seq-chain-menu"
-              onMouseDown={(e) => e.stopPropagation()}
-              className="fixed z-50 min-w-[190px] rounded border border-[#362b24] bg-[#161210] py-1 font-sans text-[11px] text-[#f2eae4] shadow-xl"
-              style={{ left: chainMenu.x, top: chainMenu.y }}
-            >
-              <div className="px-3 pb-1 text-[10px] text-[#7c6d62]">Chain {chainMenu.chains.join(", ")}</div>
-              {(
-                [
-                  ["rename", "Rename Chain…", !editable || chainMenu.chains.length !== 1],
-                  ["copy", "Copy Chain as Object", !editable],
-                  ["hide", "Hide", false],
-                  ["show", "Show", false],
-                ] as Array<[ChainTokenAction, string, boolean]>
-              ).map(([action, label, disabled]) => (
+      {sequenceMode === "chains" ? (
+        chains.length === 0 ? (
+          <div className="py-1 text-[10px] text-[#7c6d62]" data-testid="seq-chain-tokens">
+            No chains in {objectName}.
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-1 py-0.5" data-testid="seq-chain-tokens">
+            <span className="mr-1 text-[11px] font-bold text-[#b0a195]">/{objectName}//</span>
+            {chains.map((ch) => {
+              const color = getPymolChainColor(ch.name, colorByChain ? paletteIndex : 0);
+              const isSel = selectedChains.includes(ch.name);
+              const poly = ch.residues.filter((r) => !r.het && !r.water).length;
+              const other = ch.residues.length - poly;
+              return (
                 <button
-                  key={action}
+                  key={ch.name}
                   type="button"
-                  disabled={disabled}
-                  data-testid={`seq-chain-menu-${action}`}
-                  onClick={() => {
-                    const target = chainMenu.chains;
-                    setChainMenu(null);
-                    onChainAction(action, target);
-                  }}
-                  className="block w-full px-3 py-1 text-left hover:bg-[#8c5a32] disabled:opacity-40 disabled:hover:bg-transparent"
+                  data-testid={`seq-chain-token-${ch.name}`}
+                  data-selected={isSel ? "true" : "false"}
+                  title={`Chain ${ch.name}: ${poly} residue(s)${other ? ` + ${other} het/water` : ""} — click to select, right-click for actions`}
+                  onMouseDown={(e) => e.button === 0 && handleChainClick(e, ch.name)}
+                  onContextMenu={(e) => handleChainContext(e, ch.name)}
+                  className={`min-w-[26px] rounded border px-1.5 py-0.5 text-center text-[11px] font-bold leading-4 ${
+                    isSel ? "border-[#f2eae4] text-[#0e0b0a]" : "border-transparent text-[#0e0b0a] opacity-85 hover:opacity-100"
+                  }`}
+                  style={{ backgroundColor: color, boxShadow: isSel ? "0 0 0 2px rgba(242,234,228,0.55)" : undefined }}
                 >
-                  {label}
+                  {ch.name}
                 </button>
-              ))}
-            </div>
-          )}
-        </div>
+              );
+            })}
+            {chainMenu && onChainAction && (
+              <div
+                data-testid="seq-chain-menu"
+                onMouseDown={(e) => e.stopPropagation()}
+                className="fixed z-50 min-w-[200px] rounded border border-[#362b24] bg-[#161210] py-1 font-sans text-[11px] text-[#f2eae4] shadow-xl"
+                style={{ left: chainMenu.x, top: chainMenu.y }}
+              >
+                <div className="px-3 pb-1 text-[10px] text-[#7c6d62]">Chain {chainMenu.chains.join(", ")}</div>
+                {(
+                  [
+                    ["rename", "Rename / Swap Chains…", !editable],
+                    ["zoom", "Zoom to Chain", false],
+                    ["copy", "Copy Chain as Object", !editable],
+                    ["hide", "Hide", false],
+                    ["show", "Show", false],
+                  ] as Array<[ChainTokenAction, string, boolean]>
+                ).map(([action, label, disabled]) => (
+                  <button
+                    key={action}
+                    type="button"
+                    disabled={disabled}
+                    data-testid={`seq-chain-menu-${action}`}
+                    onClick={() => {
+                      const target = chainMenu.chains;
+                      setChainMenu(null);
+                      onChainAction(action, target);
+                    }}
+                    className="block w-full px-3 py-1 text-left hover:bg-[#8c5a32] disabled:opacity-40 disabled:hover:bg-transparent"
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )
       ) : chains.length === 0 ? (
         <div className="py-1 text-[10px] text-[#7c6d62]">
           No polymer sequence rows in {objectName} (view-only format).

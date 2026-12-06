@@ -14,7 +14,13 @@ import numpy as np
 from Bio.PDB.SASA import ShrakeRupley
 
 from ..config import get_jobs_dir
-from .chain_relabel import CHAIN_ID_RE, ChainRelabelError, describe_mapping, relabel_chains_atomic
+from .chain_relabel import (
+    CHAIN_ID_RE,
+    ChainRelabelError,
+    describe_mapping,
+    relabel_chains_atomic,
+    reorder_chains,
+)
 from .superpose import (
     apply_transform,
     compute_optimal_rmsd,
@@ -24,14 +30,18 @@ from .superpose import (
     rmsd,
 )
 from .plots import compute_secondary_structure_5state
+from .rcsb_formats import check_non_coordinate_payload, parse_pdbml_bytes
 from .structure_io import (
     coords_fit_pdb,
+    decode_structure_bytes,
+    is_pdb_like_ext,
     pdb_text_is_lossless,
     StructureError,
     _normalize_chains_for_pdb,
     classify_viewer_file,
     load_structure,
     prepare_mmcif,
+    read_decompressed_bytes,
     read_raw_text,
     safe_block_name,
     strip_gz_suffix,
@@ -267,7 +277,31 @@ class EditorSessionStore:
                 "Interactive trajectory playback will arrive in Phase 2/3 (MD / VMD Tools)."
             )
         if kind == "unsupported":
-            raise EditorError(f"Unsupported structure format: {path.name}")
+            from .archives import is_archive_file
+
+            if is_archive_file(path):
+                raise EditorError(
+                    f"'{path.name}' is a compressed archive. Open archives via Batch Analysis instead of the single-structure 3D Workbench."
+                )
+            try:
+                raw_bytes, _ = read_decompressed_bytes(path)
+                if raw_bytes[:5] == b"%PDF-":
+                    raise EditorError(
+                        f"'{path.name}' is a PDF validation/report document and does not contain 3D atomic coordinates."
+                    )
+                text, _ = decode_structure_bytes(raw_bytes, path.name)
+                msg = check_non_coordinate_payload(raw_bytes, text, path.name)
+                if msg:
+                    raise EditorError(msg)
+            except EditorError:
+                raise
+            except StructureError as exc:
+                raise EditorError(str(exc)) from exc
+            except Exception:
+                pass
+            raise EditorError(
+                f"Unsupported file '{path.name}': file format does not contain 3D atomic coordinates."
+            )
 
         inner, _ = strip_gz_suffix(path.name)
         stem = safe_block_name(display_name or Path(inner).stem)
@@ -347,7 +381,10 @@ class EditorSessionStore:
     def open_text(self, name: str, data: str, fmt: str = "pdb") -> dict[str, Any]:
         clean_fmt = fmt.strip().lstrip(".").lower() or "pdb"
         safe_name = safe_block_name(name)
-        if clean_fmt in {"pdb", "ent", "cif", "mmcif"}:
+        if clean_fmt == "xml":
+            st = parse_pdbml_bytes(data.encode("utf-8"), f"{safe_name}.xml")
+            return self.open_structure(safe_name, st)
+        if is_pdb_like_ext(f".{clean_fmt}") or clean_fmt in {"cif", "mmcif"}:
             try:
                 if clean_fmt in {"cif", "mmcif"} or data.lstrip().startswith("data_"):
                     doc = gemmi.cif.read_string(data)
@@ -1292,6 +1329,73 @@ class EditorSessionStore:
             "displaced": info.get("displaced", {}),
             "objective": objective,
         }
+
+    def rename_chains(self, session_id: str, mapping: dict[str, str]) -> dict[str, Any]:
+        """Atomically rename/swap chains in model 0 (strict dialog variant: no auto-displacement)."""
+        with self._lock:
+            sess = self._get(session_id)
+            st = self._require_editable(sess)
+            if len(st) == 0:
+                raise EditorError("Structure contains no models")
+            if not isinstance(mapping, dict) or not mapping:
+                raise EditorError("No chain mapping provided")
+
+            existing = [ch.name for ch in st[0]]
+            existing_set = set(existing)
+            cleaned: dict[str, str] = {}
+            for raw_k, raw_v in mapping.items():
+                src = str(raw_k).strip()
+                tgt = str(raw_v).strip()
+                if not src or not tgt:
+                    raise EditorError("Chain IDs cannot be empty")
+                cleaned[src] = tgt
+
+            missing = [k for k in cleaned if k not in existing_set]
+            if missing:
+                raise EditorError(f"Chain(s) not found: {', '.join(missing)}")
+
+            bad = [v for k, v in cleaned.items() if v != k and not CHAIN_ID_RE.match(v)]
+            if bad:
+                raise EditorError(
+                    f"Invalid chain ID(s) {', '.join(bad)}: use 1-4 letters/digits"
+                )
+
+            final = {c: cleaned.get(c, c) for c in existing}
+            seen_targets: set[str] = set()
+            dups: list[str] = []
+            for v in final.values():
+                if v in seen_targets and v not in dups:
+                    dups.append(v)
+                seen_targets.add(v)
+            if dups:
+                raise EditorError(
+                    f"Duplicate target chain ID(s): {', '.join(dups)} "
+                    "(include the other chain in the mapping to swap)"
+                )
+
+            eff = {k: v for k, v in cleaned.items() if k != v}
+            if not eff:
+                raise EditorError("No chain IDs changed")
+
+            desc = describe_mapping(eff) or "no change"
+            label = f"Rename chains {desc}"
+            self._push_undo(sess, label)
+            try:
+                relabel_chains_atomic(st, eff)
+                if set(final.values()) == existing_set:
+                    reorder_chains(st, existing)
+                self._refresh_entities(st)
+            except ChainRelabelError as exc:
+                if sess.undo_stack:
+                    _, prev = sess.undo_stack.pop()
+                    sess.structure = prev
+                raise EditorError(str(exc)) from exc
+            sess.history.append(label)
+            sess.edited = True
+            return {
+                **self._serialize(sess),
+                "op_info": {"mapping": eff, "description": desc},
+            }
 
     def _serialize(self, sess: EditorSession) -> dict[str, Any]:
         if not sess.editable or sess.structure is None:

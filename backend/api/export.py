@@ -12,7 +12,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
-from ..core.export import export_csv, export_xlsx
+from ..core.export import export_csv, export_latex, export_markdown, export_xlsx
 from ..core.jobs import JOB_MANAGER
 
 router = APIRouter(prefix="/export", tags=["export"])
@@ -93,6 +93,42 @@ def export_job_csv(req: ExportDataRequest):
         filename=f"eumbra_results_{job.job_id}.csv",
         media_type="text/csv",
     )
+
+
+@router.post("/markdown")
+def export_job_markdown(req: ExportDataRequest):
+    job = JOB_MANAGER.get_job(req.job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if not job.results:
+        raise HTTPException(status_code=400, detail="Job has no results to export")
+
+    out_path = Path(req.output_path) if req.output_path else None
+    content = export_markdown(job, out_path)
+    return {
+        "status": "ok",
+        "filename": f"eumbra_results_{job.job_id}.md",
+        "path": str(out_path) if out_path else None,
+        "content": content,
+    }
+
+
+@router.post("/latex")
+def export_job_latex(req: ExportDataRequest):
+    job = JOB_MANAGER.get_job(req.job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if not job.results:
+        raise HTTPException(status_code=400, detail="Job has no results to export")
+
+    out_path = Path(req.output_path) if req.output_path else None
+    content = export_latex(job, out_path)
+    return {
+        "status": "ok",
+        "filename": f"eumbra_results_{job.job_id}.tex",
+        "path": str(out_path) if out_path else None,
+        "content": content,
+    }
 
 
 @router.post("/chart")

@@ -16,6 +16,7 @@ export default function ChartsPanel({ results }: ChartsPanelProps) {
   const [exportMsg, setExportMsg] = useState("");
   const boxRef = useRef<HTMLDivElement | null>(null);
   const barRef = useRef<HTMLDivElement | null>(null);
+  const scatterRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!boxRef.current || okResults.length === 0) return;
@@ -125,30 +126,42 @@ export default function ChartsPanel({ results }: ChartsPanelProps) {
   const handleSaveChart = async (
     el: HTMLDivElement | null,
     baseName: string,
-    format: "png" | "pdf"
+    format: "png" | "svg" | "pdf"
   ) => {
     if (!el) return;
     setExportMsg("");
     try {
-      const pngDataUrl: string = await Plotly.toImage(el, {
-        format: "png",
-        width: 1200,
-        height: 620,
-        scale: 3,
-      });
-
-      let payloadUrl = pngDataUrl;
-      if (format === "pdf") {
-        const pdf = new jsPDF({ orientation: "landscape", unit: "pt", format: [900, 480] });
-        pdf.setFillColor(18, 14, 12);
-        pdf.rect(0, 0, 900, 480, "F");
-        pdf.addImage(pngDataUrl, "PNG", 20, 15, 860, 445);
-        payloadUrl = pdf.output("datauristring");
+      let payloadUrl: string;
+      if (format === "svg") {
+        payloadUrl = await Plotly.toImage(el, {
+          format: "svg",
+          width: 1200,
+          height: 620,
+        });
+      } else {
+        const pngDataUrl: string = await Plotly.toImage(el, {
+          format: "png",
+          width: 1200,
+          height: 620,
+          scale: 3,
+        });
+        payloadUrl = pngDataUrl;
+        if (format === "pdf") {
+          const pdf = new jsPDF({ orientation: "landscape", unit: "pt", format: [900, 480] });
+          pdf.setFillColor(18, 14, 12);
+          pdf.rect(0, 0, 900, 480, "F");
+          pdf.addImage(pngDataUrl, "PNG", 20, 15, 860, 445);
+          payloadUrl = pdf.output("datauristring");
+        }
       }
 
       const defaultFile = `${baseName}.${format}`;
       const filters =
-        format === "png" ? ["PNG Image (*.png)"] : ["PDF Document (*.pdf)"];
+        format === "png"
+          ? ["PNG Image (*.png)"]
+          : format === "svg"
+            ? ["SVG Vector (*.svg)"]
+            : ["PDF Document (*.pdf)"];
       const chosenPath = await nativeSaveFile(defaultFile, filters);
 
       if (chosenPath === undefined) {
@@ -162,6 +175,74 @@ export default function ChartsPanel({ results }: ChartsPanelProps) {
       setExportMsg(err instanceof Error ? err.message : "Chart export failed");
     }
   };
+
+  useEffect(() => {
+    if (!scatterRef.current || okResults.length === 0) return;
+    const categories = Array.from(new Set(okResults.map((r) => r.category)));
+    const palette = ["#d9a06c", "#60a5fa", "#34d399", "#f472b6", "#a78bfa", "#fbbf24", "#fb7185"];
+    const traces = categories.map((cat, idx) => {
+      const items = okResults.filter(
+        (r) => r.category === cat && r.complex_tm !== null && r.complex_rmsd !== null
+      );
+      return {
+        type: "scatter",
+        mode: "markers+text",
+        name: cat,
+        x: items.map((r) => r.complex_rmsd),
+        y: items.map((r) => r.complex_tm),
+        text: items.length <= 24 ? items.map((r) => r.pdb_id) : undefined,
+        textposition: "top center",
+        textfont: { size: 9, color: "#d6c8bd" },
+        hovertext: items.map(
+          (r) =>
+            `${r.pdb_id} (${r.category})<br>Complex TM: ${r.complex_tm?.toFixed(3) ?? "—"}` +
+            `<br>Complex lDDT: ${r.complex_lddt != null ? r.complex_lddt.toFixed(3) : "—"}` +
+            `<br>Complex RMSD: ${r.complex_rmsd?.toFixed(2) ?? "—"} Å` +
+            `<br>ΔSASA (N/M): ${
+              r.native_interface_sasa != null
+                ? `${Math.round(r.native_interface_sasa)} / ${Math.round(r.model_interface_sasa ?? 0)} Å²`
+                : "—"
+            }`
+        ),
+        hoverinfo: "text",
+        marker: {
+          size: 9,
+          color: palette[idx % palette.length],
+          line: { width: 1, color: "#0e0b0a" },
+        },
+      };
+    });
+
+    Plotly.react(
+      scatterRef.current,
+      traces,
+      {
+        title: {
+          text: "TM-Score vs. Complex RMSD Overview",
+          font: { color: "#f2eae4", size: 14 },
+        },
+        paper_bgcolor: "#120e0c",
+        plot_bgcolor: "#0c0908",
+        font: { color: "#ece3dc", size: 11 },
+        xaxis: { title: "Complex Cα RMSD (Å)", gridcolor: "#29201b", linecolor: "#362b24" },
+        yaxis: { title: "Complex TM-score", range: [0, 1.08], gridcolor: "#29201b", linecolor: "#362b24" },
+        shapes: [
+          {
+            type: "line",
+            xref: "paper",
+            x0: 0,
+            x1: 1,
+            y0: 0.5,
+            y1: 0.5,
+            line: { color: "#34d399", width: 1, dash: "dot" },
+          },
+        ],
+        legend: { orientation: "h", y: -0.22, font: { color: "#ece3dc" } },
+        margin: { t: 45, r: 20, b: 85, l: 55 },
+      },
+      { responsive: true, displaylogo: false }
+    );
+  }, [okResults]);
 
   if (okResults.length === 0) return null;
 
@@ -217,6 +298,13 @@ export default function ChartsPanel({ results }: ChartsPanelProps) {
             </button>
             <button
               type="button"
+              onClick={() => handleSaveChart(boxRef.current, `eumbra_${boxMetric}_boxplot`, "svg")}
+              className="flex items-center gap-1 rounded border border-[#362b24] bg-[#201a16] px-2.5 py-1 text-xs text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+            >
+              <Download className="h-3.5 w-3.5 text-teal-400" /> SVG
+            </button>
+            <button
+              type="button"
               onClick={() => handleSaveChart(boxRef.current, `eumbra_${boxMetric}_boxplot`, "pdf")}
               className="flex items-center gap-1 rounded border border-[#362b24] bg-[#201a16] px-2.5 py-1 text-xs text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
             >
@@ -237,12 +325,46 @@ export default function ChartsPanel({ results }: ChartsPanelProps) {
             </button>
             <button
               type="button"
+              onClick={() => handleSaveChart(barRef.current, "eumbra_tm_comparison_bar", "svg")}
+              className="flex items-center gap-1 rounded border border-[#362b24] bg-[#201a16] px-2.5 py-1 text-xs text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+            >
+              <Download className="h-3.5 w-3.5 text-teal-400" /> SVG
+            </button>
+            <button
+              type="button"
               onClick={() => handleSaveChart(barRef.current, "eumbra_tm_comparison_bar", "pdf")}
               className="flex items-center gap-1 rounded border border-[#362b24] bg-[#201a16] px-2.5 py-1 text-xs text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
             >
               <Download className="h-3.5 w-3.5 text-[#d9a06c]" /> PDF
             </button>
           </div>
+        </div>
+      </div>
+
+      <div className="rounded-xl border border-[#362b24] bg-[#120e0c] p-3">
+        <div ref={scatterRef} className="h-[360px] w-full" />
+        <div className="mt-2 flex justify-end gap-2">
+          <button
+            type="button"
+            onClick={() => handleSaveChart(scatterRef.current, "eumbra_tm_vs_rmsd_scatter", "png")}
+            className="flex items-center gap-1 rounded border border-[#362b24] bg-[#201a16] px-2.5 py-1 text-xs text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+          >
+            <FileImage className="h-3.5 w-3.5 text-[#c68b59]" /> PNG
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSaveChart(scatterRef.current, "eumbra_tm_vs_rmsd_scatter", "svg")}
+            className="flex items-center gap-1 rounded border border-[#362b24] bg-[#201a16] px-2.5 py-1 text-xs text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+          >
+            <Download className="h-3.5 w-3.5 text-teal-400" /> SVG
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSaveChart(scatterRef.current, "eumbra_tm_vs_rmsd_scatter", "pdf")}
+            className="flex items-center gap-1 rounded border border-[#362b24] bg-[#201a16] px-2.5 py-1 text-xs text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+          >
+            <Download className="h-3.5 w-3.5 text-[#d9a06c]" /> PDF
+          </button>
         </div>
       </div>
     </section>

@@ -12,14 +12,15 @@ from pydantic import BaseModel
 
 from ..config import get_jobs_dir, get_sample_zip_path
 from ..core.analyzer import analyze_structure_pair
+from ..core.archives import ArchiveError, is_archive_file
 from ..core.jobs import JOB_MANAGER
-from ..core.matcher import match_file_list, match_folder, match_zip
+from ..core.matcher import match_archive, match_file_list, match_folder
 
 router = APIRouter(tags=["batch"])
 
 
 class BatchRequest(BaseModel):
-    source_type: Literal["sample", "zip", "folder", "files", "upload"]
+    source_type: Literal["sample", "archive", "zip", "folder", "files", "upload"]
     path: str | None = None
     paths: list[str] | None = None
     upload_id: str | None = None
@@ -62,11 +63,13 @@ async def upload_files(
         target.write_bytes(content)
         saved_paths.append(str(target))
 
+    is_archive = len(saved_paths) == 1 and is_archive_file(saved_paths[0])
     return {
         "upload_id": upload_id,
         "count": len(saved_paths),
         "files": [Path(p).name for p in saved_paths],
-        "is_zip": len(saved_paths) == 1 and saved_paths[0].lower().endswith(".zip"),
+        "is_archive": is_archive,
+        "is_zip": is_archive,
     }
 
 
@@ -78,17 +81,20 @@ def start_batch(req: BatchRequest):
         sample_zip = get_sample_zip_path()
         if not sample_zip.exists():
             raise HTTPException(status_code=404, detail=f"Sample dataset not found: {sample_zip}")
-        report = match_zip(sample_zip, work_dir / "extracted")
+        report = match_archive(sample_zip, work_dir / "extracted")
         source_label = sample_zip.name
 
-    elif req.source_type == "zip":
+    elif req.source_type in {"archive", "zip"}:
         if not req.path:
-            raise HTTPException(status_code=400, detail="ZIP path is required")
-        zp = Path(req.path)
-        if not zp.exists() or not zp.is_file():
-            raise HTTPException(status_code=404, detail=f"ZIP file not found: {zp}")
-        report = match_zip(zp, work_dir / "extracted")
-        source_label = zp.name
+            raise HTTPException(status_code=400, detail="Archive path is required")
+        arch_path = Path(req.path)
+        if not arch_path.exists() or not arch_path.is_file():
+            raise HTTPException(status_code=404, detail=f"Archive file not found: {arch_path}")
+        try:
+            report = match_archive(arch_path, work_dir / "extracted")
+        except ArchiveError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        source_label = arch_path.name
 
     elif req.source_type == "folder":
         if not req.path:
@@ -116,8 +122,11 @@ def start_batch(req: BatchRequest):
         if not up_dir.exists():
             raise HTTPException(status_code=404, detail="Uploaded files expired or not found")
         uploaded_files = [p for p in up_dir.rglob("*") if p.is_file()]
-        if len(uploaded_files) == 1 and uploaded_files[0].suffix.lower() == ".zip":
-            report = match_zip(uploaded_files[0], work_dir / "extracted")
+        if len(uploaded_files) == 1 and is_archive_file(uploaded_files[0]):
+            try:
+                report = match_archive(uploaded_files[0], work_dir / "extracted")
+            except ArchiveError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             source_label = uploaded_files[0].name
         elif any(len(p.relative_to(up_dir).parts) >= 2 for p in uploaded_files):
             report = match_folder(up_dir)
@@ -129,11 +138,15 @@ def start_batch(req: BatchRequest):
         raise HTTPException(status_code=400, detail=f"Unsupported source_type: {req.source_type}")
 
     if not report.pairs:
+        extra = ""
+        if report.ignored:
+            sample = ", ".join(report.ignored[:5])
+            extra = f" Ignored (unsupported or no 3D atomic coordinates): {sample}."
         raise HTTPException(
             status_code=400,
             detail=(
                 "No valid Native/Model pairs could be matched. "
-                f"Unpaired: {len(report.unpaired)}; Ignored: {len(report.ignored)}"
+                f"Unpaired: {len(report.unpaired)}; Ignored: {len(report.ignored)}.{extra}"
             ),
         )
 

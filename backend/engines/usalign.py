@@ -71,7 +71,7 @@ def _parse_chain_tokens(line: str, expected_path: Path) -> list[str]:
         suffix = text[len(path_str) :]
     else:
         # Fallback: match up to known structure extension followed by ':' or end
-        m = re.search(r"\.(?:pdb|ent|cif|mmcif)(:.*)?$", text, re.IGNORECASE)
+        m = re.search(r"\.(?:pdb\d*|ent|cif|mmcif)(:.*)?$", text, re.IGNORECASE)
         if m:
             suffix = m.group(1) or ""
         else:

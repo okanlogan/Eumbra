@@ -2,7 +2,7 @@ import { ChevronDown } from "lucide-react";
 import { fmtRmsd, fmtTm, type SuperposeViewState } from "../../lib/pairMetrics";
 import Dropdown, { type DropdownItem } from "./Dropdown";
 
-export type PairCommandKind = "split_chains" | "rms_chains";
+export type PairCommandKind = "split_chains" | "rms_chains" | "ca_deviation";
 
 interface PairSummaryCardProps {
   state: SuperposeViewState;
@@ -130,6 +130,12 @@ export default function PairSummaryCard({
       label: state.frame === "rmsd" ? "Switch to TM Frame (USalign)" : "Switch to RMSD Frame (Kabsch)",
       disabled: isChain || !onFrameChange,
       onClick: () => onFrameChange?.(state.frame === "rmsd" ? "tm" : "rmsd"),
+    },
+    {
+      id: "pair-action-ca-dev",
+      label: "Per-Residue Cα Deviation Plot",
+      disabled: !onPairCommand,
+      onClick: () => onPairCommand?.("ca_deviation"),
     },
     {
       id: "pair-action-rms-chains",

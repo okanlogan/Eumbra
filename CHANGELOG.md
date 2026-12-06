@@ -5,6 +5,29 @@ All notable changes to **Eumbra** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.4] - 2026-12-05
+
+### Added
+- **Full RCSB 3D format support (`core/rcsb_formats.py`, `structure_io.py`, `structureFormats.ts`):** End-to-end support across Fovea 3D, Batch Analysis, and Format Converter for `.pdb1`–`.pdb9` multi-`MODEL` biological assemblies (preserving all symmetry-mate subunits cleanly), `.ent`, `*-assembly1.cif`, BinaryCIF (`.bcif`), PDBML (`.xml` with `atom_site` coordinates), and `.gz`-compressed variants, with clear rejections for non-coordinate RCSB payloads (FASTA, Structure Factors, Validation PDF/XML).
+- **Universal safe archive extraction (`core/archives.py`):** Batch Analysis now accepts `.zip`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`, `.txz`, `.tar`, `.7z`, and `.rar` archives (`py7zr`/`rarfile` or `bsdtar`/`7z`/`unrar`/`unar` fallback) with strict path-traversal and symlink/hardlink rejection.
+- **AlphaFold pLDDT & PAE Heatmap in Fovea 3D (`core/pae.py`, `alphafoldMetrics.ts`, `PaeHeatmapPanel.tsx`):** One-click **pLDDT Color** toggle (`>90`, `70–90`, `50–70`, `<50`) with translucent viewport legend and mean pLDDT summary, plus an interactive 2D **PAE** heatmap supporting AlphaFold2, ColabFold sparse triplets, and AlphaFold3 `.json` schemas (`POST /api/analysis/pae`, `POST /api/analysis/pae-text`) with residue hover tooltips, chain-boundary dividers, and click-to-focus in 3D.
+- **Superposition-independent Cα-lDDT & Native/Model ΔSASA (`engines/lddt.py`):** Added sparse `cKDTree` Cα-lDDT (0.5 / 1.0 / 2.0 / 4.0 Å thresholds, 15 Å inclusion radius) to Batch Analysis complex & per-chain metrics, KPI cards, detail tables, and exports alongside Native and Model interface buried surface area (ΔSASA).
+- **Publication & report exports (`core/export.py`, `api/export.py`, `SubunitTopologyDiagram.tsx`, `ChartsPanel.tsx`):** Added `Complex_lDDT`, `Per_Chain_lDDT`, and `lDDT` spreadsheet columns, Markdown and `booktabs` LaTeX tables (`POST /api/export/markdown`, `POST /api/export/latex`) with copy-to-clipboard / save actions, **SVG** and **PNG (3×)** export on Spatial Chain Topology schematics and plots, plus a *TM-Score vs. Complex RMSD* overview scatter chart.
+- **Enhanced RCSB & AlphaFold DB Fetch (`api/fetch.py`, `FetchBox.tsx`):** Added source and assembly selectors (`Auto`, `RCSB: Bio Assembly 1`, `RCSB: Asym. Unit`, `AlphaFold DB (+PAE)`, `CIF`/`PDB`), automatic AlphaFold PAE `.json` loading, and explicit timeout (`504`) / network (`502`) / 404 / 400 error handling.
+- **Interactive Per-Residue Cα Deviation plot (`core/plots.py`, `CaDeviationPanel.tsx`):** Computes matched per-residue Cα distances (`POST /api/analysis/ca-deviation`) across aligned/superposed complexes and zooms Fovea 3D directly to any clicked residue peak.
+- **Strict atomic chain rename / swap (`core/chain_relabel.py`, `core/editor.py`, `chainRename.ts`):** Added `POST /api/editor/{sid}/rename-chains` and the Fovea 3D **Rename / Swap Chains** modal supporting simultaneous `A ↔ B` swaps, multi-chain cycles, quick-swap presets, duplicate/format validation, undo/redo synchronization, and `Zoom to Chain`.
+- **Expanded verification suites:** Added `backend/tests/test_rcsb_formats.py`, `backend/tests/test_archives_batch.py`, `backend/tests/test_stress_phase1.py`, and new `frontend/src/lib/v031SelfTest.ts` sections.
+
+### Changed
+- Renamed Batch **Choose ZIP** to **Choose Archive** and updated native file dialogs and drag-and-drop validators to accept all archive and RCSB coordinate extensions.
+- Updated Batch Analysis results table with `overflow-x-auto` wrapping, scroll-edge gradient indicators, sticky chevron and `PDB ID` columns, compact headers, two-line truncated per-chain lists, and `whitespace-nowrap` numeric cells.
+- Enforced a clean `Chains`-only pill view in `SequenceStrip.tsx` (`Residues` mode keeps sequence rulers and residue letters exclusive).
+
+### Fixed
+- Checked compound archive suffixes (e.g., `.tar.gz`, `.tar.bz2`, `.tar.xz`) before trailing `.gz` across backend and frontend so `.tar.gz` datasets are never misclassified as single gzipped structures.
+- Guarded `backend/engines/sasa.py` so single-chain monomers always report exact `0.0` `interface_sasa` and `norm_interface_sasa` without subtraction noise or division by zero.
+- Bundled Biopython `BLOSUM62` substitution matrix data files (verified by `missing_bundle_assets` / `--smoke-test`), `scipy.spatial._ckdtree`, and stdlib compression modules (`tarfile`, `zipfile`, `lzma`, `bz2`) in `packaging/eumbra.spec`, added locked-directory protection in `packaging/build.py`, and sanitized native dialog filter labels (`_sanitize_file_types`) in `eumbra.py` for `pywebview`.
+
 ## [0.3.3] - 2026-11-27
 
 ### Added

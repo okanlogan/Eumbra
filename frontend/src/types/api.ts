@@ -25,6 +25,7 @@ export interface ChainResult {
   native_chain: string;
   tm_score: number | null;
   rmsd: number | null;
+  lddt?: number | null;
   aligned_ca: number;
   native_sasa: number | null;
   model_sasa: number | null;
@@ -40,6 +41,7 @@ export interface ChainRMSDResult {
   model_chain: string;
   native_chain: string;
   rmsd: number | null;
+  lddt?: number | null;
   pruned_rmsd?: number | null;
   pruned_ca?: number;
   aligned_ca: number;
@@ -65,6 +67,9 @@ export interface PairResult {
   per_chain_rmsd_mean: number | null;
   per_chain_rmsd_list: string;
   rmsd_engine: string;
+  complex_lddt?: number | null;
+  per_chain_lddt_mean?: number | null;
+  per_chain_lddt_list?: string;
   native_complex_sasa: number | null;
   model_complex_sasa: number | null;
   native_per_chain_sasa_mean: number | null;
@@ -266,6 +271,79 @@ export interface NamedSelection {
 /* ---------------- Phase 2.5: Plots & Script Execution ---------------- */
 
 export type PlotTabKind = "ramachandran" | "contact_map" | "profiles";
+
+export interface PaeChainBoundary {
+  chain: string;
+  start: number;
+  end: number;
+}
+
+export interface PaeData {
+  schema: "af2" | "af3" | "af2_sparse";
+  length: number;
+  display_dim: number;
+  downsample_step: number;
+  axis_indices: number[];
+  matrix: number[][];
+  mean_pae: number;
+  max_pae: number;
+  reported_max_pae?: number | null;
+  chain_boundaries?: PaeChainBoundary[];
+  length_mismatch_warning?: string | null;
+}
+
+export interface PlddtBinStats {
+  count: number;
+  pct: number;
+  label: string;
+  color: string;
+}
+
+export interface PlddtSummary {
+  residue_count: number;
+  mean_plddt: number;
+  scale: "0-100" | "0-1";
+  bins: {
+    very_high: PlddtBinStats;
+    confident: PlddtBinStats;
+    low: PlddtBinStats;
+    very_low: PlddtBinStats;
+  };
+}
+
+export interface CaDeviationPoint {
+  index: number;
+  local_index: number;
+  seq: number;
+  icode: string;
+  resn: string;
+  model_seq: number;
+  model_icode: string;
+  model_resn: string;
+  distance: number;
+}
+
+export interface CaDeviationChain {
+  model_chain: string;
+  native_chain: string;
+  residue_count: number;
+  rmsd: number;
+  mean_deviation: number;
+  max_deviation: number;
+  points: CaDeviationPoint[];
+}
+
+export interface CaDeviationResponse {
+  native_name: string;
+  model_name: string;
+  fitted: boolean;
+  rmsd: number;
+  mean_deviation: number;
+  max_deviation: number;
+  total_residues: number;
+  chain_mapping: Record<string, string>;
+  chains: CaDeviationChain[];
+}
 
 export interface RamachandranPoint {
   chain: string;

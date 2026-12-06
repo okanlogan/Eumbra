@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { BarChart3, FolderOpen, Redo2, Save, Undo2 } from "lucide-react";
+import { Activity, BarChart3, FolderOpen, Grid3X3, Palette, Redo2, Save, Undo2 } from "lucide-react";
 import FetchBox from "../components/viewer/FetchBox";
+import CaDeviationPanel from "../components/workbench/CaDeviationPanel";
 import CommandConsole, { type ConsoleEntry } from "../components/workbench/CommandConsole";
 import MenuBar from "../components/workbench/MenuBar";
 import ObjectsPanel from "../components/workbench/ObjectsPanel";
+import PaeHeatmapPanel from "../components/workbench/PaeHeatmapPanel";
 import PlotsModal from "../components/workbench/PlotsModal";
 import RepresentationsPanel from "../components/workbench/RepresentationsPanel";
 import SequenceStrip from "../components/workbench/SequenceStrip";
@@ -27,6 +29,7 @@ import {
   editorFromText,
   editorInterface,
   editorOpenPath,
+  editorRenameChains,
   editorRmsCur,
   editorRmsd,
   editorRmsdChains,
@@ -37,6 +40,7 @@ import {
   editorUploadFile,
   exportChartToPath,
   exportWorkbenchSessionBlob,
+  fetchCaDeviation,
   fetchRecentSessions,
   fetchRemoteStructure,
   openWorkbenchSession,
@@ -56,8 +60,18 @@ import {
   parseCommand,
   splitCommandStatements,
 } from "../lib/commands";
+import {
+  ALPHAFOLD_PLDDT_BINS,
+  parsePlddtFromStructureText,
+} from "../lib/alphafoldMetrics";
 import { applyNonDestructiveColor } from "../lib/layerStyling";
-import { freeObjectName, normalizeSequenceMode } from "../lib/chainSelection";
+import {
+  describeChainMapping,
+  remapDerivedChain,
+  swapDraftChains,
+  validateChainRenameDraft,
+} from "../lib/chainRename";
+import { chainResidueKeys, freeObjectName, normalizeSequenceMode } from "../lib/chainSelection";
 import {
   EMPTY_SUPERPOSE_STATE,
   formatPairLoadLog,
@@ -86,6 +100,10 @@ import {
   resolveObjectChainRef,
   resolveObjectPrefixExpr,
 } from "../lib/selection";
+import {
+  NATIVE_WORKBENCH_FILTERS,
+  WORKBENCH_ACCEPT_ATTR,
+} from "../lib/structureFormats";
 import { postWorkbenchSync, subscribeWorkbenchSync } from "../lib/workbenchSync";
 import {
   createEmptyHistory,
@@ -99,6 +117,7 @@ import {
   type WorkbenchSnapshot,
 } from "../lib/workbenchHistory";
 import type {
+  CaDeviationResponse,
   ColorMethod,
   EditorSessionSummary,
   EumbraSessionPayload,
@@ -106,6 +125,7 @@ import type {
   LabelMode,
   MouseMode,
   NamedSelection,
+  PaeData,
   PlotTabKind,
   RecentSessionEntry,
   RepMethod,
@@ -306,7 +326,16 @@ const PRESET_OPTIONS: Array<{ id: VisualPreset; label: string }> = [
 type ModalState =
   | { kind: "none" }
   | { kind: "delete_chain"; sid: string; chosen: string }
-  | { kind: "rename_chain"; sid: string; oldChain: string; newChain: string };
+  | {
+      kind: "rename_chains";
+      sid: string;
+      draft: Record<string, string>;
+      swapA: string;
+      swapB: string;
+      focusChain?: string;
+      error?: string;
+      busy?: boolean;
+    };
 
 interface WorkbenchPageProps {
   isActive?: boolean;
@@ -424,6 +453,13 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
   ]);
 
   const [superposeState, setSuperposeState] = useState<SuperposeViewState>(EMPTY_SUPERPOSE_STATE);
+  const [paeOpen, setPaeOpen] = useState(false);
+  const [paeData, setPaeData] = useState<PaeData | null>(null);
+  const [paeLabel, setPaeLabel] = useState("");
+  const [caDevOpen, setCaDevOpen] = useState(false);
+  const [caDevData, setCaDevData] = useState<CaDeviationResponse | null>(null);
+  const [caDevLoading, setCaDevLoading] = useState(false);
+  const [caDevError, setCaDevError] = useState("");
 
   // Resize WebGL viewport cleanly when returning from other sidebar tabs
   useEffect(() => {
@@ -1189,16 +1225,16 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         const sess = await editorOpenPath(path);
         addLoadedSession(sess);
       } catch (err) {
-        appendLog("err", err instanceof Error ? err.message : "Failed to open structure");
+        const msg = err instanceof Error ? err.message : "Failed to open structure";
+        appendLog("err", msg);
+        showToast("err", msg);
       }
     },
-    [addLoadedSession, appendLog, handleOpenSessionPath]
+    [addLoadedSession, appendLog, handleOpenSessionPath, showToast]
   );
 
   const handleOpenPicker = useCallback(async () => {
-    const picked = await nativeOpenFiles([
-      "Structures & Sessions (*.pdb;*.ent;*.cif;*.mmcif;*.pdb.gz;*.cif.gz;*.ent.gz;*.sdf;*.mol2;*.gro;*.pdbqt;*.pqr;*.xyz;*.eumbra)",
-    ]);
+    const picked = await nativeOpenFiles(NATIVE_WORKBENCH_FILTERS);
     if (picked !== null) {
       for (const p of picked) {
         await handleOpenPath(p);
@@ -1218,10 +1254,12 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         const sess = await editorUploadFile(file);
         addLoadedSession(sess);
       } catch (err) {
-        appendLog("err", err instanceof Error ? err.message : "Failed to upload structure");
+        const msg = err instanceof Error ? err.message : "Failed to upload structure";
+        appendLog("err", msg);
+        showToast("err", msg);
       }
     },
-    [addLoadedSession, appendLog, handleUploadSessionFile]
+    [addLoadedSession, appendLog, handleUploadSessionFile, showToast]
   );
 
   const handleUploadFiles = useCallback(
@@ -1311,6 +1349,69 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         appendLog("ok", `${updated.name}: ${desc}`);
       } catch (err) {
         appendLog("err", err instanceof Error ? err.message : `Edit failed: ${desc}`);
+      }
+    },
+    [appendLog, captureCurrentSnapshot, recordUndoCheckpoint, replaceSessionSummary]
+  );
+
+  const openRenameChainsModal = useCallback((sid: string, chainsHint?: string[]) => {
+    const obj = objectsRef.current.find((o) => o.session.session_id === sid);
+    if (!obj || !obj.session.editable) return;
+    const names = obj.session.chains.map((c) => c.name);
+    if (names.length === 0) return;
+    const draft: Record<string, string> = {};
+    for (const c of names) {
+      draft[c] = c;
+    }
+    const hint = (chainsHint || []).filter((c) => names.includes(c));
+    const swapA = hint[0] || names[0] || "";
+    const swapB = hint[1] || names.find((c) => c !== swapA) || swapA;
+    setModal({
+      kind: "rename_chains",
+      sid,
+      draft,
+      swapA,
+      swapB,
+      focusChain: hint[0],
+    });
+  }, []);
+
+  const handleRenameChains = useCallback(
+    async (sid: string, mapping: Record<string, string>) => {
+      setModal((prev) =>
+        prev.kind === "rename_chains" ? { ...prev, busy: true, error: undefined } : prev
+      );
+      try {
+        const beforeSnap = captureCurrentSnapshot();
+        const updated = await editorRenameChains(sid, mapping);
+        const desc = describeChainMapping(mapping);
+        recordUndoCheckpoint(`Rename chains ${desc}`, beforeSnap);
+        replaceSessionSummary(updated);
+        const nextObjs = objectsRef.current.map((o) =>
+          o.derivedFrom?.parentSid === sid
+            ? {
+                ...o,
+                derivedFrom: {
+                  ...o.derivedFrom,
+                  chain: remapDerivedChain(o.derivedFrom.chain, mapping),
+                },
+              }
+            : o
+        );
+        objectsRef.current = nextObjs;
+        setObjects(nextObjs);
+        setSelections((prev) => ({
+          ...prev,
+          sele: { name: "sele", expr: "", residues: [], visible: true },
+        }));
+        appendLog("ok", `${updated.name}: Renamed chains (${desc})`);
+        setModal({ kind: "none" });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Failed to rename chains";
+        setModal((prev) =>
+          prev.kind === "rename_chains" ? { ...prev, busy: false, error: msg } : prev
+        );
+        appendLog("err", msg);
       }
     },
     [appendLog, captureCurrentSnapshot, recordUndoCheckpoint, replaceSessionSummary]
@@ -1832,6 +1933,109 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
     [recordUndoCheckpoint]
   );
 
+  const isPlddtActive = useMemo(
+    () => Boolean(activeObject?.layers.some((l) => l.visible && l.colorMethod === "plddt")),
+    [activeObject]
+  );
+
+  const plddtSummary = useMemo(
+    () =>
+      isPlddtActive && activeObject?.session.data
+        ? parsePlddtFromStructureText(activeObject.session.data, activeObject.session.format)
+        : null,
+    [isPlddtActive, activeObject]
+  );
+
+  const activePolymerResidueCount = useMemo(() => {
+    if (!activeObject) return 0;
+    return activeObject.session.chains.reduce(
+      (sum, ch) => sum + ch.residues.filter((r) => !r.het && !r.water).length,
+      0
+    );
+  }, [activeObject]);
+
+  const handleTogglePlddt = useCallback(() => {
+    const ao = activeObjectRef.current;
+    if (!ao || !ao.session.editable) return;
+    const currentlyPlddt = ao.layers.some((l) => l.visible && l.colorMethod === "plddt");
+    handleColorLayers(ao.session.session_id, currentlyPlddt ? "chain" : "plddt", undefined, "protein");
+  }, [handleColorLayers]);
+
+  const handleFocusPaeResidueIndex = useCallback(
+    (zeroIdx: number) => {
+      const ao = activeObjectRef.current;
+      if (!ao) return;
+      const flat: ResidueKey[] = [];
+      for (const ch of ao.session.chains) {
+        for (const r of ch.residues) {
+          if (!r.het && !r.water) {
+            flat.push({ chain: ch.name, seq: r.seq, icode: r.icode || "" });
+          }
+        }
+      }
+      const target = flat[zeroIdx] || flat[flat.length - 1];
+      if (target) {
+        focusResidueIn3D(
+          ao.session.session_id,
+          target,
+          `PAE residue #${zeroIdx + 1} (${target.chain}:${target.seq}${target.icode})`
+        );
+      }
+    },
+    [focusResidueIn3D]
+  );
+
+  const refreshCaDeviation = useCallback(async () => {
+    const editableObjs = objectsRef.current.filter((o) => o.session.editable);
+    let natSid = "";
+    let modSid = "";
+    let shouldFit = true;
+
+    if (superposeState.active && superposeState.pairSids.length === 2) {
+      const [s0, s1] = superposeState.pairSids;
+      const has0 = editableObjs.some((o) => o.session.session_id === s0);
+      const has1 = editableObjs.some((o) => o.session.session_id === s1);
+      if (has0 && has1) {
+        natSid = s0;
+        modSid = s1;
+        shouldFit = false;
+      }
+    }
+
+    if (!natSid && editableObjs.length >= 2) {
+      natSid = editableObjs[0].session.session_id;
+      modSid = editableObjs[1].session.session_id;
+      shouldFit = true;
+    }
+
+    if (!natSid || !modSid) {
+      setCaDevData(null);
+      setCaDevError("Load at least 2 protein structures to plot Cα deviation.");
+      return;
+    }
+
+    setCaDevLoading(true);
+    setCaDevError("");
+    try {
+      const res = await fetchCaDeviation({
+        native_sid: natSid,
+        model_sid: modSid,
+        fit: shouldFit,
+        objective: superposeState.frame === "tm" ? "tm" : "rmsd",
+      });
+      setCaDevData(res);
+    } catch (err) {
+      setCaDevError(err instanceof Error ? err.message : "Failed to compute Cα deviation");
+    } finally {
+      setCaDevLoading(false);
+    }
+  }, [superposeState.active, superposeState.pairSids, superposeState.frame]);
+
+  useEffect(() => {
+    if (!caDevOpen) return;
+    void refreshCaDeviation();
+  }, [caDevOpen, superposeState.pairSids, superposeState.frame, superposeState.mode, objects.length, refreshCaDeviation]);
+
   const handleCloseObject = useCallback(
     async (sid: string) => {
       const closing = objectsRef.current.find((o) => o.session.session_id === sid);
@@ -1871,6 +2075,9 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       activeObjectRef.current = null;
       selectionsRef.current = {};
       measurementsRef.current = [];
+      setPaeData(null);
+      setPaeLabel("");
+      setCaDevData(null);
       colorCounterRef.current = 0;
       setObjects([]);
       setActiveSessionId("");
@@ -3186,17 +3393,21 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
   }, []);
 
   const handleSeqChainAction = useCallback(
-    (action: "rename" | "copy" | "hide" | "show", chainIds: string[]) => {
+    (action: "rename" | "zoom" | "copy" | "hide" | "show", chainIds: string[]) => {
       const obj = activeObjectRef.current;
       if (!obj || chainIds.length === 0) return;
       const name = obj.session.name;
       if (action === "rename") {
-        setModal({
-          kind: "rename_chain",
-          sid: obj.session.session_id,
-          oldChain: chainIds[0],
-          newChain: "",
-        });
+        openRenameChainsModal(obj.session.session_id, chainIds);
+        return;
+      }
+      if (action === "zoom") {
+        const resList = chainResidueKeys(obj.session.chains, chainIds);
+        if (resList.length > 0) {
+          viewerRef.current?.zoomTo(residuesToSpec(resList), obj.session.session_id);
+        } else {
+          viewerRef.current?.zoomTo({ chain: chainIds }, obj.session.session_id);
+        }
         return;
       }
       const run = async () => {
@@ -3218,7 +3429,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       };
       void run();
     },
-    []
+    [openRenameChainsModal]
   );
 
   return (
@@ -3264,13 +3475,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           });
         }}
         onPromptRenameChain={() => {
-          if (!activeObject) return;
-          setModal({
-            kind: "rename_chain",
-            sid: activeObject.session.session_id,
-            oldChain: activeObject.session.chains[0]?.name || "A",
-            newChain: "",
-          });
+          if (activeObject) openRenameChainsModal(activeObject.session.session_id);
         }}
         onDeleteSelected={handleDeleteSelected}
         onCropSelected={() => handleCropSelected()}
@@ -3347,6 +3552,22 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
             try {
               const sess = await editorFromText(res.id, res.data, res.format);
               addLoadedSession(sess);
+              if (res.source === "AlphaFold DB") {
+                handleColorLayers(sess.session_id, "plddt", undefined, "protein", {
+                  skipHistory: true,
+                });
+              }
+              if (res.pae) {
+                setPaeData(res.pae);
+                setPaeLabel(res.filename || res.id);
+                setPaeOpen(true);
+              }
+              if (res.pae_warning) {
+                appendLog("warn", res.pae_warning);
+              }
+              if (res.warnings?.length) {
+                res.warnings.forEach((w) => appendLog("warn", w));
+              }
             } catch (err) {
               appendLog("err", err instanceof Error ? err.message : "Failed to open fetched structure");
             }
@@ -3424,6 +3645,57 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
 
         <button
           type="button"
+          data-testid="plddt-toggle-btn"
+          disabled={!activeObject?.session.editable}
+          onClick={handleTogglePlddt}
+          title="Color active structure by AlphaFold pLDDT confidence score (B-factor)"
+          className={`flex items-center gap-1 border px-2.5 py-1 font-medium transition disabled:opacity-40 ${
+            isPlddtActive
+              ? "border-[#0053D6] bg-[#0053D6]/30 text-[#f2eae4]"
+              : "border-[#362b24] bg-[#201a16] text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+          }`}
+        >
+          <Palette className="h-3.5 w-3.5 text-[#65CBF3]" />
+          pLDDT Color
+        </button>
+
+        <button
+          type="button"
+          data-testid="pae-toggle-btn"
+          onClick={() => setPaeOpen((v) => !v)}
+          title="Open AlphaFold PAE (Predicted Aligned Error) 2D Heatmap panel"
+          className={`flex items-center gap-1 border px-2.5 py-1 font-medium transition ${
+            paeOpen
+              ? "border-emerald-500 bg-emerald-600/25 text-[#f2eae4]"
+              : "border-[#362b24] bg-[#201a16] text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+          }`}
+        >
+          <Grid3X3 className="h-3.5 w-3.5 text-emerald-400" />
+          PAE
+        </button>
+
+        <button
+          type="button"
+          data-testid="ca-dev-toggle-btn"
+          disabled={objects.filter((o) => o.session.editable).length < 2}
+          onClick={() => {
+            const next = !caDevOpen;
+            setCaDevOpen(next);
+            if (next) void refreshCaDeviation();
+          }}
+          title="Plot interactive per-residue Cα deviation (Å) between two loaded structures"
+          className={`flex items-center gap-1 border px-2.5 py-1 font-medium transition disabled:opacity-40 ${
+            caDevOpen
+              ? "border-[#c68b59] bg-[#8c5a32] text-[#f2eae4]"
+              : "border-[#362b24] bg-[#201a16] text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+          }`}
+        >
+          <Activity className="h-3.5 w-3.5 text-[#d9a06c]" />
+          Cα Dev
+        </button>
+
+        <button
+          type="button"
           data-testid="plots-btn"
           disabled={!activeObject?.session.editable}
           onClick={() => openPlotDrawer(plotsTab)}
@@ -3441,6 +3713,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         <input
           ref={fileInputRef}
           type="file"
+          accept={WORKBENCH_ACCEPT_ATTR}
           multiple
           className="hidden"
           onChange={(e) => {
@@ -3511,86 +3784,160 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       {/* Center Canvas + Right Panel */}
       <div className="flex flex-1 min-h-0 overflow-hidden">
         <div className="flex flex-1 flex-col min-w-0">
-          <WorkbenchViewer
-            ref={viewerRef}
-            objects={objects}
-            activeSessionId={activeObject?.session.session_id || ""}
-            selections={selections}
-            mouseMode={mouseMode}
-            bgColor={bgColor}
-            outlineMode={outlineMode}
-            showAxes={showAxes}
-            activePreset={activePreset}
-            measurements={measurements}
-            onPickAtom={(info) => {
-              appendLog(
-                "info",
-                `Picked: /${info.chain}/${info.resn}\`${info.resi}/${info.atom} (${info.elem}) xyz=(${info.x.toFixed(
-                  2
-                )}, ${info.y.toFixed(2)}, ${info.z.toFixed(2)}) B=${info.b.toFixed(2)}`
-              );
-            }}
-            onMeasurePoint={(pt) => {
-              if (!pendingMeasurePt) {
-                setPendingMeasurePt(pt);
-                appendLog("info", `Measure start: ${pt.label} — click second atom...`);
-              } else {
-                const dx = pt.x - pendingMeasurePt.x;
-                const dy = pt.y - pendingMeasurePt.y;
-                const dz = pt.z - pendingMeasurePt.z;
-                const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-                recordUndoCheckpoint("Distance measurement");
-                const nextMeas = [
-                  ...measurementsRef.current,
-                  { a: pendingMeasurePt, b: pt, distance: dist },
-                ];
-                measurementsRef.current = nextMeas;
-                setMeasurements(nextMeas);
+          <div className="relative flex flex-1 min-h-0 overflow-hidden">
+            <div className="relative flex flex-1 flex-col min-w-0 min-h-0">
+              <WorkbenchViewer
+                ref={viewerRef}
+                objects={objects}
+                activeSessionId={activeObject?.session.session_id || ""}
+                selections={selections}
+                mouseMode={mouseMode}
+                bgColor={bgColor}
+                outlineMode={outlineMode}
+                showAxes={showAxes}
+                activePreset={activePreset}
+                measurements={measurements}
+                onPickAtom={(info) => {
+                  appendLog(
+                    "info",
+                    `Picked: /${info.chain}/${info.resn}\`${info.resi}/${info.atom} (${info.elem}) xyz=(${info.x.toFixed(
+                      2
+                    )}, ${info.y.toFixed(2)}, ${info.z.toFixed(2)}) B=${info.b.toFixed(2)}`
+                  );
+                }}
+                onMeasurePoint={(pt) => {
+                  if (!pendingMeasurePt) {
+                    setPendingMeasurePt(pt);
+                    appendLog("info", `Measure start: ${pt.label} — click second atom...`);
+                  } else {
+                    const dx = pt.x - pendingMeasurePt.x;
+                    const dy = pt.y - pendingMeasurePt.y;
+                    const dz = pt.z - pendingMeasurePt.z;
+                    const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                    recordUndoCheckpoint("Distance measurement");
+                    const nextMeas = [
+                      ...measurementsRef.current,
+                      { a: pendingMeasurePt, b: pt, distance: dist },
+                    ];
+                    measurementsRef.current = nextMeas;
+                    setMeasurements(nextMeas);
+                    appendLog(
+                      "ok",
+                      `Distance(${pendingMeasurePt.label}, ${pt.label}) = ${dist.toFixed(2)} Å`
+                    );
+                    setPendingMeasurePt(null);
+                  }
+                }}
+                onDropFiles={(files) => {
+                  void handleUploadFiles(files);
+                }}
+                onWarning={(msg) => appendLog("warn", msg)}
+                onShowAllObjects={() => {
+                  recordUndoCheckpoint("Show all objects");
+                  const next = objectsRef.current.map((o) => ({ ...o, visible: true }));
+                  objectsRef.current = next;
+                  setObjects(next);
+                }}
+                onHideAllObjects={() => {
+                  recordUndoCheckpoint("Hide all objects");
+                  const next = objectsRef.current.map((o) => ({ ...o, visible: false }));
+                  objectsRef.current = next;
+                  setObjects(next);
+                }}
+                onChangeBgColor={(hex) => {
+                  recordUndoCheckpoint(`Background ${hex}`);
+                  bgColorRef.current = hex;
+                  setBgColor(hex);
+                }}
+                onSaveHighResPng={() => {
+                  void handleSavePng(undefined, true).catch((err) =>
+                    appendLog("err", err instanceof Error ? err.message : "Failed to save high-res PNG")
+                  );
+                }}
+                onDeleteAll={() => {
+                  void handleDeleteAll();
+                }}
+                onReinitialize={() => {
+                  void handleReinitialize();
+                }}
+                lastRecentSession={recentSessions.find((r) => r.exists) || null}
+                onResumeLastSession={() => {
+                  const latest = recentSessions.find((r) => r.exists);
+                  if (latest) void handleOpenSessionPath(latest.path);
+                }}
+                loadingMessage={loadingPairLabel}
+              />
+
+              {isPlddtActive && plddtSummary && plddtSummary.residue_count > 0 && (
+                <div
+                  data-testid="plddt-legend-overlay"
+                  className="pointer-events-auto absolute bottom-3 right-3 z-20 w-56 rounded-lg border border-[#362b24] bg-[#120e0c]/90 p-2.5 text-[10px] shadow-xl backdrop-blur-sm"
+                >
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <span className="font-bold uppercase tracking-wider text-[#f2eae4]">
+                      AlphaFold pLDDT
+                    </span>
+                    <span className="font-mono font-bold text-[#65CBF3]">
+                      Mean {plddtSummary.mean_plddt.toFixed(1)}
+                    </span>
+                  </div>
+                  <div className="space-y-1">
+                    {ALPHAFOLD_PLDDT_BINS.map((bin) => {
+                      const st = plddtSummary.bins[bin.key];
+                      return (
+                        <div key={bin.key} className="flex items-center justify-between gap-2">
+                          <span className="flex items-center gap-1.5 text-[#d6c8bd]">
+                            <span
+                              className="inline-block h-2.5 w-2.5 rounded-sm border border-white/20"
+                              style={{ backgroundColor: bin.color }}
+                            />
+                            {bin.label}
+                          </span>
+                          <span className="font-mono tabular-nums text-[#b0a195]">
+                            {st.pct.toFixed(0)}%
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <PaeHeatmapPanel
+              open={paeOpen}
+              paeData={paeData}
+              sourceLabel={paeLabel}
+              activeSessionId={activeObject?.session.session_id}
+              activeResidueCount={activePolymerResidueCount}
+              onLoaded={(data, label) => {
+                setPaeData(data);
+                setPaeLabel(label);
                 appendLog(
                   "ok",
-                  `Distance(${pendingMeasurePt.label}, ${pt.label}) = ${dist.toFixed(2)} Å`
+                  `Loaded PAE heatmap (${data.schema.toUpperCase()} ${data.length}×${data.length}, mean ${data.mean_pae.toFixed(2)} Å)`
                 );
-                setPendingMeasurePt(null);
-              }
+              }}
+              onSelectResidueIndex={handleFocusPaeResidueIndex}
+              onClose={() => setPaeOpen(false)}
+              onError={(msg) => appendLog("err", msg)}
+            />
+          </div>
+
+          <CaDeviationPanel
+            open={caDevOpen}
+            data={caDevData}
+            loading={caDevLoading}
+            errorMsg={caDevError}
+            onRefresh={() => void refreshCaDeviation()}
+            onFocusResidue={(res, info) => {
+              const targetSid =
+                (superposeState.active && superposeState.pairSids[0]) ||
+                activeObject?.session.session_id;
+              focusResidueIn3D(targetSid, res, info);
             }}
-            onDropFiles={(files) => {
-              void handleUploadFiles(files);
-            }}
-            onWarning={(msg) => appendLog("warn", msg)}
-            onShowAllObjects={() => {
-              recordUndoCheckpoint("Show all objects");
-              const next = objectsRef.current.map((o) => ({ ...o, visible: true }));
-              objectsRef.current = next;
-              setObjects(next);
-            }}
-            onHideAllObjects={() => {
-              recordUndoCheckpoint("Hide all objects");
-              const next = objectsRef.current.map((o) => ({ ...o, visible: false }));
-              objectsRef.current = next;
-              setObjects(next);
-            }}
-            onChangeBgColor={(hex) => {
-              recordUndoCheckpoint(`Background ${hex}`);
-              bgColorRef.current = hex;
-              setBgColor(hex);
-            }}
-            onSaveHighResPng={() => {
-              void handleSavePng(undefined, true).catch((err) =>
-                appendLog("err", err instanceof Error ? err.message : "Failed to save high-res PNG")
-              );
-            }}
-            onDeleteAll={() => {
-              void handleDeleteAll();
-            }}
-            onReinitialize={() => {
-              void handleReinitialize();
-            }}
-            lastRecentSession={recentSessions.find((r) => r.exists) || null}
-            onResumeLastSession={() => {
-              const latest = recentSessions.find((r) => r.exists);
-              if (latest) void handleOpenSessionPath(latest.path);
-            }}
-            loadingMessage={loadingPairLabel}
+            onClose={() => setCaDevOpen(false)}
+            onError={(msg) => appendLog("err", msg)}
           />
 
           {showConsole && (
@@ -3680,6 +4027,11 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
               setSuperposeState((prev) => ({ ...prev, chainIdx }))
             }
             onPairCommand={(kind) => {
+              if (kind === "ca_deviation") {
+                setCaDevOpen(true);
+                void refreshCaDeviation();
+                return;
+              }
               const [natSid, modSid] = superposeState.pairSids;
               const byId = (sid: string) => objectsRef.current.find((o) => o.session.session_id === sid)?.session.name;
               const modName = byId(modSid);
@@ -3730,12 +4082,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                   });
                   break;
                 case "rename_chain":
-                  setModal({
-                    kind: "rename_chain",
-                    sid,
-                    oldChain: target.session.chains[0]?.name || "A",
-                    newChain: "",
-                  });
+                  openRenameChainsModal(sid);
                   break;
                 case "select_interface":
                   setActiveSessionId(sid);
@@ -3974,7 +4321,11 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       {/* Inline Chain Action Modal */}
       {modal.kind !== "none" && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75">
-          <div className="w-80 border border-[#4a3b31] bg-[#201a16] p-4 shadow-2xl space-y-3 text-xs">
+          <div
+            className={`${
+              modal.kind === "rename_chains" ? "w-[420px] max-w-[95vw]" : "w-80"
+            } border border-[#4a3b31] bg-[#201a16] p-4 shadow-2xl space-y-3 text-xs`}
+          >
             {modal.kind === "delete_chain" && (
               <>
                 <div className="font-bold text-[#f2eae4]">Delete Chain</div>
@@ -4014,60 +4365,153 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
               </>
             )}
 
-            {modal.kind === "rename_chain" && (
-              <>
-                <div className="font-bold text-[#f2eae4]">Rename Chain</div>
-                <div className="space-y-2">
-                  <label className="block text-[#b0a195]">Source Chain</label>
-                  <select
-                    value={modal.oldChain}
-                    onChange={(e) => setModal({ ...modal, oldChain: e.target.value })}
-                    className="w-full border border-[#362b24] bg-[#0e0b0a] px-2 py-1.5 text-[#f2eae4] focus:border-[#c68b59] focus:outline-none"
-                  >
-                    {(objects.find((o) => o.session.session_id === modal.sid)?.session.chains || []).map(
-                      (c) => (
-                        <option key={c.name} value={c.name}>
-                          Chain {c.name}
-                        </option>
-                      )
-                    )}
-                  </select>
-                  <label className="block text-[#b0a195]">New Chain ID (1-4 alphanumeric)</label>
-                  <input
-                    type="text"
-                    maxLength={4}
-                    value={modal.newChain}
-                    onChange={(e) => setModal({ ...modal, newChain: e.target.value })}
-                    placeholder="e.g. C"
-                    className="w-full border border-[#362b24] bg-[#0e0b0a] px-2 py-1.5 font-mono text-[#f2eae4] placeholder:text-[#7c6d62] focus:border-[#c68b59] focus:outline-none"
-                  />
-                </div>
-                <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setModal({ kind: "none" })}
-                    className="border border-[#362b24] bg-[#161210] px-3 py-1 text-[#b0a195] hover:text-[#f2eae4]"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const { sid, oldChain, newChain } = modal;
-                      setModal({ kind: "none" });
-                      runEditOp(
-                        sid,
-                        { op: "rename_chain", old: oldChain, new: newChain },
-                        `Renamed chain ${oldChain} -> ${newChain}`
+            {modal.kind === "rename_chains" && (() => {
+              const targetObj = objects.find((o) => o.session.session_id === modal.sid);
+              const chainNames = (targetObj?.session.chains || []).map((c) => c.name);
+              const validation = validateChainRenameDraft(chainNames, modal.draft);
+              const summary = describeChainMapping(validation.mapping);
+              const resetDraft = () => {
+                const fresh: Record<string, string> = {};
+                for (const c of chainNames) fresh[c] = c;
+                setModal({ ...modal, draft: fresh, error: undefined });
+              };
+              return (
+                <>
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-[#f2eae4]">
+                      Rename / Swap Chains — {targetObj?.session.name || "Object"}
+                    </span>
+                    <span className="text-[10px] text-[#7c6d62]">Atomic · Undoable</span>
+                  </div>
+
+                  {chainNames.length >= 2 && (
+                    <div className="flex items-center gap-1.5 rounded border border-[#362b24] bg-[#161210] p-2">
+                      <span className="text-[10px] font-semibold uppercase tracking-wide text-[#b0a195]">
+                        Quick Swap
+                      </span>
+                      <select
+                        value={modal.swapA}
+                        onChange={(e) => setModal({ ...modal, swapA: e.target.value })}
+                        className="border border-[#362b24] bg-[#0e0b0a] px-1.5 py-0.5 font-mono text-[#f2eae4] focus:border-[#c68b59] focus:outline-none"
+                      >
+                        {chainNames.map((c) => (
+                          <option key={c} value={c}>
+                            {c}
+                          </option>
+                        ))}
+                      </select>
+                      <span className="text-[#b0a195]">↔</span>
+                      <select
+                        value={modal.swapB}
+                        onChange={(e) => setModal({ ...modal, swapB: e.target.value })}
+                        className="border border-[#362b24] bg-[#0e0b0a] px-1.5 py-0.5 font-mono text-[#f2eae4] focus:border-[#c68b59] focus:outline-none"
+                      >
+                        {chainNames.map((c) => (
+                          <option key={c} value={c}>
+                            {c}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        data-testid="rename-chain-swap-btn"
+                        disabled={!modal.swapA || !modal.swapB || modal.swapA === modal.swapB}
+                        onClick={() =>
+                          setModal({
+                            ...modal,
+                            draft: swapDraftChains(modal.draft, chainNames, modal.swapA, modal.swapB),
+                            error: undefined,
+                          })
+                        }
+                        className="ml-auto border border-[#362b24] bg-[#201a16] px-2 py-0.5 text-[11px] font-medium text-[#d9a06c] hover:border-[#c68b59] disabled:opacity-40"
+                      >
+                        Swap ↔
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="max-h-60 space-y-1.5 overflow-y-auto pr-1">
+                    {chainNames.map((c) => {
+                      const err = validation.errors[c];
+                      const val = modal.draft[c] ?? c;
+                      return (
+                        <div key={c} className="flex items-center gap-2">
+                          <span
+                            className="inline-block min-w-[28px] rounded px-1.5 py-0.5 text-center font-mono text-[11px] font-bold text-[#0e0b0a]"
+                            style={{ backgroundColor: getPymolChainColor(c, 0) }}
+                          >
+                            {c}
+                          </span>
+                          <span className="text-[#7c6d62]">→</span>
+                          <input
+                            type="text"
+                            maxLength={c.length <= 1 ? 1 : 4}
+                            autoFocus={modal.focusChain === c}
+                            data-testid={`rename-chain-input-${c}`}
+                            value={val}
+                            onChange={(e) =>
+                              setModal({
+                                ...modal,
+                                draft: { ...modal.draft, [c]: e.target.value },
+                                error: undefined,
+                              })
+                            }
+                            className={`w-16 border bg-[#0e0b0a] px-2 py-1 font-mono text-[#f2eae4] focus:outline-none ${
+                              err
+                                ? "border-[#b84a39] focus:border-[#e06c58]"
+                                : "border-[#362b24] focus:border-[#c68b59]"
+                            }`}
+                          />
+                          {err && <span className="text-[10px] text-[#e06c58]">{err}</span>}
+                        </div>
                       );
-                    }}
-                    className="bg-[#8c5a32] px-3 py-1 font-semibold text-[#f2eae4] hover:bg-[#9e6639]"
-                  >
-                    Rename
-                  </button>
-                </div>
-              </>
-            )}
+                    })}
+                  </div>
+
+                  {summary && (
+                    <div className="rounded border border-[#362b24] bg-[#161210] px-2.5 py-1.5 font-mono text-[11px] text-[#d9a06c]">
+                      Pending: {summary}
+                    </div>
+                  )}
+
+                  {modal.error && (
+                    <div className="rounded border border-[#b84a39] bg-[#3a1814] px-2.5 py-1.5 text-[11px] text-[#f2eae4]">
+                      {modal.error}
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-between pt-1">
+                    <button
+                      type="button"
+                      onClick={resetDraft}
+                      disabled={modal.busy || !validation.changed}
+                      className="border border-[#362b24] bg-[#161210] px-2.5 py-1 text-[#b0a195] hover:text-[#f2eae4] disabled:opacity-40"
+                    >
+                      Reset
+                    </button>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setModal({ kind: "none" })}
+                        disabled={modal.busy}
+                        className="border border-[#362b24] bg-[#161210] px-3 py-1 text-[#b0a195] hover:text-[#f2eae4] disabled:opacity-40"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="rename-chains-apply"
+                        disabled={!validation.ok || !validation.changed || modal.busy}
+                        onClick={() => void handleRenameChains(modal.sid, validation.mapping)}
+                        className="bg-[#8c5a32] px-3 py-1 font-semibold text-[#f2eae4] hover:bg-[#9e6639] disabled:opacity-40"
+                      >
+                        {modal.busy ? "Applying…" : "Apply"}
+                      </button>
+                    </div>
+                  </div>
+                </>
+              );
+            })()}
           </div>
         </div>
       )}

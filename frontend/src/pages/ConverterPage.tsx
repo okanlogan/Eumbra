@@ -2,6 +2,7 @@ import { useState } from "react";
 import { CheckCircle2, FileCode2, FolderOpen, Play, XCircle } from "lucide-react";
 import { convertFiles } from "../lib/api";
 import { nativeOpenFiles, nativeOpenFolder } from "../lib/native";
+import { NATIVE_ANALYSIS_FILTERS } from "../lib/structureFormats";
 import type { ConvertFileResult } from "../types/api";
 
 export default function ConverterPage() {
@@ -14,9 +15,7 @@ export default function ConverterPage() {
   const [errorMsg, setErrorMsg] = useState("");
 
   const pickFiles = async () => {
-    const picked = await nativeOpenFiles([
-      "Structure Files (*.pdb;*.ent;*.cif;*.mmcif;*.pdb.gz;*.cif.gz;*.ent.gz)",
-    ]);
+    const picked = await nativeOpenFiles(NATIVE_ANALYSIS_FILTERS);
     if (picked && picked.length) {
       setSourcePaths(picked);
     }
@@ -64,7 +63,7 @@ export default function ConverterPage() {
           Batch Format Converter
         </h1>
         <p className="text-xs text-[#b0a195]">
-          Convert between .cif/.mmcif and legacy .pdb (with multi-char chain auto-bridging) or batch-decompress .gz archives.
+          Convert between .cif/.mmcif/.bcif/PDBML .xml and legacy .pdb/.pdb1–.pdb9 (with multi-char chain auto-bridging) or batch-decompress .gz archives.
         </p>
       </header>
 

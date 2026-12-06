@@ -48,6 +48,7 @@ export default function ExpandedPairDetail({
       coreRmsd: ch.tm_core_rmsd,
       rmsdNative: rc?.native_chain ?? ch.native_chain,
       rmsd: rc ? rc.rmsd : ch.rmsd,
+      lddt: rc?.lddt ?? ch.lddt ?? null,
       pruned: rc ? rc.pruned_rmsd : ch.pruned_rmsd,
       prunedCa: rc ? rc.pruned_ca : ch.pruned_ca,
       alignedCa: rc ? rc.aligned_ca : ch.aligned_ca,
@@ -88,6 +89,7 @@ export default function ExpandedPairDetail({
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="mr-1 font-mono text-[12px] font-bold text-[#e6b88a]">{row.pdb_id}</span>
           <Chip label="Complex TM" value={f3(row.complex_tm)} cls="text-emerald-400" title="USalign -mm 1 -ter 1, normalised by the native" />
+          <Chip label="Complex lDDT" value={f3(row.complex_lddt)} cls="text-teal-300" title="Superposition-independent Cα-lDDT (thresholds 0.5/1/2/4 Å, 15 Å radius)" />
           <Chip
             label="Complex RMSD"
             value={`${f2(row.complex_rmsd)} Å`}
@@ -98,6 +100,16 @@ export default function ExpandedPairDetail({
             <Chip label="Pruned" value={`${f2(row.complex_pruned_rmsd)} Å`} cls="text-sky-200/80" title="PyMOL-style 5-cycle pruned RMSD" />
           )}
           <Chip label="Per-chain RMSD" value={`${f2(row.per_chain_rmsd_mean)} Å`} cls="text-amber-300" />
+          <Chip
+            label="ΔSASA (N/M)"
+            value={
+              row.native_interface_sasa != null
+                ? `${Math.round(row.native_interface_sasa)} / ${Math.round(row.model_interface_sasa ?? 0)} Å²`
+                : "—"
+            }
+            cls="text-violet-300"
+            title="Interface buried surface area (half-BSA = (Σ SASA_chain − SASA_complex)/2) for Native vs Model"
+          />
           {diverged ? (
             <span
               className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-300"
@@ -145,6 +157,7 @@ export default function ExpandedPairDetail({
                 <th className={`${th} text-emerald-400`}>TM</th>
                 <th className={th} title="Residues USalign aligned structurally and their RMSD">USalign core</th>
                 {diverged && <th className={`${th} text-sky-300`}>RMSD map</th>}
+                <th className={`${th} text-teal-300`} title="Intra-chain Cα-lDDT">lDDT</th>
                 <th className={`${th} text-sky-300`}>Full RMSD</th>
                 <th className={th}>Pruned</th>
               </tr>
@@ -162,6 +175,7 @@ export default function ExpandedPairDetail({
                   {diverged && (
                     <td className={`px-2 py-1 font-mono ${r.rmsdNative !== r.tmNative ? "text-amber-300" : ""}`}>→ {r.rmsdNative}</td>
                   )}
+                  <td className="px-2 py-1 font-semibold text-teal-300">{f3(r.lddt)}</td>
                   <td className="px-2 py-1 font-semibold text-sky-300">{f2(r.rmsd)} Å</td>
                   <td className="px-2 py-1 text-[#8a7b70]" title={`${r.prunedCa ?? "?"}/${r.alignedCa} Cα kept after 5-cycle pruning`}>
                     {r.pruned != null ? `${f2(r.pruned)} Å` : "—"}
@@ -176,7 +190,7 @@ export default function ExpandedPairDetail({
         </div>
         {row.topology ? (
           <div className="flex-none">
-            <SubunitTopologyDiagram topology={row.topology} />
+            <SubunitTopologyDiagram topology={row.topology} pdbId={row.pdb_id} />
           </div>
         ) : (
           <div className="text-[11px] text-[#7c6d62]">Topology schematic unavailable for this pair.</div>

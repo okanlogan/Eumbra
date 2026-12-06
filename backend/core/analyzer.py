@@ -6,6 +6,7 @@ from pathlib import Path
 from statistics import mean
 
 from ..config import AppConfig
+from ..engines.lddt import compute_ca_lddt
 from ..engines.pymol import PYMOL_ENGINE
 from ..engines.rmsd import _aligned_ca_pairs, compute_rmsd
 from ..engines.sasa import compute_sasa
@@ -77,6 +78,22 @@ def analyze_structure_pair(
     sasa_res = compute_sasa(model_loaded, native_loaded, work_dir, cfg)
     warnings.extend(sasa_res.warnings)
 
+    try:
+        lddt_res = compute_ca_lddt(
+            model_loaded.analysis_structure,
+            native_loaded.analysis_structure,
+            rmsd_pairs,
+        )
+    except Exception as exc:
+        lddt_res = None
+        warnings.append(f"C-alpha lDDT computation failed: {exc}")
+
+    lddt_by_pair = (
+        {(c.model_chain, c.native_chain): c.lddt for c in lddt_res.per_chain}
+        if lddt_res is not None
+        else {}
+    )
+
     # Per-chain TM list (under TM mapping), with fallback per-chain RMSD if mapping diverges
     bio_m = None
     bio_n = None
@@ -118,6 +135,9 @@ def analyze_structure_pair(
                 native_chain=tm_ch.native_chain,
                 tm_score=round(tm_ch.tm_score, 4),
                 rmsd=round(ch_rmsd, 4) if ch_rmsd is not None else None,
+                lddt=round(lddt_by_pair[(tm_ch.model_chain, tm_ch.native_chain)], 4)
+                if lddt_by_pair.get((tm_ch.model_chain, tm_ch.native_chain)) is not None
+                else None,
                 aligned_ca=ch_ca,
                 native_sasa=round(nat_sasa, 2) if nat_sasa is not None else None,
                 model_sasa=round(mod_sasa, 2) if mod_sasa is not None else None,
@@ -134,6 +154,9 @@ def analyze_structure_pair(
             model_chain=c.model_chain,
             native_chain=c.native_chain,
             rmsd=round(c.rmsd, 4),
+            lddt=round(lddt_by_pair[(c.model_chain, c.native_chain)], 4)
+            if lddt_by_pair.get((c.model_chain, c.native_chain)) is not None
+            else None,
             pruned_rmsd=round(c.pruned_rmsd, 4),
             pruned_ca=c.pruned_ca,
             aligned_ca=c.aligned_ca,
@@ -170,6 +193,13 @@ def analyze_structure_pair(
         per_chain_rmsd_mean=round(mean(per_chain_rmsds), 4) if per_chain_rmsds else None,
         per_chain_rmsd_list=rmsd_list_str,
         rmsd_engine=rmsd_engine_used,
+        complex_lddt=round(lddt_res.complex_lddt, 4)
+        if lddt_res is not None and lddt_res.complex_lddt is not None
+        else None,
+        per_chain_lddt_mean=round(lddt_res.per_chain_lddt_mean, 4)
+        if lddt_res is not None and lddt_res.per_chain_lddt_mean is not None
+        else None,
+        per_chain_lddt_list=lddt_res.per_chain_lddt_list if lddt_res is not None else "",
         native_complex_sasa=round(sasa_res.native.complex_sasa, 2),
         model_complex_sasa=round(sasa_res.model.complex_sasa, 2),
         native_per_chain_sasa_mean=round(mean(nat_chain_sasas), 2) if nat_chain_sasas else None,

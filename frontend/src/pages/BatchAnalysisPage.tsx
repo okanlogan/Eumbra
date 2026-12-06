@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   AlertTriangle,
@@ -19,6 +19,7 @@ import ExpandedPairDetail from "../components/ExpandedPairDetail";
 import {
   exportDataAsBlob,
   exportDataToPath,
+  exportTextReport,
   fetchHealth,
   fetchCorrectedModel,
   fetchJob,
@@ -31,6 +32,16 @@ import {
   nativeSaveFile,
   triggerBlobDownload,
 } from "../lib/native";
+import {
+  ANALYSIS_ACCEPT_ATTR,
+  ARCHIVE_ACCEPT_ATTR,
+  NATIVE_ANALYSIS_FILTERS,
+  NATIVE_ARCHIVE_FILTERS,
+  SUPPORTED_ARCHIVES_TEXT,
+  SUPPORTED_BATCH_FORMATS_TEXT,
+  filterBatchUploadFiles,
+  stripStructureSuffix,
+} from "../lib/structureFormats";
 import type { BatchJob, PairResult } from "../types/api";
 
 type SortKey =
@@ -38,6 +49,7 @@ type SortKey =
   | "chain_count"
   | "per_chain_tm_mean"
   | "complex_tm"
+  | "complex_lddt"
   | "per_chain_rmsd_mean"
   | "complex_rmsd"
   | "native_complex_sasa"
@@ -101,7 +113,7 @@ export default function BatchAnalysisPage() {
 
   const handleSaveCorrected = async (row: PairResult, objective: "rmsd" | "tm" = "rmsd") => {
     if (!job) return;
-    const base = (row.model_path.split(/[\\/]/).pop() || "model").replace(/(\.(cif|mmcif|pdb|ent))?(\.gz)?$/i, "");
+    const base = stripStructureSuffix(row.model_path || "model") || "model";
     const defaultName = `${base}_corrected.pdb`;
     try {
       const chosen = await nativeSaveFile(defaultName, ["PDB Structure (*.pdb)", "mmCIF Structure (*.cif)"]);
@@ -121,10 +133,38 @@ export default function BatchAnalysisPage() {
   const [sortKey, setSortKey] = useState<SortKey>("pdb_id");
   const [sortAsc, setSortAsc] = useState(true);
   const [sampleAvailable, setSampleAvailable] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [scrollEdge, setScrollEdge] = useState<{ left: boolean; right: boolean }>({
+    left: false,
+    right: false,
+  });
 
-  const zipInputRef = useRef<HTMLInputElement | null>(null);
+  const archiveInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const filesInputRef = useRef<HTMLInputElement | null>(null);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const tableScrollRef = useRef<HTMLDivElement | null>(null);
+
+  const updateScrollEdge = useCallback(() => {
+    const el = tableScrollRef.current;
+    if (!el) return;
+    const left = el.scrollLeft > 4;
+    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 4;
+    setScrollEdge((prev) =>
+      prev.left === left && prev.right === right ? prev : { left, right }
+    );
+  }, []);
+
+  useEffect(() => {
+    if (!exportMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [exportMenuOpen]);
 
   useEffect(() => {
     let active = true;
@@ -183,15 +223,15 @@ export default function BatchAnalysisPage() {
     }
   };
 
-  const handleChooseZip = async () => {
-    const picked = await nativeOpenFiles(["ZIP Archives (*.zip)"]);
+  const handleChooseArchive = async () => {
+    const picked = await nativeOpenFiles(NATIVE_ARCHIVE_FILTERS);
     if (picked !== null) {
       if (picked.length > 0) {
-        await launchJob({ source_type: "zip", path: picked[0] });
+        await launchJob({ source_type: "archive", path: picked[0] });
       }
       return;
     }
-    zipInputRef.current?.click();
+    archiveInputRef.current?.click();
   };
 
   const handleChooseFolder = async () => {
@@ -208,9 +248,7 @@ export default function BatchAnalysisPage() {
   };
 
   const handleChooseTwoFiles = async () => {
-    const picked = await nativeOpenFiles([
-      "Structure Files (*.pdb;*.ent;*.cif;*.mmcif;*.pdb.gz;*.cif.gz;*.ent.gz)",
-    ]);
+    const picked = await nativeOpenFiles(NATIVE_ANALYSIS_FILTERS);
     if (picked !== null) {
       if (picked.length >= 2) {
         await launchJob({ source_type: "files", paths: picked });
@@ -224,10 +262,15 @@ export default function BatchAnalysisPage() {
 
   const handleUploadAndRun = async (files: File[], relPaths?: string[]) => {
     if (!files.length) return;
+    const check = filterBatchUploadFiles(files, relPaths);
+    if (check.error) {
+      setErrorMsg(check.error);
+      return;
+    }
     setErrorMsg("");
     setBusy(true);
     try {
-      const up = await uploadFiles(files, relPaths);
+      const up = await uploadFiles(check.validFiles, check.validPaths);
       await launchJob({ source_type: "upload", upload_id: up.upload_id });
     } catch (err) {
       setBusy(false);
@@ -245,6 +288,7 @@ export default function BatchAnalysisPage() {
   const handleExport = async (kind: "xlsx" | "csv") => {
     if (!job) return;
     setExportNote("");
+    setExportMenuOpen(false);
     const ext = kind === "xlsx" ? "xlsx" : "csv";
     const defaultName = `eumbra_${job.job_id}.${ext}`;
     const filters =
@@ -262,6 +306,37 @@ export default function BatchAnalysisPage() {
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Export failed");
+    }
+  };
+
+  const handleExportText = async (kind: "markdown" | "latex", action: "copy" | "save") => {
+    if (!job) return;
+    setExportNote("");
+    setExportMenuOpen(false);
+    try {
+      if (action === "copy") {
+        const res = await exportTextReport(kind, job.job_id);
+        await navigator.clipboard.writeText(res.content);
+        setExportNote(
+          `Copied ${kind === "markdown" ? "Markdown" : "LaTeX"} summary table to clipboard.`
+        );
+        return;
+      }
+      const ext = kind === "markdown" ? "md" : "tex";
+      const defaultName = `eumbra_${job.job_id}.${ext}`;
+      const filters =
+        kind === "markdown" ? ["Markdown Table (*.md)"] : ["LaTeX Table (*.tex)"];
+      const chosenPath = await nativeSaveFile(defaultName, filters);
+      if (chosenPath === undefined) {
+        const res = await exportTextReport(kind, job.job_id);
+        triggerBlobDownload(new Blob([res.content], { type: "text/plain;charset=utf-8" }), defaultName);
+        setExportNote(`Downloaded ${defaultName}`);
+      } else if (chosenPath) {
+        const res = await exportTextReport(kind, job.job_id, chosenPath);
+        setExportNote(`Saved ${kind === "markdown" ? "Markdown" : "LaTeX"} report to ${res.path}`);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Report export failed");
     }
   };
 
@@ -303,10 +378,12 @@ export default function BatchAnalysisPage() {
         items: sorted,
         avgPerChainTm: avg((r) => r.per_chain_tm_mean),
         avgComplexTm: avg((r) => r.complex_tm),
+        avgComplexLddt: avg((r) => r.complex_lddt ?? null),
         avgPerChainRmsd: avg((r) => r.per_chain_rmsd_mean),
         avgComplexRmsd: avg((r) => r.complex_rmsd),
         avgNativeSasa: avg((r) => r.native_complex_sasa),
         avgIfaceSasa: avg((r) => r.native_interface_sasa),
+        avgModelIfaceSasa: avg((r) => r.model_interface_sasa),
       };
     });
   }, [job, sortKey, sortAsc]);
@@ -314,17 +391,28 @@ export default function BatchAnalysisPage() {
   const kpis = useMemo(() => {
     const ok = (job?.results || []).filter((r) => r.status === "ok");
     if (!ok.length) {
-      return { count: 0, meanTm: null, meanRmsd: null, pctGood: null };
+      return { count: 0, meanTm: null, meanLddt: null, meanRmsd: null, pctGood: null };
     }
     const tms = ok.map((r) => r.complex_tm).filter((v): v is number => v !== null);
+    const lddts = ok.map((r) => r.complex_lddt).filter((v): v is number => v != null);
     const rmsds = ok.map((r) => r.complex_rmsd).filter((v): v is number => v !== null);
     const meanTm = tms.reduce((a, b) => a + b, 0) / tms.length;
+    const meanLddt = lddts.length ? lddts.reduce((a, b) => a + b, 0) / lddts.length : null;
     const meanRmsd = rmsds.reduce((a, b) => a + b, 0) / rmsds.length;
     const pctGood = (tms.filter((v) => v > 0.5).length / tms.length) * 100;
-    return { count: ok.length, meanTm, meanRmsd, pctGood };
+    return { count: ok.length, meanTm, meanLddt, meanRmsd, pctGood };
   }, [job]);
 
   const progressPct = job && job.total > 0 ? Math.round((job.completed / job.total) * 100) : 0;
+
+  useEffect(() => {
+    updateScrollEdge();
+    const el = tableScrollRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(updateScrollEdge);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [groupedResults.length, updateScrollEdge]);
 
   return (
     <div className="mx-auto max-w-[1440px] space-y-6 p-6">
@@ -338,23 +426,76 @@ export default function BatchAnalysisPage() {
           </p>
         </div>
         {job && job.results.length > 0 && (
-          <div className="flex items-center gap-2">
+          <div className="relative" ref={exportMenuRef}>
             <button
               type="button"
-              onClick={() => handleExport("xlsx")}
+              data-testid="batch-export-btn"
+              onClick={() => setExportMenuOpen((v) => !v)}
               className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
             >
               <Download className="h-3.5 w-3.5" />
-              Export Excel (.xlsx)
+              Export
+              <ChevronDown className="h-3.5 w-3.5" />
             </button>
-            <button
-              type="button"
-              onClick={() => handleExport("csv")}
-              className="flex items-center gap-1.5 rounded-lg border border-[#362b24] bg-[#201a16] px-3.5 py-2 text-xs font-semibold text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
-            >
-              <Download className="h-3.5 w-3.5" />
-              Export CSV
-            </button>
+            {exportMenuOpen && (
+              <div className="absolute right-0 z-30 mt-1.5 w-56 rounded-lg border border-[#362b24] bg-[#1b1512] py-1 text-xs shadow-2xl">
+                <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#7c6d62]">
+                  Spreadsheets
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleExport("xlsx")}
+                  className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[#f2eae4] hover:bg-[#2b231e]"
+                >
+                  <span>Excel Workbook</span>
+                  <span className="font-mono text-[10px] text-emerald-400">.xlsx</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleExport("csv")}
+                  className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[#f2eae4] hover:bg-[#2b231e]"
+                >
+                  <span>CSV Table</span>
+                  <span className="font-mono text-[10px] text-[#b0a195]">.csv</span>
+                </button>
+                <div className="my-1 border-t border-[#362b24]" />
+                <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#7c6d62]">
+                  Publication Tables
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleExportText("markdown", "copy")}
+                  className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[#f2eae4] hover:bg-[#2b231e]"
+                >
+                  <span>Copy Markdown Table</span>
+                  <span className="font-mono text-[10px] text-[#b0a195]">clipboard</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleExportText("markdown", "save")}
+                  className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[#f2eae4] hover:bg-[#2b231e]"
+                >
+                  <span>Save Markdown File</span>
+                  <span className="font-mono text-[10px] text-[#b0a195]">.md</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleExportText("latex", "copy")}
+                  className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[#f2eae4] hover:bg-[#2b231e]"
+                >
+                  <span>Copy LaTeX Table</span>
+                  <span className="font-mono text-[10px] text-[#b0a195]">booktabs</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleExportText("latex", "save")}
+                  className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[#f2eae4] hover:bg-[#2b231e]"
+                >
+                  <span>Save LaTeX File</span>
+                  <span className="font-mono text-[10px] text-[#b0a195]">.tex</span>
+                </button>
+              </div>
+            )}
           </div>
         )}
       </header>
@@ -380,10 +521,10 @@ export default function BatchAnalysisPage() {
             </div>
             <div>
               <div className="text-sm font-semibold text-[#f2eae4]">
-                Drop a categorized ZIP archive, folder, or structure pair here
+                Drop a categorized archive, folder, or structure pair here
               </div>
               <div className="text-xs text-[#b0a195]">
-                Supports .pdb, .ent, .cif, .mmcif, and .gz • Auto-matches PDB IDs &amp; AF/fold_ models case-insensitively
+                {SUPPORTED_BATCH_FORMATS_TEXT} • {SUPPORTED_ARCHIVES_TEXT} • Auto-matches PDB IDs &amp; AF/fold_ models case-insensitively
               </div>
             </div>
           </div>
@@ -392,11 +533,11 @@ export default function BatchAnalysisPage() {
             <button
               type="button"
               disabled={busy}
-              onClick={handleChooseZip}
+              onClick={handleChooseArchive}
               className="flex items-center gap-1.5 rounded-lg border border-[#362b24] bg-[#201a16] px-3 py-2 text-xs font-medium text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e] disabled:opacity-50"
             >
               <FileArchive className="h-3.5 w-3.5 text-amber-400" />
-              Choose ZIP
+              Choose Archive
             </button>
             <button
               type="button"
@@ -432,9 +573,9 @@ export default function BatchAnalysisPage() {
 
         {/* Hidden browser fallbacks */}
         <input
-          ref={zipInputRef}
+          ref={archiveInputRef}
           type="file"
-          accept=".zip"
+          accept={ARCHIVE_ACCEPT_ATTR}
           className="hidden"
           onChange={(e) => {
             const f = e.target.files?.[0];
@@ -463,11 +604,12 @@ export default function BatchAnalysisPage() {
         <input
           ref={filesInputRef}
           type="file"
+          accept={ANALYSIS_ACCEPT_ATTR}
           multiple
           className="hidden"
           onChange={(e) => {
             const list = Array.from(e.target.files || []);
-            if (list.length >= 2) handleUploadAndRun(list);
+            if (list.length > 0) handleUploadAndRun(list);
             e.target.value = "";
           }}
         />
@@ -527,9 +669,14 @@ export default function BatchAnalysisPage() {
             </div>
           </div>
           <div className="rounded-xl border border-[#362b24] bg-[#161210] p-4">
-            <div className="text-xs font-medium text-[#b0a195]">Mean Complex TM-Score</div>
-            <div className="mt-1 text-2xl font-bold tabular-nums text-[#d9a06c]">
-              {kpis.meanTm !== null ? kpis.meanTm.toFixed(3) : "—"}
+            <div className="text-xs font-medium text-[#b0a195]">Mean Complex TM / lDDT</div>
+            <div className="mt-1 flex items-baseline gap-2 text-2xl font-bold tabular-nums text-[#d9a06c]">
+              <span>{kpis.meanTm !== null ? kpis.meanTm.toFixed(3) : "—"}</span>
+              {kpis.meanLddt !== null && (
+                <span className="text-sm font-semibold text-teal-300">
+                  / {kpis.meanLddt.toFixed(3)}
+                </span>
+              )}
             </div>
           </div>
           <div className="rounded-xl border border-[#362b24] bg-[#161210] p-4">
@@ -554,25 +701,50 @@ export default function BatchAnalysisPage() {
 
       {/* Results Table */}
       {groupedResults.length > 0 && (
-        <section className="overflow-hidden rounded-xl border border-[#362b24] bg-[#161210]">
-          <div className="overflow-x-auto">
-            <table className="w-full border-collapse text-left text-xs">
+        <section className="relative overflow-hidden rounded-xl border border-[#362b24] bg-[#161210]">
+          {scrollEdge.left && (
+            <div
+              aria-hidden
+              className="pointer-events-none absolute inset-y-0 left-[120px] z-20 w-5 bg-gradient-to-r from-[#0e0b0a]/75 to-transparent"
+            />
+          )}
+          {scrollEdge.right && (
+            <div
+              aria-hidden
+              title="Scroll horizontally to see remaining columns"
+              className="pointer-events-none absolute inset-y-0 right-0 z-20 w-7 bg-gradient-to-l from-[#0e0b0a]/95 to-transparent"
+            />
+          )}
+          <div
+            ref={tableScrollRef}
+            onScroll={updateScrollEdge}
+            className="overflow-x-auto"
+          >
+            <table className="min-w-max w-full border-collapse text-left text-xs">
               <thead>
                 <tr className="border-b border-[#362b24] bg-[#120e0c] text-[#b0a195]">
-                  <th className="w-8 px-3 py-3" />
+                  <th className="sticky left-0 z-10 w-8 min-w-[32px] bg-[#120e0c] px-2 py-2.5" />
                   {(
                     [
                       ["pdb_id", "PDB ID"],
                       ["chain_count", "Chains"],
                       ["per_chain_tm_mean", "Per-Chain TM"],
                       ["complex_tm", "Complex TM"],
-                      ["per_chain_rmsd_mean", "Per-Chain RMSD (full)"],
-                      ["complex_rmsd", "Complex RMSD (full)"],
-                      ["native_complex_sasa", "Complex SASA (N/M)"],
-                      ["native_interface_sasa", "Interface SASA"],
+                      ["complex_lddt", "Complex lDDT"],
+                      ["per_chain_rmsd_mean", "Per-Chain RMSD"],
+                      ["complex_rmsd", "Complex RMSD"],
+                      ["native_complex_sasa", "Complex SASA"],
+                      ["native_interface_sasa", "ΔSASA (N/M)"],
                     ] as Array<[SortKey, string]>
                   ).map(([key, label]) => (
-                    <th key={key} className="px-3 py-3 font-semibold whitespace-nowrap">
+                    <th
+                      key={key}
+                      className={
+                        key === "pdb_id"
+                          ? "sticky left-8 z-10 min-w-[88px] border-r border-[#362b24]/70 bg-[#120e0c] px-2 py-2.5 font-semibold whitespace-nowrap"
+                          : "px-2 py-2.5 font-semibold whitespace-nowrap"
+                      }
+                    >
                       <button
                         type="button"
                         onClick={() => toggleSort(key)}
@@ -583,15 +755,15 @@ export default function BatchAnalysisPage() {
                       </button>
                     </th>
                   ))}
-                  <th className="px-3 py-3 font-semibold whitespace-nowrap">Chain Mapping</th>
-                  <th className="px-3 py-3 font-semibold text-right">3D</th>
+                  <th className="px-2 py-2.5 font-semibold whitespace-nowrap">Chain Mapping</th>
+                  <th className="px-2 py-2.5 font-semibold whitespace-nowrap text-right">3D</th>
                 </tr>
               </thead>
               <tbody>
                 {groupedResults.map((group) => (
                   <Fragment key={group.category}>
                     <tr className="border-y border-[#362b24] bg-[#201a16]">
-                      <td colSpan={11} className="px-4 py-2 text-xs font-bold uppercase tracking-wider text-[#d9a06c]">
+                      <td colSpan={12} className="px-3 py-2 text-xs font-bold uppercase tracking-wider text-[#d9a06c]">
                         {group.category} ({group.items.length})
                       </td>
                     </tr>
@@ -610,8 +782,8 @@ export default function BatchAnalysisPage() {
                               : "text-[#e06c58] font-semibold";
                       return (
                         <Fragment key={row.pair_id}>
-                          <tr className="border-b border-[#29201b] hover:bg-[#2b231e]/70">
-                            <td className="px-3 py-2.5">
+                          <tr className="group border-b border-[#29201b] hover:bg-[#2b231e]/70">
+                            <td className="sticky left-0 z-10 w-8 min-w-[32px] bg-[#161210] px-2 py-2 group-hover:bg-[#2b231e]">
                               {row.chains.length > 0 && (
                                 <button
                                   type="button"
@@ -631,7 +803,7 @@ export default function BatchAnalysisPage() {
                                 </button>
                               )}
                             </td>
-                            <td className="px-3 py-2.5 font-mono font-semibold text-[#f2eae4]">
+                            <td className="sticky left-8 z-10 min-w-[88px] whitespace-nowrap border-r border-[#362b24]/70 bg-[#161210] px-2 py-2 font-mono font-semibold text-[#f2eae4] group-hover:bg-[#2b231e]">
                               <button
                                 type="button"
                                 onClick={() =>
@@ -644,46 +816,70 @@ export default function BatchAnalysisPage() {
                                 {row.pdb_id}
                               </button>
                             </td>
-                            <td className="px-3 py-2.5 tabular-nums text-[#b0a195]">
+                            <td className="px-2 py-2 whitespace-nowrap tabular-nums text-[#b0a195]">
                               {row.chain_count}
                             </td>
-                            <td className="px-3 py-2.5 tabular-nums text-[#f2eae4]">
+                            <td className="px-2 py-2 tabular-nums text-[#f2eae4]">
                               {row.status === "error" ? (
                                 <span className="text-[#e06c58]">Error</span>
                               ) : (
                                 <>
-                                  <span className="font-medium">
+                                  <div className="whitespace-nowrap font-medium">
                                     {row.per_chain_tm_mean?.toFixed(3) ?? "—"}
-                                  </span>
-                                  <span className="ml-1.5 text-[11px] text-[#b0a195]">
-                                    ({row.per_chain_tm_list})
-                                  </span>
+                                  </div>
+                                  {row.per_chain_tm_list && (
+                                    <div
+                                      className="max-w-[150px] truncate text-[10px] text-[#7c6d62]"
+                                      title={row.per_chain_tm_list}
+                                    >
+                                      {row.per_chain_tm_list}
+                                    </div>
+                                  )}
                                 </>
                               )}
                             </td>
-                            <td className={`px-3 py-2.5 tabular-nums ${tmBadge}`}>
+                            <td className={`px-2 py-2 whitespace-nowrap tabular-nums ${tmBadge}`}>
                               {row.complex_tm?.toFixed(3) ?? "—"}
                             </td>
-                            <td className="px-3 py-2.5 tabular-nums text-[#f2eae4]">
-                              {row.per_chain_rmsd_mean?.toFixed(2) ?? "—"} Å
-                              <span className="ml-1.5 text-[11px] text-[#b0a195]">
-                                ({row.per_chain_rmsd_list})
-                              </span>
+                            <td
+                              className="px-2 py-2 whitespace-nowrap tabular-nums font-semibold text-teal-300"
+                              title={row.per_chain_lddt_list ? `Per-chain lDDT: ${row.per_chain_lddt_list}` : "Cα-lDDT"}
+                            >
+                              {row.complex_lddt != null ? row.complex_lddt.toFixed(3) : "—"}
                             </td>
-                            <td className="px-3 py-2.5 tabular-nums text-sky-300 font-medium">
+                            <td className="px-2 py-2 tabular-nums text-[#f2eae4]">
+                              <div className="whitespace-nowrap font-medium">
+                                {row.per_chain_rmsd_mean != null ? `${row.per_chain_rmsd_mean.toFixed(2)} Å` : "—"}
+                              </div>
+                              {row.per_chain_rmsd_list && (
+                                <div
+                                  className="max-w-[150px] truncate text-[10px] text-[#7c6d62]"
+                                  title={row.per_chain_rmsd_list}
+                                >
+                                  {row.per_chain_rmsd_list}
+                                </div>
+                              )}
+                            </td>
+                            <td className="px-2 py-2 whitespace-nowrap tabular-nums text-sky-300 font-medium">
                               {row.complex_rmsd !== null ? `${row.complex_rmsd.toFixed(2)} Å` : "—"}
                             </td>
-                            <td className="px-3 py-2.5 tabular-nums text-[#b0a195]">
+                            <td className="px-2 py-2 whitespace-nowrap tabular-nums text-[#b0a195]">
                               {row.native_complex_sasa !== null
                                 ? `${Math.round(row.native_complex_sasa)} / ${Math.round(row.model_complex_sasa ?? 0)}`
                                 : "—"}
                             </td>
-                            <td className="px-3 py-2.5 tabular-nums text-[#b0a195]">
+                            <td
+                              className="px-2 py-2 whitespace-nowrap tabular-nums text-[#b0a195]"
+                              title="Interface buried surface area ΔSASA = (Σ SASA_chain − SASA_complex) / 2 for Native / Model"
+                            >
                               {row.native_interface_sasa !== null
-                                ? `${row.native_interface_sasa.toFixed(0)} Å²`
+                                ? `${Math.round(row.native_interface_sasa)} / ${Math.round(row.model_interface_sasa ?? 0)} Å²`
                                 : "—"}
                             </td>
-                            <td className="px-3 py-2.5 font-mono text-[11px] text-[#b0a195]">
+                            <td
+                              className="max-w-[180px] truncate px-2 py-2 font-mono text-[11px] text-[#b0a195]"
+                              title={row.status === "error" ? row.error || "" : diverged ? `TM: ${tmMap} | RMSD: ${rmsdMap}` : tmMap}
+                            >
                               {row.status === "error" ? (
                                 <span className="text-[#e06c58]">{row.error}</span>
                               ) : diverged ? (
@@ -691,10 +887,10 @@ export default function BatchAnalysisPage() {
                                   className="space-y-0.5 leading-tight"
                                   title="Quaternary mismatch: USalign's TM-maximizing chain permutation differs from the RMSD-minimizing permutation."
                                 >
-                                  <div>
+                                  <div className="truncate">
                                     <span className="text-emerald-400 font-semibold">TM:</span> {tmMap}
                                   </div>
-                                  <div>
+                                  <div className="truncate">
                                     <span className="text-sky-300 font-semibold">RMSD:</span> {rmsdMap}
                                   </div>
                                 </div>
@@ -702,7 +898,7 @@ export default function BatchAnalysisPage() {
                                 tmMap
                               )}
                             </td>
-                            <td className="px-3 py-2.5 text-right">
+                            <td className="px-2 py-2 whitespace-nowrap text-right">
                               {row.status === "ok" && (
                                 <button
                                   type="button"
@@ -721,7 +917,7 @@ export default function BatchAnalysisPage() {
                           </tr>
                           {isOpen && (
                             <tr className="bg-[#0e0b0a]">
-                              <td colSpan={11} className="px-4 py-3">
+                              <td colSpan={12} className="px-4 py-3">
                                 <ExpandedPairDetail
                                   row={row}
                                   tmMap={tmMap}
@@ -743,26 +939,33 @@ export default function BatchAnalysisPage() {
                     })}
                     {/* Category Averages Row */}
                     <tr className="border-b border-[#362b24] bg-[#120e0c] text-[11px] font-semibold text-[#b0a195]">
-                      <td />
-                      <td className="px-3 py-2 text-[#7c6d62]">Category Average</td>
-                      <td />
-                      <td className="px-3 py-2 tabular-nums">
+                      <td className="sticky left-0 z-10 w-8 min-w-[32px] bg-[#120e0c] px-2 py-2" />
+                      <td className="sticky left-8 z-10 whitespace-nowrap border-r border-[#362b24]/70 bg-[#120e0c] px-2 py-2 text-[#7c6d62]">
+                        Category Average
+                      </td>
+                      <td className="px-2 py-2" />
+                      <td className="px-2 py-2 whitespace-nowrap tabular-nums">
                         {group.avgPerChainTm !== null ? group.avgPerChainTm.toFixed(3) : "—"}
                       </td>
-                      <td className="px-3 py-2 tabular-nums text-[#d9a06c]">
+                      <td className="px-2 py-2 whitespace-nowrap tabular-nums text-[#d9a06c]">
                         {group.avgComplexTm !== null ? group.avgComplexTm.toFixed(3) : "—"}
                       </td>
-                      <td className="px-3 py-2 tabular-nums">
+                      <td className="px-2 py-2 whitespace-nowrap tabular-nums text-teal-300">
+                        {group.avgComplexLddt !== null ? group.avgComplexLddt.toFixed(3) : "—"}
+                      </td>
+                      <td className="px-2 py-2 whitespace-nowrap tabular-nums">
                         {group.avgPerChainRmsd !== null ? `${group.avgPerChainRmsd.toFixed(2)} Å` : "—"}
                       </td>
-                      <td className="px-3 py-2 tabular-nums text-sky-300">
+                      <td className="px-2 py-2 whitespace-nowrap tabular-nums text-sky-300">
                         {group.avgComplexRmsd !== null ? `${group.avgComplexRmsd.toFixed(2)} Å` : "—"}
                       </td>
-                      <td className="px-3 py-2 tabular-nums">
+                      <td className="px-2 py-2 whitespace-nowrap tabular-nums">
                         {group.avgNativeSasa !== null ? `${Math.round(group.avgNativeSasa)} Å²` : "—"}
                       </td>
-                      <td className="px-3 py-2 tabular-nums">
-                        {group.avgIfaceSasa !== null ? `${group.avgIfaceSasa.toFixed(0)} Å²` : "—"}
+                      <td className="px-2 py-2 whitespace-nowrap tabular-nums">
+                        {group.avgIfaceSasa !== null
+                          ? `${Math.round(group.avgIfaceSasa)} / ${Math.round(group.avgModelIfaceSasa ?? 0)} Å²`
+                          : "—"}
                       </td>
                       <td colSpan={2} />
                     </tr>

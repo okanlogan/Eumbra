@@ -158,6 +158,24 @@ class DesktopCoordinator:
             return True
 
 
+def _sanitize_file_types(filters: list[str] | None) -> tuple[str, ...]:
+    """Normalize dialog filter strings so pywebview parse_file_type never rejects punctuation."""
+    if not filters:
+        return ()
+    cleaned: list[str] = []
+    for raw in filters:
+        idx = raw.rfind("(")
+        if idx == -1 or not raw.endswith(")"):
+            cleaned.append(raw)
+            continue
+        desc = raw[:idx].replace("&", " and ")
+        desc = re.sub(r"[^\w ]+", " ", desc)
+        desc = re.sub(r"\s+", " ", desc).strip() or "Files"
+        ext_part = raw[idx:]
+        cleaned.append(f"{desc} {ext_part}")
+    return tuple(cleaned)
+
+
 class JsApi:
     """Native OS dialog & window bridge exposed as window.pywebview.api."""
 
@@ -172,7 +190,7 @@ class JsApi:
         if not self._window:
             return []
         dialog_type = _dialog_enum("OPEN", "OPEN_DIALOG")
-        file_types = tuple(filters) if filters else ()
+        file_types = _sanitize_file_types(filters)
         res = self._window.create_file_dialog(
             dialog_type,
             allow_multiple=True,
@@ -195,7 +213,7 @@ class JsApi:
         if not self._window:
             return None
         dialog_type = _dialog_enum("SAVE", "SAVE_DIALOG")
-        file_types = tuple(filters) if filters else ()
+        file_types = _sanitize_file_types(filters)
         res = self._window.create_file_dialog(
             dialog_type,
             save_filename=default_name or "export.xlsx",

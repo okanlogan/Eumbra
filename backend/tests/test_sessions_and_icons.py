@@ -521,3 +521,25 @@ def test_headless_smoke_test_flag_exits_zero(tmp_path: Path, monkeypatch, capsys
     assert report["checks"]["GET /"] == 200
     assert report["checks"]["GET /api/sessions/recent"] == 200
     assert report["clean_shutdown"] is True
+
+
+def test_spec_bundles_biopython_substitution_matrices_and_smoke_checks_it(tmp_path: Path):
+    from PyInstaller.utils.hooks import collect_data_files
+
+    spec_src = (REPO_ROOT / "packaging" / "eumbra.spec").read_text(encoding="utf-8")
+    assert 'collect_data_files("Bio.Align.substitution_matrices")' in spec_src
+    collected = collect_data_files("Bio.Align.substitution_matrices")
+    assert any(
+        Path(src).name == "BLOSUM62" and dst.replace("\\", "/") == "Bio/Align/substitution_matrices/data"
+        for src, dst in collected
+    ), "PyInstaller hook did not collect BLOSUM62 substitution matrix"
+
+    root = _fake_resource_root(tmp_path)
+    (root / "Bio").mkdir()
+    assert "Bio/Align/substitution_matrices/data/BLOSUM62" in platform_support.missing_bundle_assets(
+        root=root
+    )
+    blosum = root / "Bio" / "Align" / "substitution_matrices" / "data" / "BLOSUM62"
+    blosum.parent.mkdir(parents=True, exist_ok=True)
+    blosum.write_text("# mock BLOSUM62\n", encoding="utf-8")
+    assert platform_support.missing_bundle_assets(root=root) == []

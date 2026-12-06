@@ -488,6 +488,26 @@ def _create_archive(dist_root: Path, archive_path: Path) -> None:
                     zf.writestr(zi, file_path.read_bytes())
 
 
+def _clean_stale_build_dir(stale_dir: Path) -> None:
+    """Safely remove a stale build/dist directory without half-wiping locked bundles."""
+    if stale_dir.parent.exists():
+        for leftover in stale_dir.parent.glob(f".{stale_dir.name}_removing_*"):
+            shutil.rmtree(leftover, ignore_errors=True)
+    if not stale_dir.exists():
+        return
+    if stale_dir.parent == ROOT / "dist":
+        tmp_trash = stale_dir.with_name(f".{stale_dir.name}_removing_{int(time.time() * 1000)}")
+        try:
+            stale_dir.rename(tmp_trash)
+        except OSError as exc:
+            raise RuntimeError(
+                f"Cannot clean {stale_dir}: a file inside it is locked (close any running Eumbra instance and re-run build.py)."
+            ) from exc
+        shutil.rmtree(tmp_trash, ignore_errors=True)
+        return
+    shutil.rmtree(stale_dir, ignore_errors=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build standalone Eumbra distribution archive.")
     env_ref = os.environ.get("GITHUB_REF_NAME", "").strip()
@@ -543,8 +563,7 @@ def main(argv: list[str] | None = None) -> int:
         ROOT / "dist" / "Eumbra.app",
         ROOT / "dist" / "Cherry",
     ):
-        if stale_dir.exists():
-            shutil.rmtree(stale_dir, ignore_errors=True)
+        _clean_stale_build_dir(stale_dir)
 
     release_dir = ROOT / "release"
     if release_dir.exists():
@@ -578,6 +597,9 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError("Bundled frontend/dist/index.html missing from _internal")
     if not (internal_dir / "docs" / "Eumbra_Command_Reference.pdf").is_file():
         raise RuntimeError("Bundled docs/Eumbra_Command_Reference.pdf missing from _internal")
+    blosum62 = internal_dir / "Bio" / "Align" / "substitution_matrices" / "data" / "BLOSUM62"
+    if not blosum62.is_file():
+        raise RuntimeError(f"Bundled Biopython substitution matrix missing from _internal: {blosum62}")
     if (internal_dir / "sample_data").exists():
         raise RuntimeError("sample_data must not be bundled into dist/Eumbra")
 

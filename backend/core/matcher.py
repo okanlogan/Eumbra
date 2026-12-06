@@ -1,14 +1,14 @@
-"""Smart dataset matcher for pairing Native and Model structures across ZIPs, folders, or pairs."""
+"""Smart dataset matcher for pairing Native and Model structures across archives, folders, or pairs."""
 
 from __future__ import annotations
 
 import re
-import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
-from .structure_io import is_analysis_structure_file, strip_gz_suffix
+from .archives import safe_extract_archive
+from .structure_io import is_analysis_structure_file, structure_stem
 
 MODEL_PATTERN = re.compile(
     r"(?:fold_|model_\d|pred|af_|ranked_\d|unrelaxed|relaxed)",
@@ -16,6 +16,7 @@ MODEL_PATTERN = re.compile(
 )
 PDB_ID_TOKEN_PATTERN = re.compile(r"^[0-9][a-z0-9]{3}$")
 PDB_ID_SEARCH_PATTERN = re.compile(r"(?<![a-z0-9])([0-9][a-z0-9]{3})(?![a-z0-9])")
+_RE_ARCHIVE_PDB_PREFIX = re.compile(r"^pdb(?=[0-9][a-z0-9]{3}(?:$|[^a-z0-9]))", re.IGNORECASE)
 
 
 @dataclass
@@ -39,33 +40,29 @@ class MatchReport:
     root_dir: Path | None = None
 
 
-def _base_stem(path: Path) -> str:
-    inner, _ = strip_gz_suffix(path.name)
-    return Path(inner).stem
-
-
 def is_model_filename(path: Path) -> bool:
     """Return True if filename matches model naming conventions (fold_, model_0, pred, af_, etc.)."""
-    stem = _base_stem(path)
+    stem = structure_stem(path.name)
     return bool(MODEL_PATTERN.search(stem))
 
 
 def extract_pdb_id(path: Path) -> str:
     """Extract a 4-char PDB ID (preserving stem casing) or fall back to cleaned stem."""
-    stem = _base_stem(path)
-    tokens = [t for t in re.split(r"[_\-.]+", stem) if t]
+    stem = structure_stem(path.name)
+    cleaned_stem = _RE_ARCHIVE_PDB_PREFIX.sub("", stem)
+    tokens = [t for t in re.split(r"[_\-.]+", cleaned_stem) if t]
     for tok in tokens:
         if PDB_ID_TOKEN_PATTERN.match(tok.lower()):
             return tok
 
-    m = PDB_ID_SEARCH_PATTERN.search(stem.lower())
+    m = PDB_ID_SEARCH_PATTERN.search(cleaned_stem.lower())
     if m:
         start, end = m.span(1)
-        return stem[start:end]
+        return cleaned_stem[start:end]
 
-    # Non-4-char custom ID fallback: strip model/native markers
+    # Non-4-char custom ID fallback: strip model/native/assembly markers
     cleaned = re.sub(
-        r"(?:^fold_|^af_|_af_model_\d+|_model_\d+|_pred|_native|_ref|_unrelaxed.*|_relaxed.*|_ranked_\d+)",
+        r"(?:^fold_|^af_|_af_model_\d+|_model_\d+|_pred|_native|_ref|_unrelaxed.*|_relaxed.*|_ranked_\d+|[-_]assembly\d+)",
         "",
         stem,
         flags=re.IGNORECASE,
@@ -74,31 +71,10 @@ def extract_pdb_id(path: Path) -> str:
 
 
 def safe_extract_zip(zip_path: Path, dest_dir: Path) -> Path:
-    """Safely extract a ZIP archive preventing zip-slip path traversal."""
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest_resolved = dest_dir.resolve()
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            member_path = Path(info.filename)
-            if member_path.is_absolute() or ".." in member_path.parts:
-                raise ValueError(f"Unsafe path in ZIP archive: {info.filename}")
-            target = (dest_resolved / member_path).resolve()
-            if not str(target).startswith(str(dest_resolved)):
-                raise ValueError(f"Zip-slip path detected: {info.filename}")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info, "r") as src, open(target, "wb") as dst:
-                dst.write(src.read())
-
-    # If the archive had a single wrapper directory containing subdirectories, unwrap it
-    entries = [p for p in dest_dir.iterdir() if not p.name.startswith("__MACOSX")]
-    if len(entries) == 1 and entries[0].is_dir():
-        sub_dirs = [p for p in entries[0].iterdir() if p.is_dir()]
-        sub_files = [p for p in entries[0].iterdir() if p.is_file()]
-        if sub_dirs and not sub_files:
-            return entries[0]
-    return dest_dir
+    """Safely extract a supported archive preventing zip-slip path traversal."""
+    return safe_extract_archive(
+        zip_path, dest_dir, is_structure_fn=is_analysis_structure_file
+    )
 
 
 def match_folder(root_dir: Path) -> MatchReport:
@@ -108,6 +84,7 @@ def match_folder(root_dir: Path) -> MatchReport:
         return report
 
     buckets: dict[tuple[str, str], dict[str, list[Path]]] = {}
+    valid_items: list[Path] = []
 
     for item in sorted(root_dir.rglob("*")):
         if not item.is_file():
@@ -118,6 +95,7 @@ def match_folder(root_dir: Path) -> MatchReport:
             report.ignored.append(str(item.relative_to(root_dir)))
             continue
 
+        valid_items.append(item)
         rel = item.relative_to(root_dir)
         category = rel.parts[0] if len(rel.parts) >= 2 else "Uncategorized"
         pdb_id_raw = extract_pdb_id(item)
@@ -156,13 +134,40 @@ def match_folder(root_dir: Path) -> MatchReport:
             for orphan in natives + models:
                 report.unpaired.append(str(orphan.relative_to(root_dir)))
 
+    # Fallback: if an archive/folder contains exactly 2 structure files in the same bucket or differently named, pair them directly.
+    if not report.pairs and len(valid_items) == 2:
+        a, b = valid_items[0], valid_items[1]
+        if is_model_filename(a) and not is_model_filename(b):
+            nat, mod = b, a
+        else:
+            nat, mod = a, b
+        report.unpaired.clear()
+        rel = nat.relative_to(root_dir)
+        category = rel.parts[0] if len(rel.parts) >= 2 else "Uncategorized"
+        report.pairs.append(
+            StructurePair(
+                pair_id=f"Pair__{extract_pdb_id(nat)}__1",
+                category=category,
+                pdb_id=extract_pdb_id(nat),
+                native_path=nat,
+                model_path=mod,
+            )
+        )
+
     return report
 
 
-def match_zip(zip_path: Path, extract_dir: Path) -> MatchReport:
-    """Extract a ZIP archive and match Native vs Model pairs."""
-    effective_root = safe_extract_zip(zip_path, extract_dir)
+def match_archive(archive_path: Path, extract_dir: Path) -> MatchReport:
+    """Extract a compressed archive and match Native vs Model pairs."""
+    effective_root = safe_extract_archive(
+        archive_path, extract_dir, is_structure_fn=is_analysis_structure_file
+    )
     return match_folder(effective_root)
+
+
+def match_zip(zip_path: Path, extract_dir: Path) -> MatchReport:
+    """Extract a compressed archive and match Native vs Model pairs (backward-compatible alias)."""
+    return match_archive(zip_path, extract_dir)
 
 
 def match_file_list(files: Iterable[Path]) -> MatchReport:

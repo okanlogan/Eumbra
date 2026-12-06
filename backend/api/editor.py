@@ -45,6 +45,10 @@ class EditOpRequest(BaseModel):
     mapping: dict[str, str] | None = None
 
 
+class RenameChainsRequest(BaseModel):
+    mapping: dict[str, str]
+
+
 class CropRequest(BaseModel):
     residues: list[dict[str, Any]]
     name: str | None = None
@@ -241,6 +245,14 @@ def editor_op(sid: str, req: EditOpRequest):
             residues=req.residues,
             mapping=req.mapping,
         )
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
+@router.post("/{sid}/rename-chains")
+def editor_rename_chains(sid: str, req: RenameChainsRequest):
+    try:
+        return SESSIONS.rename_chains(sid, req.mapping)
     except Exception as exc:
         raise _handle_err(exc) from exc
 

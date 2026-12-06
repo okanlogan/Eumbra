@@ -922,3 +922,206 @@ def compute_residue_profiles(
         "buried_count": buried,
         "exposed_count": exposed,
     }
+
+
+def compute_plddt_summary(st: gemmi.Structure) -> dict[str, Any]:
+    """Compute AlphaFold pLDDT confidence summary & 4-tier breakdown from residue B-factors."""
+    if len(st) == 0:
+        return {
+            "residue_count": 0,
+            "mean_plddt": 0.0,
+            "scale": "0-100",
+            "bins": {
+                "very_high": {"count": 0, "pct": 0.0, "label": "Very High (>90)", "color": "#0053D6"},
+                "confident": {"count": 0, "pct": 0.0, "label": "Confident (70–90)", "color": "#65CBF3"},
+                "low": {"count": 0, "pct": 0.0, "label": "Low (50–70)", "color": "#FFDB13"},
+                "very_low": {"count": 0, "pct": 0.0, "label": "Very Low (<50)", "color": "#FF7D45"},
+            },
+        }
+
+    raw_vals: list[float] = []
+    for ch in st[0]:
+        poly = ch.get_polymer()
+        res_iter = list(poly) if len(poly) > 0 else [
+            r for r in ch if not r.is_water() and r.find_atom("CA", "\0") is not None
+        ]
+        for res in res_iter:
+            ca = res.find_atom("CA", "\0")
+            if ca is not None:
+                raw_vals.append(float(ca.b_iso))
+            else:
+                bs = [float(a.b_iso) for a in res]
+                if bs:
+                    raw_vals.append(sum(bs) / len(bs))
+
+    if not raw_vals:
+        return compute_plddt_summary(gemmi.Structure())
+
+    max_v = max(raw_vals)
+    min_v = min(raw_vals)
+    # Handle normalized [0, 1] B-factors transparently if someone encoded pLDDT as 0..1
+    is_unit = 0.0 <= min_v and max_v <= 1.05
+    vals = [min(100.0, max(0.0, v * 100.0 if is_unit else v)) for v in raw_vals]
+    n = len(vals)
+    c_vh = sum(1 for v in vals if v >= 90.0)
+    c_cf = sum(1 for v in vals if 70.0 <= v < 90.0)
+    c_lw = sum(1 for v in vals if 50.0 <= v < 70.0)
+    c_vl = sum(1 for v in vals if v < 50.0)
+
+    def _pct(c: int) -> float:
+        return round(100.0 * c / n, 1) if n else 0.0
+
+    return {
+        "residue_count": n,
+        "mean_plddt": round(sum(vals) / n, 2),
+        "scale": "0-1" if is_unit else "0-100",
+        "bins": {
+            "very_high": {"count": c_vh, "pct": _pct(c_vh), "label": "Very High (>90)", "color": "#0053D6"},
+            "confident": {"count": c_cf, "pct": _pct(c_cf), "label": "Confident (70–90)", "color": "#65CBF3"},
+            "low": {"count": c_lw, "pct": _pct(c_lw), "label": "Low (50–70)", "color": "#FFDB13"},
+            "very_low": {"count": c_vl, "pct": _pct(c_vl), "label": "Very Low (<50)", "color": "#FF7D45"},
+        },
+    }
+
+
+def _clean_polymer_copy(st: gemmi.Structure) -> gemmi.Structure:
+    copy = st.clone()
+    if len(copy) > 1:
+        del copy[1:]
+    copy.setup_entities()
+    copy.remove_hydrogens()
+    copy.remove_ligands_and_waters()
+    copy.remove_empty_chains()
+    return copy
+
+
+def compute_ca_deviation(
+    native_st: gemmi.Structure,
+    model_st: gemmi.Structure,
+    *,
+    native_name: str = "native",
+    model_name: str = "model",
+    fit: bool = False,
+    chain_mapping: dict[str, str] | None = None,
+    objective: Literal["rmsd", "tm"] = "rmsd",
+) -> dict[str, Any]:
+    """Compute per-residue C-alpha Euclidean deviation (Angstrom) across matched chains."""
+    from .superpose import apply_transform, kabsch, optimal_chain_mapping, rmsd as _rmsd
+
+    st_n = _clean_polymer_copy(native_st)
+    st_m = _clean_polymer_copy(model_st)
+    if len(st_n) == 0 or len(st_m) == 0 or len(st_n[0]) == 0 or len(st_m[0]) == 0:
+        raise ValueError("Both structures must have polymer chains for C-alpha deviation.")
+
+    def _centroid(s_: gemmi.Structure) -> np.ndarray:
+        xyz = np.array([a.pos.tolist() for ch in s_[0] for r in ch for a in r], dtype=np.float64)
+        return np.round(xyz.mean(axis=0)) if len(xyz) else np.zeros(3, dtype=np.float64)
+
+    shift_n = _centroid(st_n)
+    shift_m = _centroid(st_m) if fit else shift_n
+    for s_, sh in ((st_n, shift_n), (st_m, shift_m)):
+        if np.any(sh != 0):
+            for ch in s_[0]:
+                for r in ch:
+                    for a in r:
+                        a.pos = gemmi.Position(
+                            a.pos.x - float(sh[0]),
+                            a.pos.y - float(sh[1]),
+                            a.pos.z - float(sh[2]),
+                        )
+
+    bio_n = to_biopython(st_n, "N")[0]
+    bio_m = to_biopython(st_m, "M")[0]
+    n_chains = {c.id: c for c in bio_n}
+    m_chains = {c.id: c for c in bio_m}
+
+    # Build a lookup from Bio residue full_id -> (seq, icode, resn) from the gemmi chains
+    def _bio_res_info(bio_atom: Any) -> tuple[int, str, str]:
+        bres = bio_atom.get_parent()
+        _het, seq_num, ic = bres.id
+        ic_str = "" if not ic or ic == " " else str(ic).strip()
+        return int(seq_num), ic_str, str(bres.get_resname()).strip().upper()
+
+    mapping_obj = optimal_chain_mapping(m_chains, n_chains, fit=fit, objective=objective)
+    if chain_mapping:
+        explicit_pairs = [
+            (mc, nc)
+            for mc, nc in chain_mapping.items()
+            if (mc, nc) in mapping_obj.pair_data and mapping_obj.pair_data[(mc, nc)].compatible
+        ]
+        pairs = explicit_pairs if explicit_pairs else list(mapping_obj.pairs)
+    else:
+        pairs = list(mapping_obj.pairs)
+
+    if not pairs:
+        raise ValueError("No sequence-compatible chain pairs found for C-alpha deviation.")
+
+    P_all = np.vstack([mapping_obj.pair_data[p].mobile_xyz for p in pairs])
+    Q_all = np.vstack([mapping_obj.pair_data[p].target_xyz for p in pairs])
+    if fit:
+        R_fit, t_fit = kabsch(P_all, Q_all)
+        P_eval = apply_transform(P_all, R_fit, t_fit)
+    else:
+        R_fit, t_fit = np.eye(3, dtype=np.float64), np.zeros(3, dtype=np.float64)
+        P_eval = P_all
+
+    overall_rmsd = _rmsd(P_eval, Q_all)
+
+    chains_out: list[dict[str, Any]] = []
+    all_dists: list[float] = []
+    global_idx = 0
+
+    for mc, nc in pairs:
+        pd_pair = mapping_obj.pair_data[(mc, nc)]
+        mod_coords = (
+            apply_transform(pd_pair.mobile_xyz, R_fit, t_fit)
+            if fit
+            else pd_pair.mobile_xyz
+        )
+        dists = np.linalg.norm(mod_coords - pd_pair.target_xyz, axis=1)
+        ch_rmsd = float(np.sqrt(np.mean(dists * dists))) if len(dists) else 0.0
+        pts: list[dict[str, Any]] = []
+        for idx_local, (a_m, a_n, dist) in enumerate(
+            zip(pd_pair.mobile_atoms, pd_pair.target_atoms, dists.tolist()), start=1
+        ):
+            global_idx += 1
+            n_seq, n_ic, n_resn = _bio_res_info(a_n)
+            m_seq, m_ic, m_resn = _bio_res_info(a_m)
+            d_val = round(float(dist), 3)
+            all_dists.append(d_val)
+            pts.append(
+                {
+                    "index": global_idx,
+                    "local_index": idx_local,
+                    "seq": n_seq,
+                    "icode": n_ic,
+                    "resn": n_resn,
+                    "model_seq": m_seq,
+                    "model_icode": m_ic,
+                    "model_resn": m_resn,
+                    "distance": d_val,
+                }
+            )
+        chains_out.append(
+            {
+                "model_chain": mc,
+                "native_chain": nc,
+                "residue_count": len(pts),
+                "rmsd": round(ch_rmsd, 3),
+                "mean_deviation": round(float(np.mean(dists)), 3) if len(dists) else 0.0,
+                "max_deviation": round(float(np.max(dists)), 3) if len(dists) else 0.0,
+                "points": pts,
+            }
+        )
+
+    return {
+        "native_name": native_name,
+        "model_name": model_name,
+        "fitted": fit,
+        "rmsd": round(float(overall_rmsd), 3),
+        "mean_deviation": round(float(sum(all_dists) / len(all_dists)), 3) if all_dists else 0.0,
+        "max_deviation": round(float(max(all_dists)), 3) if all_dists else 0.0,
+        "total_residues": len(all_dists),
+        "chain_mapping": {mc: nc for mc, nc in pairs},
+        "chains": chains_out,
+    }

@@ -1,7 +1,7 @@
 ; Eumbra — Windows installer (Inno Setup 6)
 ;
 ; Compiled by packaging/build.py after PyInstaller has produced dist\Eumbra:
-;   ISCC.exe /DMyAppVersion=0.3.3 /DMyOutputBase=Eumbra-v0.3.3-win64-setup packaging\eumbra.iss
+;   ISCC.exe /DMyAppVersion=0.3.4 /DMyOutputBase=Eumbra-v0.3.4-win64-setup packaging\eumbra.iss
 ;
 ; Standard users install per-user to %LOCALAPPDATA%\Programs\Eumbra (no admin rights needed);
 ; administrators may choose an all-users install under Program Files. The install directory is

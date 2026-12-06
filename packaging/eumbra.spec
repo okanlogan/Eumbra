@@ -54,6 +54,7 @@ pdf_manual = ROOT / "docs" / "Eumbra_Command_Reference.pdf"
 if pdf_manual.exists():
     datas.append((str(pdf_manual), "docs"))
 
+datas += collect_data_files("Bio.Align.substitution_matrices")
 datas += collect_data_files("Bio")
 datas += collect_data_files("gemmi")
 datas += collect_data_files("webview", subdir="js")
@@ -67,6 +68,8 @@ try:
     datas += collect_data_files("certifi")
 except Exception:
     pass
+
+datas = list(dict.fromkeys(datas))
 
 binaries = collect_dynamic_libs("webview") if is_win else []
 
@@ -107,11 +110,17 @@ hiddenimports = (
     + [
         "gemmi",
         "Bio.Align.substitution_matrices",
+        "Bio.Align.substitution_matrices._arraycore",
         "Bio.Data.PDBData",
         "Bio.PDB.SASA",
         "scipy.optimize._lsap",
+        "scipy.spatial._ckdtree",
         "openpyxl",
         "pandas",
+        "tarfile",
+        "zipfile",
+        "lzma",
+        "bz2",
         "multipart",
         "python_multipart",
         "certifi",
