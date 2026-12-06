@@ -17,7 +17,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.app import create_app
+from backend.config import load_config, update_config
 from backend.core import archives
+from backend.engines.usalign import USALIGN_ENGINE
 from backend.core.archives import (
     ArchiveError,
     detect_archive_kind,
@@ -94,6 +96,16 @@ def _write_tar_archive(
     return dest
 
 
+def _setup_isolated_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> bool:
+    """Point EUMBRA_DATA_DIR at tmp_path/data while preserving any detected USalign binary."""
+    usalign_exe, _ = USALIGN_ENGINE.find_executable(load_config())
+    monkeypatch.setenv("EUMBRA_DATA_DIR", str(tmp_path / "data"))
+    if usalign_exe is not None:
+        update_config(tool_paths={"usalign": str(usalign_exe)})
+        return True
+    return False
+
+
 def test_archive_detection_priority_over_gz():
     for name, expected_kind in [
         ("MBG428_OLVN.tar.gz", "tar"),
@@ -147,7 +159,7 @@ def test_archive_detection_priority_over_gz():
 def test_batch_upload_and_run_all_archive_formats(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ext: str, tar_mode: str | None
 ):
-    monkeypatch.setenv("EUMBRA_DATA_DIR", str(tmp_path / "data"))
+    has_usalign = _setup_isolated_data_dir(tmp_path, monkeypatch)
     app = create_app()
     client = TestClient(app)
 
@@ -186,13 +198,24 @@ def test_batch_upload_and_run_all_archive_formats(
     job_summary = run_resp.json()
     assert job_summary["status"] == "completed"
     assert job_summary["total"] == 2
+    assert job_summary["unpaired"] == []
+    assert job_summary["ignored"] == ["README.txt"]
     job = client.get(f"/api/jobs/{job_summary['job_id']}").json()
     assert job["status"] == "completed"
     assert len(job["results"]) == 2
     by_cat = {r["category"]: r for r in job["results"]}
     assert set(by_cat.keys()) == {"Homo4Mers", "Compressed"}
-    assert by_cat["Homo4Mers"]["complex_rmsd"] is not None and by_cat["Homo4Mers"]["complex_rmsd"] < 0.05
-    assert by_cat["Compressed"]["complex_rmsd"] is not None and by_cat["Compressed"]["complex_rmsd"] < 0.05
+    assert by_cat["Homo4Mers"]["pdb_id"].lower() == "8wwe"
+    assert by_cat["Compressed"]["pdb_id"].lower() == "9xyz"
+    if has_usalign:
+        for cat in ("Homo4Mers", "Compressed"):
+            assert by_cat[cat]["status"] == "ok", by_cat[cat]
+            assert by_cat[cat]["complex_tm"] is not None and by_cat[cat]["complex_tm"] > 0.95
+            assert by_cat[cat]["complex_rmsd"] is not None and by_cat[cat]["complex_rmsd"] < 0.05
+    else:
+        for cat in ("Homo4Mers", "Compressed"):
+            assert by_cat[cat]["status"] == "error"
+            assert "USalign" in (by_cat[cat]["error"] or "")
 
     # Also test native-picker direct path launch via source_type="archive"
     direct_resp = client.post(
@@ -208,7 +231,7 @@ def test_7z_archive_extraction_and_batch_when_backend_available(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     """Test real .7z extraction if bsdtar/7z is installed; otherwise verify clear error."""
-    monkeypatch.setenv("EUMBRA_DATA_DIR", str(tmp_path / "data"))
+    has_usalign = _setup_isolated_data_dir(tmp_path, monkeypatch)
     bsdtar = archives._find_bsdtar()
     src_dir = tmp_path / "src_7z"
     (src_dir / "AssemblyPair").mkdir(parents=True)
@@ -232,7 +255,13 @@ def test_7z_archive_extraction_and_batch_when_backend_available(
             assert resp.status_code == 200, resp.text
             job = client.get(f"/api/jobs/{resp.json()['job_id']}").json()
             assert len(job["results"]) == 1
-            assert job["results"][0]["complex_rmsd"] < 0.05
+            assert job["results"][0]["pdb_id"].lower() == "8wwe"
+            if has_usalign:
+                assert job["results"][0]["status"] == "ok", job["results"][0]
+                assert job["results"][0]["complex_rmsd"] < 0.05
+            else:
+                assert job["results"][0]["status"] == "error"
+                assert "USalign" in (job["results"][0]["error"] or "")
             return
 
     # Fallback check: verify error message if no 7z extractor exists
@@ -343,3 +372,51 @@ def test_pywebview_accepts_native_archive_filter():
     desc, exts = parse_file_type(archive_filter)
     assert desc == "Compressed Archives"
     assert "*.tar.gz" in exts and "*.rar" in exts
+
+
+def test_isolated_data_dir_preserves_outer_usalign_and_missing_usalign_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify outer EUMBRA_DATA_DIR/bin USalign discovery and clean pair matching without USalign."""
+    import sys
+
+    outer_dir = tmp_path / "outer_data"
+    exe_name = "USalign.exe" if sys.platform == "win32" else "USalign"
+    fake_exe = outer_dir / "bin" / exe_name
+    fake_exe.parent.mkdir(parents=True, exist_ok=True)
+    fake_exe.write_text("stub", encoding="utf-8")
+
+    monkeypatch.setenv("EUMBRA_DATA_DIR", str(outer_dir))
+    inner_tmp = tmp_path / "inner_case"
+    inner_tmp.mkdir()
+    assert _setup_isolated_data_dir(inner_tmp, monkeypatch) is True
+    assert load_config().tool_paths["usalign"] != ""
+
+    # When USalign is completely unavailable, archive extraction and pairing still succeed
+    monkeypatch.setattr(USALIGN_ENGINE, "find_executable", lambda _cfg=None: (None, ""))
+    pdb1_b, cif_b, pdb1_gz_b, cif_gz_b = _build_dimer_pair_assembly_pdb1_and_cif()
+    arch_path = tmp_path / "offline_check.tar.gz"
+    _write_tar_archive(
+        arch_path,
+        "w:gz",
+        {
+            "MBG428_OLVN/Homo4Mers/8wwe.pdb1": pdb1_b,
+            "MBG428_OLVN/Homo4Mers/fold_8wwe_af_model_0.cif": cif_b,
+            "MBG428_OLVN/Compressed/9xyz.pdb1.gz": pdb1_gz_b,
+            "MBG428_OLVN/Compressed/fold_9xyz_af_model_0.cif.gz": cif_gz_b,
+        },
+    )
+    client = TestClient(create_app())
+    run_resp = client.post(
+        "/api/batch",
+        json={"source_type": "archive", "path": str(arch_path), "run_async": False},
+    )
+    assert run_resp.status_code == 200, run_resp.text
+    job_summary = run_resp.json()
+    assert job_summary["total"] == 2
+    job = client.get(f"/api/jobs/{job_summary['job_id']}").json()
+    by_cat = {r["category"]: r for r in job["results"]}
+    assert set(by_cat.keys()) == {"Homo4Mers", "Compressed"}
+    for cat in ("Homo4Mers", "Compressed"):
+        assert by_cat[cat]["status"] == "error"
+        assert "USalign" in (by_cat[cat]["error"] or "")

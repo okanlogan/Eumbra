@@ -69,8 +69,30 @@ jobs:
           fi
 
       - name: Compile native USalign binary
+        shell: bash
         run: |
-          python -c "from backend.engines.usalign import USALIGN_ENGINE; status = USALIGN_ENGINE.install(print); assert status.found, f'USalign install failed: {status}'"
+          python - <<'PY'
+          import os, shutil, sys
+          from pathlib import Path
+          from backend.config import get_bundled_bin_dir
+          from backend.engines.usalign import USALIGN_ENGINE
+
+          status = USALIGN_ENGINE.install(print)
+          assert status.found and status.path, f"USalign install failed: {status}"
+          src = Path(status.path).resolve()
+          bundled_dir = get_bundled_bin_dir()
+          bundled_dir.mkdir(parents=True, exist_ok=True)
+          dst = (bundled_dir / src.name).resolve()
+          if src != dst:
+              shutil.copy2(src, dst)
+              if sys.platform != "win32":
+                  dst.chmod(0o755)
+          gh_path = os.environ.get("GITHUB_PATH")
+          if gh_path:
+              with open(gh_path, "a", encoding="utf-8") as fh:
+                  fh.write(f"{src.parent}\n")
+          print(f"USalign ready: {src} (bundled copy: {dst})")
+          PY
 
       - name: Build React frontend
         run: |

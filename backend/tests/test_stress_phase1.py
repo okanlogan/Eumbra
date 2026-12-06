@@ -19,6 +19,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.app import create_app
+from backend.config import load_config, update_config
 from backend.core.analyzer import analyze_structure_pair
 from backend.core.archives import safe_extract_archive
 from backend.core.editor import EditorSessionStore
@@ -30,6 +31,7 @@ from backend.core.plots import compute_ca_deviation, compute_plddt_summary
 from backend.core.structure_io import StructureError, load_structure
 from backend.engines.lddt import compute_ca_lddt
 from backend.engines.sasa import compute_sasa
+from backend.engines.usalign import USALIGN_ENGINE
 from backend.tests import structgen as sg
 
 
@@ -221,7 +223,9 @@ def test_messy_chains_icodes_altlocs_hetatms_end_to_end(tmp_path: Path):
     nat_p.write_text(nat_cif, encoding="utf-8")
     mod_p.write_text(mod_cif, encoding="utf-8")
 
-    from backend.config import AppConfig
+    cfg = load_config()
+    if USALIGN_ENGINE.find_executable(cfg)[0] is None:
+        pytest.skip("USalign binary not available")
 
     pair = StructurePair(
         pair_id="p_messy",
@@ -230,7 +234,7 @@ def test_messy_chains_icodes_altlocs_hetatms_end_to_end(tmp_path: Path):
         native_path=nat_p,
         model_path=mod_p,
     )
-    res = analyze_structure_pair(pair, tmp_path / "work", AppConfig())
+    res = analyze_structure_pair(pair, tmp_path / "work", cfg)
     assert res.status == "ok"
     assert res.chain_count == 2
     assert res.complex_lddt is not None and 0.0 <= res.complex_lddt <= 1.0
@@ -531,7 +535,10 @@ def test_fetch_endpoint_stress_rcsb_alphafold_and_errors(tmp_path: Path, monkeyp
 
 def test_concurrent_api_stress_sessions_batch_convert_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Fire simultaneous batch jobs, editor opens, C-alpha deviation, PAE parses, conversions, and exports."""
+    usalign_exe, _ = USALIGN_ENGINE.find_executable(load_config())
     monkeypatch.setenv("EUMBRA_DATA_DIR", str(tmp_path / "data"))
+    if usalign_exe is not None:
+        update_config(tool_paths={"usalign": str(usalign_exe)})
     app = create_app()
     client = TestClient(app)
 
