@@ -6,8 +6,8 @@ abstract: "Standalone cross-platform structural bioinformatics desktop suite fea
 authors:
   - given-names: "Okan Logan"
     family-names: "Van Nieuwenhove"
-version: "0.3.4"
-date-released: "2026-12-05"
+version: "0.3.5"
+date-released: "2026-12-09"
 license: MIT
 repository-code: "https://github.com/okanlogan/Eumbra"
 keywords:

@@ -22,7 +22,7 @@ def test_api_health_and_tools():
     health = r_health.json()
     assert health["status"] == "ok"
     assert health["app"] == "Eumbra"
-    assert health["version"] == "0.3.4"
+    assert health["version"] == "0.3.5"
     assert isinstance(health["sample_available"], bool)
 
     r_tools = client.get("/api/tools")

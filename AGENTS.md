@@ -1,6 +1,6 @@
 # Eumbra — agent notes
 
-Standalone structural bioinformatics desktop workbench. `APP_VERSION` is `0.3.4` (release prep; `v0.3.3` is the latest published GitHub release until the maintainer tags `v0.3.4`).
+Standalone structural bioinformatics desktop workbench. `APP_VERSION` is `0.3.5` (release prep; `v0.3.4` is the latest published GitHub release until the maintainer tags `v0.3.5`).
 
 **Never run `git push` or `git tag` automatically.** Releases are cut by the maintainer (tags `v*` trigger `.github/workflows/release.yml`).
 

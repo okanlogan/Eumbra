@@ -5,6 +5,21 @@ All notable changes to **Eumbra** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.5] - 2026-12-09
+
+### Added
+- **Detachable console (`lib/consoleDock.ts`, `Workbench.tsx`):** The `Eumbra >` console can be undocked into a floating panel that is moved and resized by direct DOM transforms (no re-render), clamped to the window on resize, and re-docked at any time. The docked/floating flag and rect persist in `eumbra_wb_console_detached` / `eumbra_wb_console_float_rect`.
+- **3D Canvas axis gizmo:** The orientation axes are now a lightweight Canvas `X / Y / Z` gizmo synced live to the 3D camera.
+- **Flick-to-spin inertia (`cameraMath.ts`):** Flicking the structure keeps it rotating; spin stops on any pointer-down, page deactivation, hidden window or empty scene. Toggle with `spin_inertia [on|off|toggle]` or the status-bar *Flick Spin* switch (`eumbra_wb_spin_inertia`, off by default under `prefers-reduced-motion`).
+- **`gpu` / `sysinfo` console commands (`lib/gpuInfo.ts`):** Print the WebGL renderer, vendor and graphics capabilities.
+- **Residue-profile LRU cache (`core/plots.py`):** `compute_residue_profiles` keeps a 16-entry LRU keyed by a blake2b `structure_content_fingerprint` (metadata, chain/residue identity and every atom's name/altloc/element/xyz/B/occupancy), so any edit, undo or sync invalidates it exactly. Entries are stored and returned as deep copies; `clear_residue_profile_cache()` resets it. Covered by `backend/tests/test_profile_cache.py` and the `profile_cache` phase of `scripts/stress_test.py`.
+
+### Changed
+- **Toggle selection without modifiers (`lib/pickHighlight.ts`):** Every plain click adds or removes the clicked residue in `(sele)` on the same object; a click on another object, or on an empty `(sele)`, starts a new pick selection, and a click on empty space clears it. Editing an expression-built `(sele)` by picking turns it into a sequence selection.
+- **Gold/amber selection dots:** Every non-empty `(sele)`, including a single picked residue, is drawn as gold (`#fbbf24`) dots, or amber (`#d97706`) on light backgrounds, with larger Cα dots; the wireframe sphere was removed. The SEQ strip scrolls to the picked residue once per pick.
+- **Smoother layout navigation:** Splitters update CSS custom properties per animation frame and commit state once on pointer-up (Esc aborts), and the 3D viewer defers its WebGL resize to a single flush at the end of a drag.
+- **Viewport context menu:** Portaled to `<body>`, clamped to the window, and closed when the page is deactivated or the window loses focus; its events no longer reach viewport handlers.
+
 ## [0.3.4] - 2026-12-05
 
 ### Added
