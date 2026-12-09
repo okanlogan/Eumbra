@@ -12,7 +12,7 @@ import Dropdown, { type DropdownItem } from "./Dropdown";
 import PairSummaryCard, { type PairCommandKind } from "./PairSummaryCard";
 
 interface ObjectsPanelProps {
-  height: number;
+  height: number | string;
   objects: WorkbenchObject[];
   activeSessionId: string;
   selections: Record<string, NamedSelection>;

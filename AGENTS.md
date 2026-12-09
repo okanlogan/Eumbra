@@ -23,6 +23,11 @@ Standalone structural bioinformatics desktop workbench. `APP_VERSION` is `0.3.4`
   - `config.py` — `APP_VERSION`, resource root (`sys._MEIPASS` when frozen), user data dir (`EUMBRA_DATA_DIR` overrides).
   - `platform_support.py` — platform icons (`.ico` win32, `.icns` darwin, `.png` linux), AppUserModelID, non-blocking Windows icon fallback. **All `ctypes.windll` use lives here, behind `platform == "win32"` checks.**
 - `frontend/` — React + TypeScript + Vite + 3Dmol.js. Workbench page, PyMOL-style command console (`lib/commands.ts`, `lib/autocomplete.ts`), undo/redo (`lib/workbenchHistory.ts`, `lib/workbenchSync.ts`), Plotly-based Fovea Plots.
+  - **Layout & console:** splitters write CSS custom properties (`--wb-right-w`, `--wb-console-h`, `--wb-objects-h`) on the Workbench root via rAF and commit React state + localStorage once on pointerup (Esc aborts). While a splitter drag is active, `WorkbenchViewer` gets `suspendResize` and defers the WebGL resize to one flush at the end. The console can float (`lib/consoleDock.ts`: pure rect math/clamping/parsing): it is moved/resized by direct DOM transforms with no re-render; the docked/floating flag and the rect (also after the window-resize clamp) persist in `eumbra_wb_console_detached` / `eumbra_wb_console_float_rect`. The superpose Objects height bonus lives in `lib/panelLayout.ts` (visual ↔ stored inverse, so the splitter tracks the cursor).
+  - **Viewer interaction:** VMD-style flick-to-spin (`spin_inertia [on|off|toggle]`, status-bar *Flick Spin*, `eumbra_wb_spin_inertia`, off by default under `prefers-reduced-motion`; math in `cameraMath.ts`) stops on any pointer-down, page deactivation, hidden window or empty scene. The orientation axes are a Canvas gizmo. `gpu` / `sysinfo` print WebGL renderer info (`lib/gpuInfo.ts`). The viewport context menu is portaled to `<body>` (an ancestor uses CSS `contain`), clamped to the window, closed when the page is deactivated or the window blurs, and its events never reach viewport handlers.
+  - **Pick Atom:** every plain click toggles the clicked residue in/out of (sele) on the same object, no modifier needed (`applyPickToSelection` in `lib/pickHighlight.ts`); a click on another object, or on an empty (sele), starts a new (sele) with `expr: "pick"`. If a pick edits a (sele) built by a console expression (e.g. `chain A`), its `expr` becomes `"seq"`, because the expression no longer matches the residues. A click on empty space clears (sele) (a Ctrl/Cmd click that misses keeps it). Every non-empty (sele), including a single picked residue, is drawn as gold dots: `#fbbf24`, or `#d97706` on a light background (`seleDotColorFor`). Heavy-atom dots are `SELE_DOT_RADIUS` 0.25 Å and Cα dots `SELE_CA_DOT_RADIUS` 0.44 Å. There is no wireframe sphere. The SEQ strip scrolls to the picked residue once per pick. Only an empty (sele) is render-inert (`isRenderInertSele`), so `selectionsRenderEquivalent` skips the main restyle/surface effect only while (sele) stays empty.
+- **Residue-profile cache (`core/plots.py`):** `compute_residue_profiles` keeps a 16-entry LRU keyed by `structure_content_fingerprint` (blake2b over metadata, chain/residue identity and every atom's name/altloc/element/xyz/B/occupancy) + name + source path, so any edit/undo/sync invalidates it exactly. Entries are stored and returned as deep copies (never hand out the cached object); `clear_residue_profile_cache()` resets it. Covered by `backend/tests/test_profile_cache.py` and the `profile_cache` phase of `scripts/stress_test.py`.
+- `scripts/stress_test.py` — local end-to-end stress run (fixtures from `<DriveRoot>\Eumbra\02_Test_Data\stress_fixtures`, else temp): load, convert, batch archive, alignment/chain ops, exports, malformed input, sequential/concurrent load and profile cache; prints a `[STRESS_SUMMARY_START]…[STRESS_SUMMARY_END]` block and exits 0/1.
 - `packaging/` — `build.py` (icons → PDF manual → frontend → PyInstaller → portable archive → native installer: Windows `setup.exe`, macOS `.dmg`, Linux `.deb`; `--skip-installer`), `eumbra.spec` (macOS `Info.plist` registers `.eumbra`), `eumbra.iss` (Inno Setup 6; see *Native installers* below), `assets/` (icons generated from `eumbra_icon.jpg`). `ensure_icons` also writes the transparent RGBA sidebar logo `frontend/public/eumbra-logo.png` (backdrop keyed out by `make_transparent_logo`); Vite copies it into `frontend/dist`.
 - Frontend tests: `npm --prefix frontend test` bundles `src/lib/v030SelfTest.ts` and `v031SelfTest.ts` with esbuild and runs them in Node (also run from pytest).
 - **Native installers.** Each OS ships a native installer next to its portable archive.
@@ -104,6 +109,18 @@ npm --prefix frontend run build
 ```powershell
 .venv\Scripts\python eumbra.py --smoke-test
 ```
+```powershell
+.venv\Scripts\python scripts/stress_test.py
+```
+
+## Post-Implementation Review Handoff
+
+- After completing any feature or bug fix (unless the user explicitly writes `skip claude`), run the token-minimized review pipeline as the final step:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File scripts/claude_review.ps1
+  ```
+  Run it inside the sandbox by default. Only if the sandboxed run fails at a step that genuinely needs host access (writing the report to the Google Drive folder, the clipboard, or opening the interactive Claude CLI window) may that single invocation be retried with the sandbox bypass (`dangerouslyDisableSandbox: true`); never use the bypass for builds, tests, or any other command.
+- Store large structural datasets, benchmark/test archives, release backups, and archived review reports in `<DriveRoot>\Eumbra` (`01_Reports`, `02_Test_Data`, `03_Release_Backups` under `G:\Drive'ım\Eumbra` or `G:\My Drive\Eumbra`) — never commit them inside the git repository.
 
 ## Design invariants (do not break)
 

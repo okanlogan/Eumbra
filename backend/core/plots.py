@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import math
+import threading
+from array import array
+from collections import OrderedDict
 from typing import Any, Literal
 
 import gemmi
@@ -799,10 +804,83 @@ def _detect_bfactor_mode(
     return "bfactor"
 
 
+def structure_content_fingerprint(st: gemmi.Structure) -> str:
+    """Exact digest of everything compute_residue_profiles reads from a structure.
+
+    Covers metadata used by the pLDDT detector (name, info, remarks), every model's chain /
+    residue identity (name, seqid, het flag, entity type, subchain) and every atom's name,
+    altloc, element, coordinates, B-factor and occupancy. Any edit (relabel, crop, alter,
+    transform, undo/redo, sync) changes the digest, so a cache keyed on it can never go stale.
+    """
+    h = hashlib.blake2b(digest_size=20)
+    h.update(f"{st.name}\x1f{len(st)}\x1e".encode("utf-8", "replace"))
+    try:
+        for k, v in sorted(st.info.items()):
+            h.update(f"{k}\x1f{v}\x1e".encode("utf-8", "replace"))
+    except Exception:
+        pass
+    try:
+        for line in st.raw_remarks:
+            h.update(f"{line}\x1e".encode("utf-8", "replace"))
+    except Exception:
+        pass
+    nums = array("d")
+    for model in st:
+        h.update(b"\x1dM")
+        for ch in model:
+            h.update(f"\x1dC{ch.name}".encode("utf-8", "replace"))
+            for res in ch:
+                h.update(
+                    f"\x1dR{res.name}\x1f{res.seqid.num}\x1f{res.seqid.icode}\x1f{res.het_flag}"
+                    f"\x1f{res.entity_type.name}\x1f{res.subchain}".encode("utf-8", "replace")
+                )
+                for a in res:
+                    h.update(f"\x1f{a.name}\x1f{a.altloc}\x1f{a.element.name}".encode("utf-8", "replace"))
+                    p = a.pos
+                    nums.extend((p.x, p.y, p.z, a.b_iso, a.occ))
+    h.update(nums.tobytes())
+    return h.hexdigest()
+
+
+# LRU of profile results keyed by (structure fingerprint, name, source_path). The Fovea plots
+# window re-requests profiles for unchanged structures; Shrake-Rupley SASA is pure-Python and
+# holds the GIL (~1.4 s for 10k atoms), so recomputing it stalls every concurrent API request.
+_PROFILE_CACHE_MAX = 16
+_profile_cache: "OrderedDict[tuple[str, str, str], dict[str, Any]]" = OrderedDict()
+_profile_cache_lock = threading.Lock()
+
+
+def clear_residue_profile_cache() -> None:
+    with _profile_cache_lock:
+        _profile_cache.clear()
+
+
 def compute_residue_profiles(
     st: gemmi.Structure, session_id: str, name: str, source_path: str = ""
 ) -> dict[str, Any]:
-    """Compute per-residue B-factor/pLDDT, ShrakeRupley SASA, RSA, and 5-state SS."""
+    """Compute per-residue B-factor/pLDDT, ShrakeRupley SASA, RSA, and 5-state SS (cached)."""
+    key = (structure_content_fingerprint(st), str(name), str(source_path or ""))
+    with _profile_cache_lock:
+        hit = _profile_cache.get(key)
+        if hit is not None:
+            _profile_cache.move_to_end(key)
+    if hit is not None:
+        out = copy.deepcopy(hit)
+        out["session_id"] = session_id
+        return out
+
+    result = _compute_residue_profiles_uncached(st, session_id, name, source_path)
+    with _profile_cache_lock:
+        _profile_cache[key] = copy.deepcopy(result)
+        _profile_cache.move_to_end(key)
+        while len(_profile_cache) > _PROFILE_CACHE_MAX:
+            _profile_cache.popitem(last=False)
+    return result
+
+
+def _compute_residue_profiles_uncached(
+    st: gemmi.Structure, session_id: str, name: str, source_path: str = ""
+) -> dict[str, Any]:
     if len(st) == 0:
         return {
             "session_id": session_id,

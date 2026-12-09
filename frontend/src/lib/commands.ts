@@ -8,6 +8,9 @@ export type ParsedCommand =
   | { type: "help"; topic?: string }
   | { type: "clear" }
   | { type: "docs" }
+  | { type: "eumbra" }
+  | { type: "easter_42" }
+  | { type: "gpu" }
   | { type: "ls" }
   | { type: "load"; path: string }
   | { type: "fetch"; query: string }
@@ -55,6 +58,7 @@ export type ParsedCommand =
   | { type: "turn"; axis: "x" | "y" | "z"; degrees: number }
   | { type: "move"; axis: "x" | "y" | "z"; amount: number }
   | { type: "rock" }
+  | { type: "spin_inertia"; mode?: "on" | "off" | "toggle" }
   | { type: "clip"; mode: "slab" | "near" | "far"; value: number }
   | { type: "get_view" }
   | { type: "set_view"; values: number[] }
@@ -68,6 +72,16 @@ export type ParsedCommand =
   | { type: "match_chains"; mobile?: string; target?: string; objective?: "rmsd" | "tm" }
   | { type: "undo" }
   | { type: "redo" };
+
+export const EUMBRA_EASTER_EGG_LINES: readonly string[] = [
+  "Eumbra Fovea 3D — Where Kabsch rotations stay proper (det = +1) and Ramachandran outliers have nowhere to hide.",
+  '  "In the shadow of atoms, every fold tells its story."',
+];
+
+export const EASTER_EGG_42_LINES: readonly string[] = [
+  "42 — The Answer to the Ultimate Question of Life, Protein Folding, and Everything.",
+  "  (Levinthal: a random conformational search would outlast the universe, yet real proteins fold in µs–s. Don't forget your towel — or your crystallographic waters.)",
+];
 
 export const COMMAND_HELP_LINES = [
   "Eumbra Command Console — Supported Commands (Tab to autocomplete, 'help <cmd>' for details):",
@@ -83,10 +97,28 @@ export const COMMAND_HELP_LINES = [
   "  dist [name,] <s1>, <s2> | measure sasa [sel] | count_atoms [sel] | count_residues [sel]",
   "  preset <cartoon|secstruct|surface|atoms|sticks|publication> | bg_color <color>",
   "  @<file.pml> | run <file.pml|py> | source / vmd_run <file.tcl> | pymol_run <file>",
-  "  ramachandran | contactmap [cutoff] | profiles (or bfactor) | alias <short>, <cmd> | clear",
+  "  ramachandran | contactmap [cutoff] | profiles (or bfactor) | gpu / sysinfo | alias <short>, <cmd> | clear",
+  "  rock | spin_inertia [on|off|toggle] (flick-to-spin after a fast left-drag release)",
 ];
 
 export const COMMAND_TOPIC_HELP: Record<string, string[]> = {
+  docs: ["Usage: docs", "  Open Eumbra Command Reference PDF."],
+  eumbra: ["Usage: eumbra", "  Print the Eumbra structural biology signature note."],
+  "42": ["Usage: 42", "  Consult Deep Thought on protein folding, the universe, and everything."],
+  gpu: [
+    "Usage: gpu   (alias: sysinfo)",
+    "  Display active WebGL GPU renderer, vendor, WebGL version, and hardware acceleration diagnostics.",
+  ],
+  sysinfo: [
+    "Usage: sysinfo   (alias for 'gpu')",
+    "  Display active WebGL GPU renderer, vendor, WebGL version, and hardware acceleration diagnostics.",
+  ],
+  spin_inertia: [
+    "Usage: spin_inertia [on|off|toggle]   (alias: flick_spin)",
+    "  VMD-style flick-to-spin: a fast left-drag release keeps the scene rotating until the next click.",
+    "  Without an argument prints the current state. Remembered across restarts; defaults to off",
+    "  when the OS requests reduced motion.",
+  ],
   load: ["Usage: load <path>", "  Example: load C:/structures/4L0P.pdb"],
   save_session: [
     "Usage: save_session [<path.eumbra>]",
@@ -289,6 +321,17 @@ export function parseCommand(rawInput: string): ParsedCommand {
   if (cmd === "redo") return { type: "redo" };
   if (cmd === "rock") return { type: "rock" };
   if (cmd === "get_view") return { type: "get_view" };
+  if (cmd === "eumbra") return { type: "eumbra" };
+  if (cmd === "42") return { type: "easter_42" };
+  if (cmd === "gpu" || cmd === "sysinfo") return { type: "gpu" };
+  if (cmd === "spin_inertia" || cmd === "flick_spin") {
+    const arg = stripOuterQuotes(rest).toLowerCase();
+    if (!arg) return { type: "spin_inertia" };
+    if (["on", "1", "true", "yes"].includes(arg)) return { type: "spin_inertia", mode: "on" };
+    if (["off", "0", "false", "no"].includes(arg)) return { type: "spin_inertia", mode: "off" };
+    if (arg === "toggle") return { type: "spin_inertia", mode: "toggle" };
+    throw new Error("Usage: spin_inertia [on|off|toggle]");
+  }
 
   if (cmd === "load") {
     const p = stripOuterQuotes(rest);

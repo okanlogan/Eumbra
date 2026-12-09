@@ -353,3 +353,142 @@ export function computeCameraFitView(
     maxSpan,
   };
 }
+
+export function multiplyQuat(a: Quat4, b: Quat4): Quat4 {
+  const [ax, ay, az, aw] = a;
+  const [bx, by, bz, bw] = b;
+  return [
+    ax * bw + aw * bx + ay * bz - az * by,
+    ay * bw + aw * by + az * bx - ax * bz,
+    az * bw + aw * bz + ax * by - ay * bx,
+    aw * bw - ax * bx - ay * by - az * bz,
+  ];
+}
+
+export function conjugateQuat(q: Quat4): Quat4 {
+  return [-q[0], -q[1], -q[2], q[3]];
+}
+
+export function axisAngleToQuat(axis: [number, number, number], angleRad: number): Quat4 {
+  const [ux, uy, uz] = normalizeVec3(axis);
+  const half = angleRad * 0.5;
+  const s = Math.sin(half);
+  return normalizeQuat([ux * s, uy * s, uz * s, Math.cos(half)]);
+}
+
+export interface QuatSample {
+  t: number;
+  q: Quat4;
+}
+
+export interface FlickSpinVelocity {
+  axis: [number, number, number];
+  speedRadPerSec: number;
+}
+
+export const DEFAULT_FLICK_MIN_SPEED_RAD_S = 1.15;
+export const DEFAULT_FLICK_MAX_SPEED_RAD_S = 5.5;
+export const DEFAULT_FLICK_MAX_IDLE_MS = 90;
+export const DEFAULT_FLICK_WINDOW_MS = 100;
+
+/**
+ * Computes screen-space inertial spin velocity (VMD flick-to-spin) from recent rotation
+ * quaternion samples collected during a left-button drag. Returns null when the drag was
+ * slow, paused before release, or did not rotate the scene.
+ */
+export function computeFlickSpinVelocity(
+  samples: ReadonlyArray<QuatSample>,
+  releaseTimeMs: number,
+  opts?: {
+    minSpeedRadPerSec?: number;
+    maxSpeedRadPerSec?: number;
+    maxIdleBeforeReleaseMs?: number;
+    windowMs?: number;
+  }
+): FlickSpinVelocity | null {
+  if (samples.length < 2) return null;
+  const minSpeed = opts?.minSpeedRadPerSec ?? DEFAULT_FLICK_MIN_SPEED_RAD_S;
+  const maxSpeed = opts?.maxSpeedRadPerSec ?? DEFAULT_FLICK_MAX_SPEED_RAD_S;
+  const maxIdleMs = opts?.maxIdleBeforeReleaseMs ?? DEFAULT_FLICK_MAX_IDLE_MS;
+  const windowMs = opts?.windowMs ?? DEFAULT_FLICK_WINDOW_MS;
+
+  const last = samples[samples.length - 1];
+  if (releaseTimeMs - last.t > maxIdleMs) return null;
+
+  // Pick the earliest sample within `windowMs` before the final sample (or fall back to previous).
+  let first = samples[samples.length - 2];
+  for (let i = samples.length - 2; i >= 0; i -= 1) {
+    if (last.t - samples[i].t <= windowMs) {
+      first = samples[i];
+    } else {
+      break;
+    }
+  }
+
+  const dtSec = (last.t - first.t) / 1000;
+  if (!Number.isFinite(dtSec) || dtSec < 0.008 || dtSec > 0.25) return null;
+
+  const qStart = normalizeQuat(first.q);
+  const qEnd = normalizeQuat(last.q);
+  let dq = multiplyQuat(qEnd, conjugateQuat(qStart));
+  if (dq[3] < 0) {
+    dq = [-dq[0], -dq[1], -dq[2], -dq[3]];
+  }
+  const sinHalf = Math.hypot(dq[0], dq[1], dq[2]);
+  if (sinHalf < 1e-6) return null;
+
+  const angleRad = 2 * Math.atan2(sinHalf, dq[3]);
+  const speed = angleRad / dtSec;
+  if (!Number.isFinite(speed) || speed < minSpeed) return null;
+
+  return {
+    axis: [dq[0] / sinHalf, dq[1] / sinHalf, dq[2] / sinHalf],
+    speedRadPerSec: Math.min(speed, maxSpeed),
+  };
+}
+
+/**
+ * Advances a 3Dmol View8 quaternion by one inertial spin frame around a screen-space axis.
+ */
+export function stepSpinView(
+  view: View8,
+  axis: [number, number, number],
+  speedRadPerSec: number,
+  dtSec: number
+): View8 {
+  const stepQ = axisAngleToQuat(axis, speedRadPerSec * dtSec);
+  const nextQ = normalizeQuat(multiplyQuat(stepQ, [view[4], view[5], view[6], view[7]]));
+  return [view[0], view[1], view[2], view[3], nextQ[0], nextQ[1], nextQ[2], nextQ[3]];
+}
+
+export interface ProjectedAxis {
+  id: "x" | "y" | "z";
+  vec: [number, number, number];
+}
+
+/**
+ * Projects world X/Y/Z unit basis vectors through the viewer quaternion and returns them
+ * sorted back-to-front by camera Z (painter's algorithm).
+ */
+export function projectOrientationAxes(qRaw: Quat4): ProjectedAxis[] {
+  const q = normalizeQuat(qRaw);
+  const axes: ProjectedAxis[] = [
+    { id: "x", vec: rotatePointByQuat({ x: 1, y: 0, z: 0 }, q) },
+    { id: "y", vec: rotatePointByQuat({ x: 0, y: 1, z: 0 }, q) },
+    { id: "z", vec: rotatePointByQuat({ x: 0, y: 0, z: 1 }, q) },
+  ];
+  axes.sort((a, b) => a.vec[2] - b.vec[2]);
+  return axes;
+}
+
+/**
+ * Computes a multiplicative 3Dmol zoom factor from a DOM WheelEvent delta.
+ * Scroll UP / forward (`deltaY < 0`) zooms IN (`factor > 1`);
+ * Scroll DOWN / toward user (`deltaY > 0`) zooms OUT (`factor < 1`).
+ */
+export function computeWheelZoomFactor(deltaY: number, deltaMode = 0): number {
+  if (!Number.isFinite(deltaY) || deltaY === 0) return 1;
+  const unitScale = deltaMode === 1 ? 33 : deltaMode === 2 ? 300 : 1;
+  const clampedPx = Math.max(-240, Math.min(240, deltaY * unitScale));
+  return Math.exp((-clampedPx / 120) * 0.16);
+}

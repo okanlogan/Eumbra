@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { chainResidueKeys, fullySelectedChains, nextChainSelection } from "../../lib/chainSelection";
+import { applySeqDragRange } from "../../lib/pickHighlight";
 import { getPymolChainColor } from "../../lib/pymolColors";
 import type { EditorChain, ResidueKey, SequenceMode } from "../../types/api";
 
@@ -34,6 +35,8 @@ interface SequenceStripProps {
   sequenceMode?: SequenceMode;
   onChangeSequenceMode?: (mode: SequenceMode) => void;
   onChainAction?: (action: ChainTokenAction, chains: string[]) => void;
+  /** Residue to bring into view (e.g. after a 3D Pick Atom); `nonce` re-triggers the scroll. */
+  focusResidue?: { chain: string; resi: number; icode: string; nonce: number } | null;
 }
 
 function keyStr(chain: string, seq: number, icode: string): string {
@@ -57,8 +60,14 @@ const SequenceStrip = memo(function SequenceStrip({
   sequenceMode = "residues",
   onChangeSequenceMode,
   onChainAction,
+  focusResidue = null,
 }: SequenceStripProps) {
-  const [dragStart, setDragStart] = useState<{ chain: string; index: number } | null>(null);
+  const [dragState, setDragState] = useState<{
+    chain: string;
+    index: number;
+    mode: "add" | "remove";
+    baseSelection: ResidueKey[];
+  } | null>(null);
   const lastClickRef = useRef<{ chain: string; index: number } | null>(null);
   const chainAnchorRef = useRef<string | null>(null);
   const stripRef = useRef<HTMLDivElement | null>(null);
@@ -112,6 +121,43 @@ const SequenceStrip = memo(function SequenceStrip({
     };
   }, [chainMenu]);
 
+  // PyMOL-style: scroll the picked residue into view. Columns are virtualized, so compute the
+  // position from the residue index instead of relying on a rendered DOM node.
+  // Each pick (nonce) scrolls at most once: later `chains` changes (edits, undo, recolor) must not
+  // yank the strip back to an old pick. `chains` stays a dependency only so a pick whose residue
+  // is not rendered yet (e.g. the active object switches in the same click) still lands once.
+  const focusHandledNonceRef = useRef<number | null>(null);
+  useEffect(() => {
+    const el = stripRef.current;
+    if (!focusResidue || !el || sequenceMode !== "residues") return;
+    if (focusHandledNonceRef.current === focusResidue.nonce) return;
+    const chainIdx = chains.findIndex((c) => c.name === focusResidue.chain);
+    if (chainIdx < 0) return;
+    const resIdx = chains[chainIdx].residues.findIndex(
+      (r) => r.seq === focusResidue.resi && (r.icode || "") === (focusResidue.icode || "")
+    );
+    if (resIdx < 0) return;
+    focusHandledNonceRef.current = focusResidue.nonce;
+    let left = el.scrollLeft;
+    let top = el.scrollTop;
+    const colLeft = CHAIN_LABEL_PX + resIdx * COL_W;
+    if (colLeft < el.scrollLeft + CHAIN_LABEL_PX || colLeft + COL_W > el.scrollLeft + el.clientWidth) {
+      left = Math.max(0, colLeft - el.clientWidth / 2);
+    }
+    const row = Array.from(el.querySelectorAll<HTMLElement>("[data-seq-chain]")).find(
+      (n) => n.dataset.seqChain === focusResidue.chain
+    );
+    if (row) {
+      const rowTop = row.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop;
+      if (rowTop < el.scrollTop || rowTop + row.offsetHeight > el.scrollTop + el.clientHeight) {
+        top = Math.max(0, rowTop - 4);
+      }
+    }
+    if (left !== el.scrollLeft || top !== el.scrollTop) {
+      el.scrollTo({ left, top, behavior: "smooth" });
+    }
+  }, [focusResidue, chains, sequenceMode]);
+
   const selectedSet = useMemo(() => {
     const s = new Set<string>();
     for (const r of selectedResidues) {
@@ -120,32 +166,28 @@ const SequenceStrip = memo(function SequenceStrip({
     return s;
   }, [selectedResidues]);
 
+  useEffect(() => {
+    if (!dragState) return;
+    const endDrag = () => setDragState(null);
+    window.addEventListener("mouseup", endDrag);
+    return () => window.removeEventListener("mouseup", endDrag);
+  }, [dragState]);
+
   const activeObjMeta = objects.find((o) => o.sessionId === activeSessionId);
 
-  const selectRange = (chainObj: EditorChain, idxA: number, idxB: number, additive: boolean) => {
+  const buildChainRange = (chainObj: EditorChain, idxA: number, idxB: number): ResidueKey[] => {
     const lo = Math.min(idxA, idxB);
     const hi = Math.max(idxA, idxB);
-    const rangeItems: ResidueKey[] = chainObj.residues.slice(lo, hi + 1).map((r) => ({
+    return chainObj.residues.slice(lo, hi + 1).map((r) => ({
       chain: chainObj.name,
       seq: r.seq,
       icode: r.icode,
     }));
-
-    if (!additive) {
-      onChangeSelection(rangeItems);
-      return;
-    }
-
-    const map = new Map<string, ResidueKey>();
-    for (const r of selectedResidues) {
-      map.set(keyStr(r.chain, r.seq, r.icode), r);
-    }
-    for (const r of rangeItems) {
-      map.set(keyStr(r.chain, r.seq, r.icode), r);
-    }
-    onChangeSelection(Array.from(map.values()));
   };
 
+  // PyMOL-style direct toggle selection: no Ctrl needed.
+  // Clicking an unselected residue adds it (and dragging extends an additive range);
+  // clicking an already-selected residue removes it (and dragging removes a range).
   const handleMouseDown = (
     e: React.MouseEvent,
     chainObj: EditorChain,
@@ -154,29 +196,27 @@ const SequenceStrip = memo(function SequenceStrip({
     e.preventDefault();
     const res = chainObj.residues[idx];
     const k = keyStr(chainObj.name, res.seq, res.icode);
+    const alreadySelected = selectedSet.has(k);
 
     if (e.shiftKey && lastClickRef.current && lastClickRef.current.chain === chainObj.name) {
-      selectRange(chainObj, lastClickRef.current.index, idx, e.ctrlKey || e.metaKey);
-      return;
-    }
-
-    if (e.ctrlKey || e.metaKey) {
-      const next = selectedSet.has(k)
-        ? selectedResidues.filter((r) => keyStr(r.chain, r.seq, r.icode) !== k)
-        : [...selectedResidues, { chain: chainObj.name, seq: res.seq, icode: res.icode }];
-      onChangeSelection(next);
+      const rangeItems = buildChainRange(chainObj, lastClickRef.current.index, idx);
+      onChangeSelection(applySeqDragRange(selectedResidues, rangeItems, "add"));
       lastClickRef.current = { chain: chainObj.name, index: idx };
       return;
     }
 
-    setDragStart({ chain: chainObj.name, index: idx });
+    const mode: "add" | "remove" = alreadySelected ? "remove" : "add";
+    const baseSelection = selectedResidues;
+    const singleItem: ResidueKey[] = [{ chain: chainObj.name, seq: res.seq, icode: res.icode }];
+    setDragState({ chain: chainObj.name, index: idx, mode, baseSelection });
     lastClickRef.current = { chain: chainObj.name, index: idx };
-    onChangeSelection([{ chain: chainObj.name, seq: res.seq, icode: res.icode }]);
+    onChangeSelection(applySeqDragRange(baseSelection, singleItem, mode));
   };
 
   const handleMouseEnter = (chainObj: EditorChain, idx: number) => {
-    if (!dragStart || dragStart.chain !== chainObj.name) return;
-    selectRange(chainObj, dragStart.index, idx, false);
+    if (!dragState || dragState.chain !== chainObj.name) return;
+    const rangeItems = buildChainRange(chainObj, dragState.index, idx);
+    onChangeSelection(applySeqDragRange(dragState.baseSelection, rangeItems, dragState.mode));
   };
 
   const chainOrder = chains.map((c) => c.name);
@@ -241,8 +281,8 @@ const SequenceStrip = memo(function SequenceStrip({
       ref={stripRef}
       data-testid="seq-strip"
       onScroll={handleStripScroll}
-      onMouseUp={() => setDragStart(null)}
-      onMouseLeave={() => setDragStart(null)}
+      onMouseUp={() => setDragState(null)}
+      onMouseLeave={() => setDragState(null)}
       className="max-h-[132px] overflow-auto border-b border-[#362b24] bg-[#120e0c] px-3 py-1.5 font-mono text-[11px] select-none"
     >
       <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-[10px] text-[#7c6d62]">
@@ -274,7 +314,7 @@ const SequenceStrip = memo(function SequenceStrip({
           <span className="text-[#7c6d62]">
             {sequenceMode === "chains"
               ? "(click chain / Ctrl+click add / Shift+click range / right-click menu)"
-              : "(click / drag / Shift+click / Ctrl+click to select)"}
+              : "(click or drag to toggle / Shift+click range / Esc or Clear to reset)"}
           </span>
         </div>
 
@@ -405,7 +445,7 @@ const SequenceStrip = memo(function SequenceStrip({
                 : undefined;
 
             return (
-              <div key={ch.name} className="flex items-start gap-2 whitespace-nowrap">
+              <div key={ch.name} data-seq-chain={ch.name} className="flex items-start gap-2 whitespace-nowrap">
                 <span
                   className="inline-block w-14 shrink-0 pt-3 text-[11px] font-bold"
                   style={{

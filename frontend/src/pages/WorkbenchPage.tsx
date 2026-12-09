@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { Activity, BarChart3, FolderOpen, Grid3X3, Palette, Redo2, Save, Undo2 } from "lucide-react";
 import FetchBox from "../components/viewer/FetchBox";
@@ -57,9 +57,25 @@ import {
 import {
   COMMAND_HELP_LINES,
   COMMAND_TOPIC_HELP,
+  EASTER_EGG_42_LINES,
+  EUMBRA_EASTER_EGG_LINES,
   parseCommand,
   splitCommandStatements,
 } from "../lib/commands";
+import {
+  clampFloatingRect,
+  createInitialConsoleDockState,
+  detachConsole,
+  dockConsole,
+  exceedsDragThreshold,
+  parseStoredDetached,
+  parseStoredFloatingRect,
+  rectsEqual,
+  type ConsoleDockState,
+  type FloatingConsoleRect,
+} from "../lib/consoleDock";
+import { superposeObjectsStoredHeight, superposeObjectsVisualHeight } from "../lib/panelLayout";
+import { applyPickToSelection } from "../lib/pickHighlight";
 import {
   ALPHAFOLD_PLDDT_BINS,
   parsePlddtFromStructureText,
@@ -170,6 +186,52 @@ function readStoredInt(key: string, fallback: number, lo: number, hi: number): n
     // ignore storage access issues
   }
   return fallback;
+}
+
+function readStoredFloatingRect(key: string): Partial<FloatingConsoleRect> | null {
+  try {
+    return parseStoredFloatingRect(localStorage.getItem(key));
+  } catch {
+    // ignore storage access issues
+    return null;
+  }
+}
+
+function readStoredDetached(key: string): boolean {
+  try {
+    return parseStoredDetached(localStorage.getItem(key));
+  } catch {
+    return false;
+  }
+}
+
+/** Flick-to-spin preference: explicit stored choice wins, else off when the OS asks for reduced motion. */
+function persistSpinInertia(next: boolean): void {
+  try {
+    localStorage.setItem("eumbra_wb_spin_inertia", next ? "1" : "0");
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readStoredSpinInertia(key: string): boolean {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw === "1") return true;
+    if (raw === "0") return false;
+  } catch {
+    // ignore storage access issues
+  }
+  try {
+    return !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+  } catch {
+    return true;
+  }
+}
+
+interface SplitterVisualMap {
+  toVisual: (stored: number) => number;
+  fromVisual: (visual: number) => number;
 }
 
 function buildPresetLayers(
@@ -426,15 +488,61 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
   const [bgColor, setBgColor] = useState("#000000");
   const [outlineMode, setOutlineMode] = useState(false);
 
+  const workbenchRootRef = useRef<HTMLDivElement | null>(null);
+  const viewportWrapperRef = useRef<HTMLDivElement | null>(null);
+  const [isDraggingLayout, setIsDraggingLayout] = useState(false);
+  const [spinInertia, setSpinInertia] = useState<boolean>(() =>
+    readStoredSpinInertia("eumbra_wb_spin_inertia")
+  );
+  // The command handler is memoized; read the live value through a ref.
+  const spinInertiaRef = useRef(spinInertia);
+  spinInertiaRef.current = spinInertia;
+  // Last Pick Atom residue: drives the one-shot SEQ strip scroll (3D shows it via (sele) dots).
+  const [pickedAtom, setPickedAtom] = useState<{
+    sessionId: string;
+    chain: string;
+    resi: number;
+    icode: string;
+    x: number;
+    y: number;
+    z: number;
+    nonce: number;
+  } | null>(null);
+  const pickNonceRef = useRef(0);
+  // Window height drives the superpose Objects-height cap; tracked so it reacts to window resizes.
+  const [windowHeight, setWindowHeight] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerHeight : 900
+  );
+
+  // Floating console move/resize is position:fixed and must never trigger React re-renders,
+  // isDraggingLayout, or WorkbenchViewer resize; only block viewport pointer capture via DOM ref.
+  const handleFloatingConsoleDragChange = useCallback((active: boolean) => {
+    const el = viewportWrapperRef.current;
+    if (!el) return;
+    el.style.pointerEvents = active ? "none" : "";
+    el.style.userSelect = active ? "none" : "";
+  }, []);
+
   const [rightWidth, setRightWidth] = useState<number>(() =>
     readStoredInt("eumbra_wb_right_width", 320, 240, 600)
   );
   const [objectsHeight, setObjectsHeight] = useState<number>(() =>
     readStoredInt("eumbra_wb_objects_height", 220, 120, 500)
   );
-  const [consoleHeight, setConsoleHeight] = useState<number>(() =>
-    readStoredInt("eumbra_wb_console_height", 150, 90, 420)
+  // The docked console height lives only in consoleDock (single source of truth).
+  const [consoleDock, setConsoleDock] = useState<ConsoleDockState>(() =>
+    createInitialConsoleDockState(
+      readStoredInt("eumbra_wb_console_height", 150, 90, 420),
+      readStoredFloatingRect("eumbra_wb_console_float_rect"),
+      typeof window !== "undefined" ? window.innerWidth : 1280,
+      typeof window !== "undefined" ? window.innerHeight : 800,
+      readStoredDetached("eumbra_wb_console_detached")
+    )
   );
+  const consoleHeight = consoleDock.dockedHeight;
+  const setConsoleHeight = useCallback((next: number) => {
+    setConsoleDock((prev) => (prev.dockedHeight === next ? prev : { ...prev, dockedHeight: next }));
+  }, []);
 
   const [measurements, setMeasurements] = useState<DistanceMeasurement[]>([]);
   const [pendingMeasurePt, setPendingMeasurePt] = useState<{
@@ -1603,6 +1711,27 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
 
   const activeSele = selections["sele"]?.residues || [];
 
+  // Drop the pick highlight once its residue leaves (sele), Pick mode ends, or its object is gone.
+  useEffect(() => {
+    if (!pickedAtom) return;
+    const stillSelected = activeSele.some(
+      (r) =>
+        r.chain === pickedAtom.chain &&
+        r.seq === pickedAtom.resi &&
+        (r.icode || "") === (pickedAtom.icode || "")
+    );
+    const objectAlive = objects.some((o) => o.session.session_id === pickedAtom.sessionId);
+    if (!stillSelected || mouseMode !== "pick" || !objectAlive) setPickedAtom(null);
+  }, [pickedAtom, activeSele, mouseMode, objects]);
+
+  const handleToggleSpinInertia = useCallback(() => {
+    const next = !spinInertiaRef.current;
+    spinInertiaRef.current = next;
+    setSpinInertia(next);
+    persistSpinInertia(next);
+    appendLog("ok", `Flick-to-spin inertia ${next ? "enabled" : "disabled"}`);
+  }, [appendLog]);
+
   const handleDeleteSelected = useCallback(async () => {
     if (!activeObject || !activeObject.session.editable || activeSele.length === 0) return;
     await runEditOp(
@@ -2344,6 +2473,46 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
             await handleCommandReferencePdf();
             return;
 
+          case "eumbra":
+            EUMBRA_EASTER_EGG_LINES.forEach((ln) => appendLog("info", ln));
+            return;
+
+          case "easter_42":
+            EASTER_EGG_42_LINES.forEach((ln) => appendLog("info", ln));
+            return;
+
+          case "gpu": {
+            const info = viewerRef.current?.getGpuInfo();
+            if (!info) {
+              appendLog("warn", "WebGL context unavailable — could not query active GPU.");
+              return;
+            }
+            const badge =
+              info.hardwareHint === "discrete"
+                ? "[Discrete GPU]"
+                : info.hardwareHint === "integrated"
+                  ? "[Integrated GPU]"
+                  : info.hardwareHint === "software"
+                    ? "[Software Renderer]"
+                    : "[GPU]";
+            const activeRenderer = info.unmaskedRenderer || info.renderer;
+            const activeVendor = info.unmaskedVendor || info.vendor;
+            const dpr = typeof window !== "undefined" ? (window.devicePixelRatio || 1).toFixed(2) : "1.00";
+            appendLog("ok", `GPU ${badge}: ${activeRenderer}`);
+            appendLog("info", `  Vendor: ${activeVendor}`);
+            appendLog(
+              "info",
+              `  Context: ${info.contextType} (${info.webglVersion}) | GLSL: ${info.shadingLanguageVersion} | MaxTex: ${info.maxTextureSize ?? "n/a"} | DPR: ${dpr}`
+            );
+            if (!info.unmaskedRenderer) {
+              appendLog(
+                "warn",
+                "  Note: WEBGL_debug_renderer_info extension unavailable; showing masked WebGL RENDERER."
+              );
+            }
+            return;
+          }
+
           case "ls":
             if (liveObjects.length === 0) {
               appendLog("info", "No structures loaded.");
@@ -3017,6 +3186,19 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
             return;
           }
 
+          case "spin_inertia": {
+            if (!parsed.mode) {
+              appendLog("info", `Flick-to-spin inertia is ${spinInertiaRef.current ? "ON" : "OFF"}`);
+              return;
+            }
+            const next = parsed.mode === "toggle" ? !spinInertiaRef.current : parsed.mode === "on";
+            spinInertiaRef.current = next;
+            setSpinInertia(next);
+            persistSpinInertia(next);
+            appendLog("ok", `Flick-to-spin inertia ${next ? "enabled" : "disabled"}`);
+            return;
+          }
+
           case "clip":
             viewerRef.current?.clip(parsed.mode, parsed.value);
             appendLog("ok", `Clip ${parsed.mode} set to ${parsed.value}`);
@@ -3288,6 +3470,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           handleDeleteSelected();
         }
       } else if (e.key === "Escape") {
+        setPickedAtom(null);
         setSelections((prev) => {
           if (!prev["sele"] || prev["sele"].residues.length === 0) return prev;
           return { ...prev, sele: { ...prev["sele"], residues: [] } };
@@ -3307,46 +3490,197 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
     isActive,
   ]);
 
-  // Drag-resize helper for splitters
+  // Keep floating console clamped within viewport on window resize (rAF-throttled; no-op when unchanged)
+  useEffect(() => {
+    if (!consoleDock.detached) return;
+    let raf: number | null = null;
+    const onWinResize = () => {
+      if (raf !== null) return;
+      raf = requestAnimationFrame(() => {
+        raf = null;
+        setConsoleDock((prev) => {
+          const next = clampFloatingRect(prev.floatingRect, window.innerWidth, window.innerHeight);
+          return rectsEqual(next, prev.floatingRect) ? prev : { ...prev, floatingRect: next };
+        });
+      });
+    };
+    window.addEventListener("resize", onWinResize);
+    return () => {
+      window.removeEventListener("resize", onWinResize);
+      if (raf !== null) cancelAnimationFrame(raf);
+    };
+  }, [consoleDock.detached]);
+
+  // Track window height only while it matters (superpose Objects cap); rAF-throttled, no-op if unchanged.
+  // Layout effect: the height is synced before the first paint with superpose active, so the
+  // Objects panel never shows one frame computed from a stale window height.
+  useLayoutEffect(() => {
+    if (!superposeState.active) return;
+    const h0 = window.innerHeight;
+    setWindowHeight((prev) => (prev === h0 ? prev : h0));
+    let raf: number | null = null;
+    const onWinResize = () => {
+      if (raf !== null) return;
+      raf = requestAnimationFrame(() => {
+        raf = null;
+        const h = window.innerHeight;
+        setWindowHeight((prev) => (prev === h ? prev : h));
+      });
+    };
+    window.addEventListener("resize", onWinResize);
+    return () => {
+      window.removeEventListener("resize", onWinResize);
+      if (raf !== null) cancelAnimationFrame(raf);
+    };
+  }, [superposeState.active]);
+
+  // The viewer's ResizeObserver picks up the canvas size change from detach/dock.
+  const handleDetachConsole = useCallback(() => {
+    setConsoleDock((prev) =>
+      detachConsole(prev, prev.dockedHeight, window.innerWidth, window.innerHeight)
+    );
+  }, []);
+
+  const handleDockConsole = useCallback(() => {
+    setConsoleDock(dockConsole);
+  }, []);
+
+  // Remember docked vs. floating across restarts.
+  useEffect(() => {
+    try {
+      localStorage.setItem("eumbra_wb_console_detached", consoleDock.detached ? "1" : "0");
+    } catch {
+      // ignore storage errors
+    }
+  }, [consoleDock.detached]);
+
+  const handleFloatingRectChange = useCallback((rect: FloatingConsoleRect) => {
+    setConsoleDock((prev) =>
+      rectsEqual(prev.floatingRect, rect) ? prev : { ...prev, floatingRect: rect }
+    );
+  }, []);
+
+  // Single place that persists the floating rect: covers drag/resize commits and the clamp applied
+  // on window resize, so a restart restores exactly what was last on screen. Skipped while docked
+  // (the rect cannot change then) so the default rect is never pinned to a first-run window size.
+  const floatingRect = consoleDock.floatingRect;
+  useEffect(() => {
+    if (!consoleDock.detached) return;
+    try {
+      localStorage.setItem("eumbra_wb_console_float_rect", JSON.stringify(floatingRect));
+    } catch {
+      // ignore storage errors
+    }
+  }, [consoleDock.detached, floatingRect]);
+
+  // Aborts a splitter drag still in progress (unmount or page deactivation).
+  const splitterDragCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => splitterDragCleanupRef.current?.(), []);
+  useEffect(() => {
+    if (isActive) return;
+    splitterDragCleanupRef.current?.();
+    setIsDraggingLayout(false);
+  }, [isActive]);
+
+  // Drag-resize helper for splitters (60fps rAF CSS custom-property updates; state committed once on pointerup)
   const startSplitterDrag = useCallback(
     (
-      e: React.MouseEvent,
+      e: React.PointerEvent<HTMLDivElement>,
       axis: "x" | "y",
+      cssVar: "--wb-right-w" | "--wb-console-h" | "--wb-objects-h",
       initialVal: number,
       lo: number,
       hi: number,
       invertDelta: boolean,
       storageKey: string,
-      setter: (next: number) => void
+      setter: (next: number) => void,
+      visualMap?: SplitterVisualMap
     ) => {
+      if (e.button !== 0) return;
       e.preventDefault();
+      splitterDragCleanupRef.current?.();
       const startPos = axis === "x" ? e.clientX : e.clientY;
+      // The drag runs in visible-pixel space so the handle stays under the cursor even when the
+      // rendered size is derived from the stored value (superpose bonus on the Objects list).
+      const toVisual = visualMap?.toVisual ?? ((v: number) => v);
+      const fromVisual = visualMap?.fromVisual ?? ((v: number) => v);
+      const visualInit = toVisual(initialVal);
+      const visualLo = toVisual(lo);
+      const visualHi = toVisual(hi);
       let latest = initialVal;
-      document.body.style.userSelect = "none";
-      document.body.style.cursor = axis === "x" ? "col-resize" : "row-resize";
+      let latestVisual = visualInit;
+      let rafId: number | null = null;
+      let started = false;
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore if pointer capture unavailable
+      }
 
-      const onMove = (ev: MouseEvent) => {
-        const curPos = axis === "x" ? ev.clientX : ev.clientY;
-        const delta = curPos - startPos;
-        latest = clamp(initialVal + (invertDelta ? -delta : delta), lo, hi);
-        setter(latest);
+      const applyCssVar = (visual: number) => {
+        workbenchRootRef.current?.style.setProperty(cssVar, `${Math.round(visual)}px`);
       };
 
-      const onUp = () => {
-        window.removeEventListener("mousemove", onMove);
-        window.removeEventListener("mouseup", onUp);
+      const onMove = (ev: PointerEvent) => {
+        const curPos = axis === "x" ? ev.clientX : ev.clientY;
+        const delta = curPos - startPos;
+        if (!started) {
+          // A plain click on the splitter must not re-render the page.
+          if (!exceedsDragThreshold(delta, 0)) return;
+          started = true;
+          setIsDraggingLayout(true);
+          document.body.style.userSelect = "none";
+          document.body.style.cursor = axis === "x" ? "col-resize" : "row-resize";
+        }
+        latestVisual = clamp(visualInit + (invertDelta ? -delta : delta), visualLo, visualHi);
+        latest = clamp(fromVisual(latestVisual), lo, hi);
+        if (rafId !== null) return;
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          applyCssVar(latestVisual);
+        });
+      };
+
+      // Escape aborts an active drag and restores the size it started from.
+      const onKeyDown = (ev: KeyboardEvent) => {
+        if (ev.key !== "Escape") return;
+        if (started) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+        finish(false);
+      };
+
+      const finish = (commit: boolean) => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onEnd);
+        window.removeEventListener("pointercancel", onEnd);
+        window.removeEventListener("keydown", onKeyDown, true);
+        splitterDragCleanupRef.current = null;
+        if (rafId !== null) cancelAnimationFrame(rafId);
+        rafId = null;
+        if (!started) return;
         document.body.style.userSelect = "";
         document.body.style.cursor = "";
+        // Releasing suspendResize lets the viewer flush its pending resize exactly once.
+        setIsDraggingLayout(false);
+        const committed = commit ? Math.round(latest) : initialVal;
+        applyCssVar(toVisual(committed));
+        if (!commit || committed === initialVal) return;
+        setter(committed);
         try {
-          localStorage.setItem(storageKey, String(Math.round(latest)));
+          localStorage.setItem(storageKey, String(committed));
         } catch {
           // ignore storage error
         }
-        requestAnimationFrame(() => viewerRef.current?.resize());
       };
+      const onEnd = () => finish(true);
 
-      window.addEventListener("mousemove", onMove);
-      window.addEventListener("mouseup", onUp);
+      splitterDragCleanupRef.current = () => finish(false);
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onEnd);
+      window.addEventListener("pointercancel", onEnd);
+      window.addEventListener("keydown", onKeyDown, true);
     },
     []
   );
@@ -3386,6 +3720,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
   }, []);
 
   const handleClearSeqSelection = useCallback(() => {
+    setPickedAtom(null);
     setSelections((prev) => ({
       ...prev,
       sele: { name: "sele", expr: "", residues: [], visible: true },
@@ -3432,8 +3767,22 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
     [openRenameChainsModal]
   );
 
+  const effectiveObjectsHeight = superposeState.active
+    ? superposeObjectsVisualHeight(objectsHeight, windowHeight)
+    : objectsHeight;
+
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden bg-[#161210] text-[#f2eae4]">
+    <div
+      ref={workbenchRootRef}
+      style={
+        {
+          "--wb-right-w": `${rightWidth}px`,
+          "--wb-console-h": `${consoleHeight}px`,
+          "--wb-objects-h": `${effectiveObjectsHeight}px`,
+        } as React.CSSProperties
+      }
+      className="flex h-full w-full flex-col overflow-hidden bg-[#161210] text-[#f2eae4]"
+    >
       <MenuBar
         sequenceMode={sequenceMode}
         onSetSequenceMode={(mode) => {
@@ -3778,6 +4127,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           onDeleteSelected={handleDeleteSelected}
           onCropSelected={handleCropSelected}
           onClearSelection={handleClearSeqSelection}
+          focusResidue={pickedAtom}
         />
       )}
 
@@ -3785,9 +4135,18 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       <div className="flex flex-1 min-h-0 overflow-hidden">
         <div className="flex flex-1 flex-col min-w-0">
           <div className="relative flex flex-1 min-h-0 overflow-hidden">
-            <div className="relative flex flex-1 flex-col min-w-0 min-h-0">
+            <div
+              ref={viewportWrapperRef}
+              className={`relative flex flex-1 flex-col min-w-0 min-h-0 overflow-hidden ${
+                isDraggingLayout ? "pointer-events-none select-none" : ""
+              }`}
+              style={{ contain: "layout style" }}
+            >
               <WorkbenchViewer
                 ref={viewerRef}
+                suspendResize={isDraggingLayout}
+                isActive={isActive}
+                spinInertia={spinInertia}
                 objects={objects}
                 activeSessionId={activeObject?.session.session_id || ""}
                 selections={selections}
@@ -3797,13 +4156,58 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                 showAxes={showAxes}
                 activePreset={activePreset}
                 measurements={measurements}
+                onPickEmpty={() => {
+                  setPickedAtom(null);
+                  setSelections((prev) => {
+                    if (!prev["sele"] || prev["sele"].residues.length === 0) return prev;
+                    return { ...prev, sele: { ...prev["sele"], residues: [] } };
+                  });
+                }}
                 onPickAtom={(info) => {
-                  appendLog(
-                    "info",
-                    `Picked: /${info.chain}/${info.resn}\`${info.resi}/${info.atom} (${info.elem}) xyz=(${info.x.toFixed(
-                      2
-                    )}, ${info.y.toFixed(2)}, ${info.z.toFixed(2)}) B=${info.b.toFixed(2)}`
+                  // PyMOL-style direct toggle: clicking any residue toggles it in/out of (sele)
+                  // on the same object without requiring Ctrl/Cmd. Focused in the SEQ strip.
+                  const sameObject =
+                    !info.sessionId || info.sessionId === activeObjectRef.current?.session.session_id;
+                  if (!sameObject) {
+                    setActiveSessionId(info.sessionId);
+                  }
+                  const { sele, removed } = applyPickToSelection(
+                    selectionsRef.current["sele"],
+                    { chain: info.chain, seq: info.resi, icode: info.icode },
+                    sameObject
                   );
+                  const nextSelections = { ...selectionsRef.current, sele };
+                  selectionsRef.current = nextSelections;
+                  setSelections(nextSelections);
+                  pickNonceRef.current += 1;
+                  setPickedAtom(
+                    removed
+                      ? null
+                      : {
+                          sessionId: info.sessionId,
+                          chain: info.chain,
+                          resi: info.resi,
+                          icode: info.icode,
+                          x: info.x,
+                          y: info.y,
+                          z: info.z,
+                          nonce: pickNonceRef.current,
+                        }
+                  );
+                  const where = `/${info.chain}/${info.resn}\`${info.resi}${info.icode || ""}`;
+                  if (removed) {
+                    appendLog(
+                      "info",
+                      `Removed from (sele): ${where} — ${sele.residues.length} residue(s)`
+                    );
+                  } else {
+                    appendLog(
+                      "info",
+                      `Picked: ${where}/${info.atom} (${info.elem}) xyz=(${info.x.toFixed(
+                        2
+                      )}, ${info.y.toFixed(2)}, ${info.z.toFixed(2)}) B=${info.b.toFixed(2)} — (sele): ${sele.residues.length} residue(s)`
+                    );
+                  }
                 }}
                 onMeasurePoint={(pt) => {
                   if (!pendingMeasurePt) {
@@ -3942,24 +4346,29 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
 
           {showConsole && (
             <>
-              <div
-                title="Drag to resize Command Console"
-                onMouseDown={(e) =>
-                  startSplitterDrag(
-                    e,
-                    "y",
-                    consoleHeight,
-                    90,
-                    420,
-                    true,
-                    "eumbra_wb_console_height",
-                    setConsoleHeight
-                  )
-                }
-                className="h-1 shrink-0 cursor-row-resize bg-[#362b24] hover:bg-[#c68b59] transition-colors"
-              />
+              {!consoleDock.detached && (
+                <div
+                  title="Drag to resize Command Console"
+                  onPointerDown={(e) =>
+                    startSplitterDrag(
+                      e,
+                      "y",
+                      "--wb-console-h",
+                      consoleHeight,
+                      90,
+                      420,
+                      true,
+                      "eumbra_wb_console_height",
+                      setConsoleHeight
+                    )
+                  }
+                  className="h-1 shrink-0 cursor-row-resize bg-[#362b24] hover:bg-[#c68b59] transition-colors"
+                />
+              )}
               <CommandConsole
-                height={consoleHeight}
+                height="var(--wb-console-h)"
+                detached={consoleDock.detached}
+                floatingRect={consoleDock.floatingRect}
                 logs={logs}
                 objectNames={objects.map((o) => o.session.name)}
                 selectionNames={Object.keys(selections)}
@@ -3970,6 +4379,10 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                 onExecute={handleExecuteCommand}
                 onClear={() => setLogs([])}
                 onCollapse={() => setShowConsole(false)}
+                onDetach={handleDetachConsole}
+                onDock={handleDockConsole}
+                onFloatingRectChange={handleFloatingRectChange}
+                onInteractiveDragChange={handleFloatingConsoleDragChange}
               />
             </>
           )}
@@ -3978,10 +4391,11 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         {/* Vertical Splitter between 3D Canvas and Right Panel */}
         <div
           title="Drag to resize Objects / Representations panel"
-          onMouseDown={(e) =>
+          onPointerDown={(e) =>
             startSplitterDrag(
               e,
               "x",
+              "--wb-right-w",
               rightWidth,
               240,
               600,
@@ -3995,16 +4409,12 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
 
         {/* Resizable Right Panel: Objects + Representations */}
         <aside
-          style={{ width: rightWidth }}
+          style={{ width: "var(--wb-right-w)" }}
           className="flex shrink-0 flex-col bg-[#161210] overflow-hidden"
         >
           <ObjectsPanel
             // The pair summary card gets its own room so the object list keeps the user's height.
-            height={
-              superposeState.active
-                ? Math.max(objectsHeight, Math.min(objectsHeight + 128, Math.round(window.innerHeight * 0.55)))
-                : objectsHeight
-            }
+            height="var(--wb-objects-h)"
             objects={objects}
             activeSessionId={activeObject?.session.session_id || ""}
             selections={selections}
@@ -4154,16 +4564,23 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           {/* Horizontal Splitter between Objects and Representations */}
           <div
             title="Drag to resize Objects vs Representations"
-            onMouseDown={(e) =>
+            onPointerDown={(e) =>
               startSplitterDrag(
                 e,
                 "y",
+                "--wb-objects-h",
                 objectsHeight,
                 120,
                 500,
                 false,
                 "eumbra_wb_objects_height",
-                setObjectsHeight
+                setObjectsHeight,
+                superposeState.active
+                  ? {
+                      toVisual: (val) => superposeObjectsVisualHeight(val, windowHeight),
+                      fromVisual: (vis) => superposeObjectsStoredHeight(vis, windowHeight, 120, 500),
+                    }
+                  : undefined
               )
             }
             className="h-1 shrink-0 cursor-row-resize bg-[#362b24] hover:bg-[#c68b59] transition-colors"
@@ -4278,6 +4695,8 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         onToggleSeq={() => setShowSeq((v) => !v)}
         showConsole={showConsole}
         onToggleConsole={() => setShowConsole((v) => !v)}
+        spinInertia={spinInertia}
+        onToggleSpinInertia={handleToggleSpinInertia}
         counts={activeObject?.session.counts || null}
         selectedCount={activeSele.length}
         measureCount={measurements.length}

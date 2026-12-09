@@ -9,27 +9,69 @@
  */
 import type {
   EditorSessionSummary,
+  NamedSelection,
   WorkbenchObject,
   WorkbenchRepLayer,
 } from "../types/api";
 import {
+  axisAngleToQuat,
   computeCameraFitView,
+  computeFlickSpinVelocity,
   computeGeometricCenter,
   computeOrientQuaternion,
+  computeWheelZoomFactor,
   interpolateView,
   normalizeQuat,
+  projectOrientationAxes,
   slerpQuaternion,
+  stepSpinView,
+  type Quat4,
   type View8,
 } from "./cameraMath";
 import { completeConsoleInput, CONSOLE_COMMAND_NAMES } from "./autocomplete";
 import {
+  applyPickToSelection,
+  applySeqDragRange,
+  clampMenuPosition,
+  isRenderInertSele,
+  MANUAL_SELE_EXPR,
+  PICK_SELE_EXPR,
+  SELE_CA_DOT_RADIUS,
+  SELE_DOT_COLOR,
+  SELE_DOT_COLOR_LIGHT_BG,
+  SELE_DOT_RADIUS,
+  seleDotColorFor,
+  selectionsRenderEquivalent,
+  selectionTextReferencesSele,
+  toggleResidueInSelection,
+} from "./pickHighlight";
+import {
   COMMAND_HELP_LINES,
   COMMAND_TOPIC_HELP,
+  EASTER_EGG_42_LINES,
+  EUMBRA_EASTER_EGG_LINES,
   parseCommand,
   splitCommandStatements,
   splitConsoleScriptLines,
   type ParsedCommand,
 } from "./commands";
+import {
+  clampFloatingRect,
+  computeDefaultFloatingRect,
+  createInitialConsoleDockState,
+  detachConsole,
+  dockConsole,
+  exceedsDragThreshold,
+  moveFloatingRect,
+  parseStoredDetached,
+  parseStoredFloatingRect,
+  rectsEqual,
+  resizeFloatingRect,
+  MIN_FLOATING_HEIGHT,
+  MIN_FLOATING_WIDTH,
+} from "./consoleDock";
+import { superposeObjectsStoredHeight, superposeObjectsVisualHeight } from "./panelLayout";
+import { classifyGpuRenderer, findViewerGlContext, readGpuInfo } from "./gpuInfo";
 import {
   chainResidueKeys,
   freeObjectName,
@@ -454,6 +496,24 @@ function testAutocomplete(): void {
       JSON.stringify(["color red", "zoom", "echo 'a;b'"]),
     `splitCommandStatements -> ${JSON.stringify(splitCommandStatements("color red; zoom; echo 'a;b'"))}`
   );
+  const easter = parseCommand("eumbra");
+  check(easter.type === "eumbra", "parseCommand('eumbra') returns eumbra easter egg");
+  check(EUMBRA_EASTER_EGG_LINES.length >= 1, "EUMBRA_EASTER_EGG_LINES has at least 1 line");
+  const easter42 = parseCommand("42");
+  check(easter42.type === "easter_42", "parseCommand('42') returns easter_42");
+  check(EASTER_EGG_42_LINES.length >= 1, "EASTER_EGG_42_LINES has at least 1 line");
+  check(Boolean(COMMAND_TOPIC_HELP["42"]), "help 42 topic exists");
+  check(
+    Array.isArray(COMMAND_TOPIC_HELP.eumbra) && COMMAND_TOPIC_HELP.eumbra.length >= 1,
+    "help eumbra topic exists"
+  );
+  const eumComplete = completeConsoleInput("eum", 3, ctx);
+  check(
+    eumComplete.nextInput.startsWith("eumbra") || eumComplete.matches.includes("eumbra"),
+    `eum -> ${eumComplete.nextInput}`
+  );
+  const easterUpper = parseCommand("  EUMBRA  ");
+  check(easterUpper.type === "eumbra", `parseCommand('  EUMBRA  ') -> ${easterUpper.type}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -1175,6 +1235,436 @@ function testChainRename(): void {
   );
 }
 
+function testConsoleDockState(): void {
+  const s0 = createInitialConsoleDockState(195, null, 1280, 800);
+  check(!s0.detached && s0.dockedHeight === 195, "initial console state is docked with dockedHeight");
+  check(
+    s0.floatingRect.width >= MIN_FLOATING_WIDTH && s0.floatingRect.height >= MIN_FLOATING_HEIGHT,
+    "default floating rect respects minimums"
+  );
+
+  const s1 = detachConsole(s0, 215, 1280, 800);
+  check(s1.detached && s1.dockedHeight === 215, "detachConsole records current dockedHeight");
+
+  const moved = moveFloatingRect(s1.floatingRect, -5000, -5000, 1280, 800);
+  check(moved.x === 8 && moved.y === 36, `moveFloatingRect clamps to top-left (8,36) -> (${moved.x},${moved.y})`);
+  check(
+    moved.width === s1.floatingRect.width && moved.height === s1.floatingRect.height,
+    "moveFloatingRect never changes size"
+  );
+  const movedMax = moveFloatingRect(s1.floatingRect, 9000, 9000, 1280, 800);
+  check(
+    movedMax.x === 1280 - 160 && movedMax.y === 800 - 48,
+    `moveFloatingRect keeps 160px of header reachable -> (${movedMax.x},${movedMax.y})`
+  );
+
+  // Window shrink: an oversized rect is clamped back inside the viewport.
+  const shrunk = clampFloatingRect({ x: 1500, y: 900, width: 1400, height: 900 }, 800, 600);
+  check(
+    shrunk.width === 800 - 24 && shrunk.height === 600 - 64 && shrunk.x === 800 - 160 && shrunk.y === 600 - 48,
+    `clampFloatingRect on window shrink -> ${JSON.stringify(shrunk)}`
+  );
+  check(rectsEqual(clampFloatingRect(shrunk, 800, 600), shrunk), "clampFloatingRect is idempotent");
+
+  // Corrupted / partial persisted rects never yield NaN or off-screen geometry.
+  check(parseStoredFloatingRect(null) === null, "parseStoredFloatingRect(null) -> null");
+  check(parseStoredFloatingRect("{not json") === null, "parseStoredFloatingRect(invalid JSON) -> null");
+  check(parseStoredFloatingRect("[1,2,3,4]") === null, "parseStoredFloatingRect(array) -> null");
+  check(parseStoredFloatingRect('"text"') === null, "parseStoredFloatingRect(string) -> null");
+  check(
+    parseStoredFloatingRect('{"x":"abc","y":null,"width":"wide"}') === null,
+    "parseStoredFloatingRect(no numeric fields) -> null"
+  );
+  const partial = parseStoredFloatingRect('{"x":"abc","y":120,"width":500,"height":1e999}');
+  check(
+    partial !== null && partial.x === undefined && partial.y === 120 && partial.width === 500 && partial.height === undefined,
+    `parseStoredFloatingRect keeps only finite numbers -> ${JSON.stringify(partial)}`
+  );
+  const fromCorrupt = createInitialConsoleDockState(150, partial, 1280, 800);
+  const fallback = computeDefaultFloatingRect(1280, 800);
+  check(
+    fromCorrupt.floatingRect.x === fallback.x &&
+      fromCorrupt.floatingRect.y === 120 &&
+      fromCorrupt.floatingRect.width === 500 &&
+      fromCorrupt.floatingRect.height === fallback.height,
+    `createInitialConsoleDockState mixes valid fields with defaults -> ${JSON.stringify(fromCorrupt.floatingRect)}`
+  );
+  check(
+    Object.values(fromCorrupt.floatingRect).every((v) => Number.isFinite(v)),
+    "restored floating rect is all finite"
+  );
+
+  // Click vs. drag threshold.
+  check(!exceedsDragThreshold(0, 0) && !exceedsDragThreshold(2, -2), "sub-threshold pointer travel is a click");
+  check(exceedsDragThreshold(3, 0) && exceedsDragThreshold(0, -5), "3px+ pointer travel starts a drag");
+
+  const resizedSe = resizeFloatingRect(s1.floatingRect, "se", -1000, -1000, 1280, 800);
+  check(
+    resizedSe.width === MIN_FLOATING_WIDTH && resizedSe.height === MIN_FLOATING_HEIGHT,
+    "resizeFloatingRect('se') enforces min width & height"
+  );
+
+  const resizedW = resizeFloatingRect({ x: 300, y: 200, width: 500, height: 240 }, "w", -80, 0, 1280, 800);
+  check(resizedW.x === 220 && resizedW.width === 580, "resizeFloatingRect('w') keeps right edge anchored");
+
+  const resizedSw = resizeFloatingRect({ x: 300, y: 200, width: 500, height: 240 }, "sw", 40, 60, 1280, 800);
+  check(
+    resizedSw.x === 340 && resizedSw.width === 460 && resizedSw.height === 300,
+    "resizeFloatingRect('sw') adjusts left edge, width, and height cleanly"
+  );
+
+  // East/south growth stops at the window edge so the dragged handle stays reachable.
+  const nearEdge = { x: 900, y: 500, width: 360, height: 200 };
+  const grownSe = resizeFloatingRect(nearEdge, "se", 5000, 5000, 1280, 800);
+  check(
+    grownSe.x + grownSe.width <= 1280 - 8 && grownSe.y + grownSe.height <= 800 - 8,
+    `resizeFloatingRect('se') stays inside the window -> ${JSON.stringify(grownSe)}`
+  );
+  check(grownSe.width === 1280 - 8 - 900 && grownSe.height === 800 - 8 - 500, "resize 'se' grows exactly to the edge margin");
+  const alreadyWide = { x: 1000, y: 100, width: 600, height: 200 };
+  const keptWide = resizeFloatingRect(alreadyWide, "e", 10, 0, 1280, 800);
+  check(keptWide.width === 600, "resize 'e' never shrinks a rect that already overhangs the window");
+
+  const s2 = dockConsole({ ...s1, floatingRect: resizedSw });
+  check(!s2.detached && s2.dockedHeight === 215, "dockConsole restores previous dockedHeight");
+  check(s2.floatingRect.width === 460 && s2.floatingRect.height === 300, "dockConsole preserves floatingRect");
+
+  // Persisted detached flag.
+  check(parseStoredDetached("1") && parseStoredDetached("true"), "parseStoredDetached accepts 1/true");
+  check(
+    !parseStoredDetached(null) && !parseStoredDetached("0") && !parseStoredDetached("yes"),
+    "parseStoredDetached rejects null/0/garbage"
+  );
+  const restoredFloating = createInitialConsoleDockState(150, null, 1280, 800, true);
+  check(restoredFloating.detached, "createInitialConsoleDockState restores detached=true");
+  check(!createInitialConsoleDockState(150, null, 1280, 800).detached, "detached defaults to false");
+}
+
+function testSuperposeObjectsSplitter(): void {
+  // Visible <-> stored Objects height must round-trip so the splitter handle tracks the cursor.
+  for (const vh of [500, 700, 900, 1080, 1440]) {
+    const lo = 120;
+    const hi = 500;
+    const vLo = superposeObjectsVisualHeight(lo, vh);
+    const vHi = superposeObjectsVisualHeight(hi, vh);
+    let prevStored = -Infinity;
+    let ok = true;
+    for (let v = vLo; v <= vHi; v++) {
+      const stored = superposeObjectsStoredHeight(v, vh, lo, hi);
+      if (stored < lo || stored > hi || superposeObjectsVisualHeight(stored, vh) !== v || stored < prevStored) {
+        ok = false;
+        check(false, `superpose objects inverse vh=${vh} v=${v} -> stored=${stored}`);
+        break;
+      }
+      prevStored = stored;
+    }
+    if (ok) check(true, `superpose objects visual/stored round-trip vh=${vh}`);
+  }
+  check(superposeObjectsVisualHeight(220, 900) === 348, "superpose bonus adds 128px below the cap");
+  check(superposeObjectsVisualHeight(450, 900) === 495, "superpose height capped at 55% viewport");
+}
+
+function testVmdAxesFlickAndGpuCommand(): void {
+  // 1) gpu / sysinfo command parsing & autocomplete
+  check(parseCommand("gpu").type === "gpu", "parseCommand('gpu') -> gpu");
+  check(parseCommand("SYSINFO").type === "gpu", "parseCommand('SYSINFO') -> gpu");
+  check(Boolean(COMMAND_TOPIC_HELP.gpu) && Boolean(COMMAND_TOPIC_HELP.sysinfo), "help topics for gpu & sysinfo exist");
+  check(CONSOLE_COMMAND_NAMES.includes("gpu") && CONSOLE_COMMAND_NAMES.includes("sysinfo"), "autocomplete includes gpu & sysinfo");
+
+  // 1b) GPU renderer classification (ANGLE strings as reported by WebView2 / Chromium / Safari)
+  const gpuCases: Array<[string, string]> = [
+    ["ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Laptop GPU Direct3D11 vs_5_0 ps_5_0, D3D11)", "discrete"],
+    ["ANGLE (AMD, AMD Radeon RX 6600 Direct3D11 vs_5_0 ps_5_0, D3D11)", "discrete"],
+    ["ANGLE (Intel, Intel(R) Arc(TM) A770 Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)", "discrete"],
+    ["ANGLE (Intel, Intel(R) Arc(TM) B580 Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)", "discrete"],
+    ["ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11)", "integrated"],
+    ["ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)", "integrated"],
+    ["ANGLE (Intel, Intel(R) Arc(TM) 140V GPU (16GB) Direct3D11 vs_5_0 ps_5_0, D3D11)", "integrated"],
+    ["ANGLE (Intel, Intel(R) Arc(TM) Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)", "integrated"],
+    ["ANGLE (AMD, AMD Radeon 780M Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)", "integrated"],
+    ["ANGLE (AMD, AMD Radeon(TM) Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)", "integrated"],
+    ["Apple M2 Pro", "integrated"],
+    ["ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero)), SwiftShader driver)", "software"],
+    ["ANGLE (Microsoft, Microsoft Basic Render Driver Direct3D11 vs_5_0 ps_5_0, D3D11)", "software"],
+    ["llvmpipe (LLVM 15.0.7, 256 bits)", "software"],
+    ["", "unknown"],
+    ["Some Future GPU 9000", "unknown"],
+  ];
+  for (const [name, want] of gpuCases) {
+    const got = classifyGpuRenderer(name);
+    check(got === want, `classifyGpuRenderer(${JSON.stringify(name)}) -> ${got} (want ${want})`);
+  }
+
+  // readGpuInfo against a fake WebGL1 context; findViewerGlContext falls back to the canvas.
+  const fakeGl = {
+    RENDERER: 1,
+    VENDOR: 2,
+    VERSION: 3,
+    SHADING_LANGUAGE_VERSION: 4,
+    MAX_TEXTURE_SIZE: 5,
+    getExtension: (n: string) => (n === "WEBGL_debug_renderer_info" ? { UNMASKED_RENDERER_WEBGL: 10, UNMASKED_VENDOR_WEBGL: 11 } : null),
+    getParameter: (p: number) =>
+      ({ 1: "WebKit WebGL", 2: "WebKit", 3: "WebGL 1.0", 4: "WebGL GLSL ES 1.0", 5: 16384, 10: "ANGLE (NVIDIA, NVIDIA GeForce GTX 1650)", 11: "Google Inc. (NVIDIA)" } as Record<number, unknown>)[p],
+  };
+  const fromCanvas = findViewerGlContext({ getCanvas: () => ({ getContext: (k: string) => (k === "webgl" ? fakeGl : null) }) });
+  check(fromCanvas === (fakeGl as any), "findViewerGlContext falls back to canvas.getContext('webgl')");
+  check(findViewerGlContext({ renderer: { context: fakeGl } }) === (fakeGl as any), "findViewerGlContext prefers renderer.context");
+  check(findViewerGlContext(null) === null && findViewerGlContext({}) === null, "findViewerGlContext(null/{}) -> null");
+  const info = readGpuInfo(fakeGl as any);
+  check(
+    info !== null &&
+      info.hardwareHint === "discrete" &&
+      info.contextType === "WebGL1" &&
+      info.maxTextureSize === 16384 &&
+      info.unmaskedVendor === "Google Inc. (NVIDIA)",
+    `readGpuInfo(fake) -> ${JSON.stringify(info)}`
+  );
+  check(readGpuInfo(null) === null, "readGpuInfo(null) -> null");
+
+  // 1c) spin_inertia command
+  check(parseCommand("spin_inertia").type === "spin_inertia", "spin_inertia without arg parses");
+  const spinOff = parseCommand("spin_inertia off");
+  check(spinOff.type === "spin_inertia" && spinOff.mode === "off", "spin_inertia off");
+  const spinOn = parseCommand("FLICK_SPIN on");
+  check(spinOn.type === "spin_inertia" && spinOn.mode === "on", "flick_spin alias on");
+  const spinToggle = parseCommand("spin_inertia toggle");
+  check(spinToggle.type === "spin_inertia" && spinToggle.mode === "toggle", "spin_inertia toggle");
+  let spinBadThrew = false;
+  try {
+    parseCommand("spin_inertia maybe");
+  } catch {
+    spinBadThrew = true;
+  }
+  check(spinBadThrew, "spin_inertia with bad arg throws usage");
+  check(CONSOLE_COMMAND_NAMES.includes("spin_inertia") && Boolean(COMMAND_TOPIC_HELP.spin_inertia), "spin_inertia autocomplete + help");
+
+  // 2) Orientation axes painter's algorithm depth ordering
+  const canonAxes = projectOrientationAxes([0, 0, 0, 1]);
+  check(canonAxes.length === 3 && canonAxes[2].id === "z" && Math.abs(canonAxes[2].vec[2] - 1) < 1e-6, "canonical triad puts +z closest to viewer");
+  const yaw90 = axisAngleToQuat([0, 1, 0], Math.PI / 2); // +z -> +x, +x -> -z (behind)
+  const rotAxes = projectOrientationAxes(yaw90);
+  check(
+    rotAxes[0].vec[2] <= rotAxes[1].vec[2] && rotAxes[1].vec[2] <= rotAxes[2].vec[2],
+    "projectOrientationAxes sorts back-to-front by z"
+  );
+  check(rotAxes[0].id === "x" && rotAxes[0].vec[2] < -0.99, "90-deg Y rotation pushes +x behind origin");
+
+  // 3) VMD flick-to-spin velocity detection & stepping
+  const q0: Quat4 = [0, 0, 0, 1];
+  const qFast = axisAngleToQuat([0, 1, 0], 0.32); // 0.32 rad in 80ms = 4.0 rad/s
+  const fastSpin = computeFlickSpinVelocity(
+    [
+      { t: 1000, q: q0 },
+      { t: 1040, q: axisAngleToQuat([0, 1, 0], 0.16) },
+      { t: 1080, q: qFast },
+    ],
+    1095
+  );
+  check(
+    fastSpin !== null &&
+      Math.abs(fastSpin.axis[1] - 1) < 1e-4 &&
+      Math.abs(fastSpin.speedRadPerSec - 4.0) < 0.05,
+    `fast flick yields Y-axis ~4.0 rad/s -> ${JSON.stringify(fastSpin)}`
+  );
+
+  // Slow drag stays below threshold -> no spin
+  const slowSpin = computeFlickSpinVelocity(
+    [
+      { t: 1000, q: q0 },
+      { t: 1100, q: axisAngleToQuat([0, 1, 0], 0.05) }, // 0.5 rad/s < 1.15
+    ],
+    1110
+  );
+  check(slowSpin === null, "slow drag does not trigger flick-to-spin");
+
+  // Fast drag followed by pause before release -> no spin
+  const pausedSpin = computeFlickSpinVelocity(
+    [
+      { t: 1000, q: q0 },
+      { t: 1060, q: qFast },
+    ],
+    1250
+  );
+  check(pausedSpin === null, "paused release after fast drag does not trigger flick-to-spin");
+
+  // Wild flick is clamped to max speed
+  const wildSpin = computeFlickSpinVelocity(
+    [
+      { t: 1000, q: q0 },
+      { t: 1020, q: axisAngleToQuat([1, 0, 0], 0.8) }, // 40 rad/s
+    ],
+    1025
+  );
+  check(wildSpin !== null && wildSpin.speedRadPerSec <= 5.5 + 1e-6, "wild flick speed is clamped");
+
+  // stepSpinView advances quaternion cleanly and preserves unit norm & translation
+  const v0: View8 = [1, 2, 3, -40, 0, 0, 0, 1];
+  const v1 = stepSpinView(v0, [0, 1, 0], Math.PI, 0.5); // 90 deg around Y
+  const qNorm = Math.hypot(v1[4], v1[5], v1[6], v1[7]);
+  check(
+    v1[0] === 1 && v1[1] === 2 && v1[2] === 3 && v1[3] === -40 && Math.abs(qNorm - 1) < 1e-6,
+    "stepSpinView preserves translation and unit quaternion"
+  );
+  check(Math.abs(v1[5] - Math.SQRT1_2) < 1e-4 && Math.abs(v1[7] - Math.SQRT1_2) < 1e-4, "stepSpinView rotates 90 deg around Y");
+
+  // 4) Mouse wheel zoom direction: scroll UP (deltaY < 0) -> zoom IN (>1), scroll DOWN (deltaY > 0) -> zoom OUT (<1)
+  const zoomIn = computeWheelZoomFactor(-100, 0);
+  const zoomOut = computeWheelZoomFactor(100, 0);
+  check(zoomIn > 1.05 && zoomIn < 1.35, `scroll up (deltaY < 0) zooms IN -> ${zoomIn.toFixed(4)}`);
+  check(zoomOut < 0.95 && zoomOut > 0.7, `scroll down (deltaY > 0) zooms OUT -> ${zoomOut.toFixed(4)}`);
+  check(Math.abs(zoomIn * zoomOut - 1) < 1e-9, "equal up/down wheel notches are exact multiplicative inverses");
+  check(computeWheelZoomFactor(-3, 1) > 1 && computeWheelZoomFactor(3, 1) < 1, "DOM_DELTA_LINE wheel mode respects direction");
+  check(computeWheelZoomFactor(0) === 1 && computeWheelZoomFactor(Number.NaN) === 1, "zero/NaN wheel delta is a no-op");
+  check(
+    Number.isFinite(computeWheelZoomFactor(-5000)) && computeWheelZoomFactor(-5000) < 2,
+    "extreme wheel delta is smoothly clamped without singularity"
+  );
+}
+
+function testPickHighlightHelpers(): void {
+  const inside = clampMenuPosition(100, 120, 212, 296, 1920, 1080);
+  check(inside.x === 100 && inside.y === 120, "context menu opens exactly at the cursor when it fits");
+  const edge = clampMenuPosition(1900, 1060, 212, 296, 1920, 1080);
+  check(edge.x === 1920 - 212 - 4 && edge.y === 1080 - 296 - 4, "context menu is shifted inside near the bottom-right edge");
+  const tiny = clampMenuPosition(-50, -50, 212, 296, 100, 100);
+  check(tiny.x === 4 && tiny.y === 4, "context menu never goes above/left of the viewport");
+}
+
+function testPickSelection(): void {
+  const r = (chain: string, seq: number, icode = "") => ({ chain, seq, icode });
+  const userSele: NamedSelection = { name: "sele", expr: "seq", residues: [r("A", 1), r("A", 2)], visible: true };
+
+  // PyMOL-style direct toggle: clicking an unselected residue adds it without needing Ctrl.
+  const added = applyPickToSelection(userSele, r("A", 3), true);
+  check(
+    added.sele.residues.length === 3 && added.sele.expr === "seq" && !added.removed,
+    `direct pick adds to (sele) keeping expr -> ${JSON.stringify(added.sele)}`
+  );
+  check(userSele.residues.length === 2, "applyPickToSelection never mutates the previous (sele)");
+
+  // Clicking a residue already in (sele) removes only that residue (icode-aware).
+  const removed = applyPickToSelection(added.sele, r("A", 2), true);
+  check(
+    removed.removed && removed.sele.residues.length === 2 && !removed.sele.residues.some((x) => x.seq === 2),
+    `direct pick toggles residue out -> ${JSON.stringify(removed.sele)}`
+  );
+  const withIcode = applyPickToSelection(
+    { name: "sele", expr: PICK_SELE_EXPR, residues: [r("A", 52, "A")], visible: true },
+    r("A", 52),
+    true
+  );
+  check(!withIcode.removed && withIcode.sele.residues.length === 2, "pick toggle distinguishes insertion codes (52 vs 52A)");
+
+  // Removing the last residue empties (sele) and clears expr.
+  const single = applyPickToSelection(undefined, r("A", 9), true);
+  check(single.sele.residues.length === 1 && single.sele.expr === PICK_SELE_EXPR, "pick on empty (sele) starts a pick selection");
+  const emptied = applyPickToSelection(single.sele, r("A", 9), true);
+  check(emptied.removed && emptied.sele.residues.length === 0 && emptied.sele.expr === "", "toggling the last residue empties (sele)");
+
+  // A console (sele) such as `chain A` no longer matches its expression once a pick edits it.
+  const consoleSele: NamedSelection = { name: "sele", expr: "chain A", residues: [r("A", 1), r("A", 2)], visible: true };
+  const consoleAdd = applyPickToSelection(consoleSele, r("B", 7), true);
+  check(consoleAdd.sele.expr === MANUAL_SELE_EXPR, `pick add on console (sele) drops stale expr -> ${consoleAdd.sele.expr}`);
+  const consoleRemove = applyPickToSelection(consoleSele, r("A", 2), true);
+  check(
+    consoleRemove.removed && consoleRemove.sele.expr === MANUAL_SELE_EXPR && !isRenderInertSele(consoleRemove.sele),
+    `pick remove on console (sele) keeps a visible manual (sele) -> ${consoleRemove.sele.expr}`
+  );
+  const pickAdd = applyPickToSelection(single.sele, r("A", 11), true);
+  check(pickAdd.sele.expr === PICK_SELE_EXPR, "pick add on a pick (sele) keeps the pick marker");
+
+  // (sele) dots: amber on dark backgrounds, darker amber on light backgrounds.
+  check(SELE_DOT_COLOR === "#fbbf24" && seleDotColorFor(false) === "#fbbf24", "(sele) dots are bright gold on dark bg");
+  check(SELE_DOT_COLOR_LIGHT_BG === "#d97706" && seleDotColorFor(true) === "#d97706", "(sele) dots are dark amber on light bg");
+
+  // Clicking on another object starts a fresh (sele) instead of mixing objects.
+  const other = applyPickToSelection(userSele, r("C", 4), false);
+  check(
+    !other.removed && other.sele.residues.length === 1 && other.sele.expr === PICK_SELE_EXPR,
+    "pick on another object starts a new (sele)"
+  );
+
+  // PyMOL-style SEQ strip toggle without Ctrl: ABCDEF -> click E -> ABCDF -> click M -> ABCDFM.
+  const seqABCDEF = [1, 2, 3, 4, 5, 6].map((n) => r("A", n)); // A=1, B=2, C=3, D=4, E=5, F=6
+  const afterClickE = toggleResidueInSelection(seqABCDEF, r("A", 5));
+  check(
+    afterClickE.removed &&
+      afterClickE.residues.map((x) => x.seq).join(",") === "1,2,3,4,6",
+    `SEQ toggle removes E leaving ABCDF -> ${afterClickE.residues.map((x) => x.seq).join(",")}`
+  );
+  const afterClickM = toggleResidueInSelection(afterClickE.residues, r("A", 13));
+  check(
+    !afterClickM.removed &&
+      afterClickM.residues.map((x) => x.seq).join(",") === "1,2,3,4,6,13",
+    `SEQ toggle adds M keeping ABCDF -> ${afterClickM.residues.map((x) => x.seq).join(",")}`
+  );
+  // SEQ drag range: additive drag preserves existing selection; subtractive drag removes only the dragged span.
+  const dragAdded = applySeqDragRange(afterClickM.residues, [r("A", 8), r("A", 9), r("A", 10)], "add");
+  check(
+    dragAdded.map((x) => x.seq).join(",") === "1,2,3,4,6,13,8,9,10",
+    "SEQ additive drag appends dragged range without clearing existing selection"
+  );
+  const dragRemoved = applySeqDragRange(seqABCDEF, [r("A", 3), r("A", 4), r("A", 5)], "remove");
+  check(
+    dragRemoved.map((x) => x.seq).join(",") === "1,2,6",
+    "SEQ subtractive drag removes only the dragged span"
+  );
+
+  // (sele) dots are large enough to stay visible on cartoon ribbons and helices.
+  check(SELE_DOT_RADIUS >= 0.24 && SELE_DOT_RADIUS <= 0.26, `SELE_DOT_RADIUS is visible on cartoon (${SELE_DOT_RADIUS}A)`);
+  check(
+    SELE_CA_DOT_RADIUS >= 0.42 && SELE_CA_DOT_RADIUS <= 0.46,
+    `SELE_CA_DOT_RADIUS stands out of ribbons/helices (${SELE_CA_DOT_RADIUS}A)`
+  );
+  check(SELE_CA_DOT_RADIUS > SELE_DOT_RADIUS, "Cα dot is larger than side-chain dots");
+
+  // Render-inert detection: only an empty (sele) is inert; any pick, even a single residue, draws gold dots.
+  check(isRenderInertSele(undefined) && isRenderInertSele({ ...userSele, residues: [] }), "empty (sele) is render-inert");
+  check(!isRenderInertSele(single.sele), "single-residue pick (sele) draws gold dots (no wireframe sphere)");
+  check(!isRenderInertSele(userSele), "user (sele) draws gold dots");
+  const twoPick = applyPickToSelection(single.sele, r("A", 10), true);
+  check(!isRenderInertSele(twoPick.sele), "multi-residue pick (sele) draws gold dots");
+
+  const other1: NamedSelection = { name: "site", expr: "resi 5", residues: [r("A", 5)], visible: true };
+  const emptySele: NamedSelection = { name: "sele", expr: "", residues: [], visible: true };
+  const base = { site: other1, sele: emptySele };
+  check(
+    selectionsRenderEquivalent(base, { site: other1, sele: { ...emptySele } }, false),
+    "empty -> empty (sele) change is render-equivalent"
+  );
+  check(!selectionsRenderEquivalent(base, { site: other1, sele: single.sele }, false), "empty -> single pick re-renders dots");
+  const singleOther: NamedSelection = { name: "sele", expr: PICK_SELE_EXPR, residues: [r("B", 8)], visible: true };
+  check(
+    !selectionsRenderEquivalent({ site: other1, sele: single.sele }, { site: other1, sele: singleOther }, false),
+    "single pick -> another single pick re-renders dots"
+  );
+  check(
+    !selectionsRenderEquivalent({ site: other1, sele: single.sele }, { site: other1, sele: emptySele }, false),
+    "single pick -> empty removes dots"
+  );
+  check(!selectionsRenderEquivalent(base, { site: other1, sele: { ...emptySele } }, true), "a layer referencing sele forces a re-render");
+  check(
+    !selectionsRenderEquivalent(base, { site: { ...other1, visible: false }, sele: emptySele }, false),
+    "changing another named selection re-renders"
+  );
+  check(!selectionsRenderEquivalent(base, { sele: emptySele }, false), "deleting a named selection re-renders");
+
+  check(
+    selectionTextReferencesSele("sele") &&
+      selectionTextReferencesSele("SELE and chain A") &&
+      selectionTextReferencesSele("byres (sele)") &&
+      selectionTextReferencesSele("not sele"),
+    "selectionTextReferencesSele finds (sele) references"
+  );
+  check(
+    !selectionTextReferencesSele("all") &&
+      !selectionTextReferencesSele("my_sele") &&
+      !selectionTextReferencesSele("selection1") &&
+      !selectionTextReferencesSele(undefined),
+    "selectionTextReferencesSele ignores look-alike names"
+  );
+}
+
 export function runV031SelfTest(): string {
   failures.length = 0;
   checks = 0;
@@ -1192,6 +1682,11 @@ export function runV031SelfTest(): string {
     ["rcsb-formats", testRcsbStructureFormats],
     ["phase1-metrics-helpers", testPhase1MetricsHelpers],
     ["chain-rename", testChainRename],
+    ["console-dock", testConsoleDockState],
+    ["superpose-objects-splitter", testSuperposeObjectsSplitter],
+    ["vmd-axes-flick-gpu", testVmdAxesFlickAndGpuCommand],
+    ["pick-highlight-helpers", testPickHighlightHelpers],
+    ["pick-selection", testPickSelection],
   ];
   for (const [name, fn] of sections) {
     try {

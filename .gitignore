@@ -51,3 +51,5 @@ Thumbs.db
 
 # Local Claude Code / agent settings (launch.json for preview servers, etc.)
 .claude/
+claude_handoff.md
+claude_review_report.md

@@ -1,14 +1,31 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import * as $3Dmol from "3dmol";
 import {
   computeCameraFitView,
+  computeFlickSpinVelocity,
   computeGeometricCenter,
   computeOrientQuaternion,
+  computeWheelZoomFactor,
   easeOutCubic,
   interpolateView,
+  projectOrientationAxes,
+  stepSpinView,
   type Quat4,
+  type QuatSample,
   type View8,
 } from "../../lib/cameraMath";
+import { findViewerGlContext, readGpuInfo, type GpuDiagnosticInfo } from "../../lib/gpuInfo";
+import {
+  clampMenuPosition,
+  isRenderInertSele,
+  SELE_CA_DOT_RADIUS,
+  seleDotColorFor,
+  SELE_DOT_RADIUS,
+  SELE_NAMED_DOT_COLOR,
+  selectionsRenderEquivalent,
+  selectionTextReferencesSele,
+} from "../../lib/pickHighlight";
 import {
   makePymolChainColorFunc,
   makePymolElementColorFunc,
@@ -40,6 +57,9 @@ export interface DistanceMeasurement {
   distance: number;
 }
 
+export type { GpuDiagnosticInfo } from "../../lib/gpuInfo";
+export { classifyGpuRenderer } from "../../lib/gpuInfo";
+
 export interface WorkbenchViewerHandle {
   zoomTo: (spec?: Record<string, any>, sessionId?: string) => void;
   center: (spec?: Record<string, any>, sessionId?: string) => void;
@@ -54,6 +74,7 @@ export interface WorkbenchViewerHandle {
   animateView: (vals: number[], durationMs?: number) => void;
   setBackground: (hex: string) => void;
   resize: () => void;
+  getGpuInfo: () => GpuDiagnosticInfo | null;
   resolveSelection: (expr: string, sessionId?: string) => ResidueKey[];
   countSelection: (expr: string, sessionId?: string) => { atoms: number; residues: number };
   firstAtomPoint: (
@@ -75,6 +96,8 @@ interface WorkbenchViewerProps {
   activePreset?: VisualPreset;
   measurements: DistanceMeasurement[];
   onPickAtom: (info: {
+    sessionId: string;
+    icode: string;
     atom: string;
     resn: string;
     resi: number;
@@ -97,6 +120,13 @@ interface WorkbenchViewerProps {
   lastRecentSession?: { name: string; path: string } | null;
   onResumeLastSession?: () => void;
   loadingMessage?: string | null;
+  suspendResize?: boolean;
+  /** False while the Workbench page is hidden; stops any inertial spin. */
+  isActive?: boolean;
+  /** VMD-style flick-to-spin after a fast left-drag release. */
+  spinInertia?: boolean;
+  /** Pick mode click that hit no atom (empty space). */
+  onPickEmpty?: () => void;
 }
 
 function plddtColor(atom: any): string {
@@ -192,23 +222,25 @@ function syncModelSecondaryStructure(glModel: any, chains: EditorChain[]): void 
   }
 }
 
-function rotateVecByQuat(
-  vx: number,
-  vy: number,
-  vz: number,
-  qx: number,
-  qy: number,
-  qz: number,
-  qw: number
-): [number, number, number] {
-  const tx = 2 * (qy * vz - qz * vy);
-  const ty = 2 * (qz * vx - qx * vz);
-  const tz = 2 * (qx * vy - qy * vx);
-  return [
-    vx + qw * tx + (qy * tz - qz * ty),
-    vy + qw * ty + (qz * tx - qx * tz),
-    vz + qw * tz + (qx * ty - qy * tx),
-  ];
+const AXIS_PALETTE: Record<
+  "x" | "y" | "z",
+  { front: [number, number, number]; back: [number, number, number]; label: string }
+> = {
+  x: { front: [255, 69, 58], back: [148, 38, 34], label: "#ff554a" },
+  y: { front: [48, 209, 88], back: [28, 118, 52], label: "#38df64" },
+  z: { front: [64, 156, 255], back: [34, 86, 152], label: "#54a8ff" },
+};
+
+function lerpRgb(
+  a: [number, number, number],
+  b: [number, number, number],
+  t: number
+): string {
+  const u = Math.max(0, Math.min(1, t));
+  const r = Math.round(a[0] + (b[0] - a[0]) * u);
+  const g = Math.round(a[1] + (b[1] - a[1]) * u);
+  const bl = Math.round(a[2] + (b[2] - a[2]) * u);
+  return `rgb(${r}, ${g}, ${bl})`;
 }
 
 const SMALL_MOL_FORMATS = new Set(["sdf", "mol2", "pdbqt", "gro", "xyz"]);
@@ -279,17 +311,26 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
       lastRecentSession,
       onResumeLastSession,
       loadingMessage = null,
+      suspendResize = false,
+      isActive = true,
+      spinInertia = false,
+      onPickEmpty,
     },
     ref
   ) {
     const containerRef = useRef<HTMLDivElement | null>(null);
-    const axisSvgRef = useRef<SVGSVGElement | null>(null);
+    const axisCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const menuRef = useRef<HTMLDivElement | null>(null);
     const viewerRef = useRef<any>(null);
     const glModelsRef = useRef<Map<string, { glModel: any; version: number; clickable?: boolean }>>(new Map());
     const renderGenRef = useRef(0);
     const rockRafRef = useRef<number | null>(null);
     const rockActiveRef = useRef(false);
+    const spinRafRef = useRef<number | null>(null);
+    const spinActiveRef = useRef(false);
+    const flickTrackingRef = useRef(false);
+    const flickSamplesRef = useRef<QuatSample[]>([]);
+    const flickCleanupRef = useRef<(() => void) | null>(null);
     const animRafRef = useRef<number | null>(null);
     const slabChangedRef = useRef(false);
     const rightDownPosRef = useRef<{ x: number; y: number } | null>(null);
@@ -298,49 +339,167 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
     objectsRef.current = objects;
     const showAxesRef = useRef(showAxes);
     showAxesRef.current = showAxes;
-    const callbacksRef = useRef({ mouseMode, onPickAtom, onMeasurePoint });
-    callbacksRef.current = { mouseMode, onPickAtom, onMeasurePoint };
+    const bgColorRef = useRef(bgColor);
+    bgColorRef.current = bgColor;
+    const suspendResizeRef = useRef(Boolean(suspendResize));
+    suspendResizeRef.current = Boolean(suspendResize);
+    const pendingResizeRef = useRef(false);
+    const scheduleResizeRef = useRef<(() => void) | null>(null);
+    const spinInertiaRef = useRef(spinInertia);
+    spinInertiaRef.current = spinInertia;
+    const callbacksRef = useRef({ mouseMode, onPickAtom, onMeasurePoint, onPickEmpty });
+    callbacksRef.current = { mouseMode, onPickAtom, onMeasurePoint, onPickEmpty };
+    // Set by the 3Dmol atom click callback; consumed after mouseup to detect empty-space clicks.
+    const atomHitRef = useRef(false);
+    const leftDownPosRef = useRef<{ x: number; y: number } | null>(null);
 
     const updateGizmoFromView = (view?: number[]) => {
-      const svg = axisSvgRef.current;
-      if (!svg || !showAxesRef.current) return;
-      const v = view && view.length >= 8 ? view : [0, 0, 0, 0, 0, 0, 0, 1];
-      const qx = Number(v[4] ?? 0);
-      const qy = Number(v[5] ?? 0);
-      const qz = Number(v[6] ?? 0);
-      const qw = Number(v[7] ?? 1);
+      const canvas = axisCanvasRef.current;
+      if (!canvas || !showAxesRef.current) return;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
 
-      const cx = 36;
-      const cy = 36;
-      const len = 24;
-      const axes: Array<{ id: string; vec: [number, number, number] }> = [
-        { id: "X", vec: rotateVecByQuat(1, 0, 0, qx, qy, qz, qw) },
-        { id: "Y", vec: rotateVecByQuat(0, 1, 0, qx, qy, qz, qw) },
-        { id: "Z", vec: rotateVecByQuat(0, 0, 1, qx, qy, qz, qw) },
-      ];
-      axes.sort((a, b) => a.vec[2] - b.vec[2]);
-
-      for (const ax of axes) {
-        const line = svg.querySelector(`[data-axis-line="${ax.id}"]`) as SVGLineElement | null;
-        const text = svg.querySelector(`[data-axis-label="${ax.id}"]`) as SVGTextElement | null;
-        const [rx, ry] = ax.vec;
-        const ex = cx + rx * len;
-        const ey = cy - ry * len;
-        const lx = cx + rx * (len + 8);
-        const ly = cy - ry * (len + 8) + 3;
-        if (line) {
-          line.setAttribute("x2", ex.toFixed(1));
-          line.setAttribute("y2", ey.toFixed(1));
-          svg.appendChild(line);
-        }
-        if (text) {
-          text.setAttribute("x", lx.toFixed(1));
-          text.setAttribute("y", ly.toFixed(1));
-          svg.appendChild(text);
-        }
+      const size = 92;
+      const dpr = Math.min(2, typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1);
+      const targetPx = Math.round(size * dpr);
+      if (canvas.width !== targetPx || canvas.height !== targetPx) {
+        canvas.width = targetPx;
+        canvas.height = targetPx;
       }
-      const originDot = svg.querySelector('[data-axis-origin="1"]');
-      if (originDot) svg.appendChild(originDot);
+
+      ctx.save();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, size, size);
+
+      const v = view && view.length >= 8 ? view : [0, 0, 0, 0, 0, 0, 0, 1];
+      const axes = projectOrientationAxes([
+        Number(v[4] ?? 0),
+        Number(v[5] ?? 0),
+        Number(v[6] ?? 0),
+        Number(v[7] ?? 1),
+      ]);
+
+      const cx = size * 0.5;
+      const cy = size * 0.5;
+      const len = 30;
+      const lightBg = isLightBg(bgColorRef.current);
+      const labelHalo = lightBg ? "rgba(255, 255, 255, 0.9)" : "rgba(8, 6, 5, 0.88)";
+
+      const drawOriginSphere = () => {
+        const grad = ctx.createRadialGradient(cx - 1.2, cy - 1.2, 0.5, cx, cy, 4.2);
+        if (lightBg) {
+          grad.addColorStop(0, "#ffffff");
+          grad.addColorStop(0.55, "#94a3b8");
+          grad.addColorStop(1, "#334155");
+        } else {
+          grad.addColorStop(0, "#f8fafc");
+          grad.addColorStop(0.55, "#94a3b8");
+          grad.addColorStop(1, "#1e293b");
+        }
+        ctx.beginPath();
+        ctx.arc(cx, cy, 3.8, 0, Math.PI * 2);
+        ctx.fillStyle = grad;
+        ctx.fill();
+      };
+
+      const drawAxis = (ax: { id: "x" | "y" | "z"; vec: [number, number, number] }) => {
+        const [rx, ry, rz] = ax.vec;
+        const pal = AXIS_PALETTE[ax.id];
+        const depth = (rz + 1) * 0.5; // 0 = away, 1 = toward camera
+        const proj2d = Math.hypot(rx, ry);
+        const color = lerpRgb(pal.back, pal.front, depth);
+        const alpha = 0.58 + depth * 0.42;
+
+        const tipX = cx + rx * len;
+        const tipY = cy - ry * len;
+        const headLen = 8.8 * Math.min(1, proj2d + 0.22);
+        const headHalfW = 3.5;
+
+        ctx.save();
+        ctx.globalAlpha = alpha;
+
+        if (proj2d > 0.14) {
+          const ux = rx / proj2d;
+          const uy = -ry / proj2d; // canvas +Y is down
+          const shaftEndLen = Math.max(0, proj2d * len - headLen * 0.72);
+          const baseX = cx + ux * shaftEndLen;
+          const baseY = cy + uy * shaftEndLen;
+
+          // Tapered shaft
+          ctx.beginPath();
+          ctx.moveTo(cx, cy);
+          ctx.lineTo(baseX, baseY);
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 2.1 + depth * 1.05;
+          ctx.lineCap = "round";
+          ctx.stroke();
+
+          // 3D-projected conical arrowhead
+          const px = -uy;
+          const py = ux;
+          ctx.beginPath();
+          ctx.moveTo(tipX, tipY);
+          ctx.lineTo(baseX + px * headHalfW, baseY + py * headHalfW);
+          ctx.lineTo(baseX - px * headHalfW, baseY - py * headHalfW);
+          ctx.closePath();
+          ctx.fillStyle = color;
+          ctx.fill();
+        } else {
+          // Axis aligned nearly along camera Z: draw foreshortened circular tip
+          const rDot = rz >= 0 ? 3.4 : 2.3;
+          ctx.beginPath();
+          ctx.arc(tipX, tipY, rDot, 0, Math.PI * 2);
+          ctx.fillStyle = color;
+          ctx.fill();
+        }
+
+        // Clean VMD-style lowercase label just past the tip
+        let lx = cx + rx * (len + 10.5);
+        let ly = cy - ry * (len + 10.5);
+        if (proj2d < 0.2) {
+          lx = cx + (rz >= 0 ? 8.5 : -8.5);
+          ly = cy + 9.5;
+        }
+        ctx.font = "700 11px Consolas, ui-monospace, monospace";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.lineWidth = 2.6;
+        ctx.lineJoin = "round";
+        ctx.strokeStyle = labelHalo;
+        ctx.strokeText(ax.id, lx, ly);
+        ctx.fillStyle = lightBg ? color : pal.label;
+        ctx.fillText(ax.id, lx, ly);
+        ctx.restore();
+      };
+
+      // Painter's algorithm: back axes -> center sphere -> front axes
+      let drewOrigin = false;
+      for (const ax of axes) {
+        if (!drewOrigin && ax.vec[2] >= 0) {
+          drawOriginSphere();
+          drewOrigin = true;
+        }
+        drawAxis(ax);
+      }
+      if (!drewOrigin) {
+        drawOriginSphere();
+      }
+      ctx.restore();
+    };
+
+    const stopSpin = () => {
+      spinActiveRef.current = false;
+      if (spinRafRef.current !== null) {
+        cancelAnimationFrame(spinRafRef.current);
+        spinRafRef.current = null;
+      }
+    };
+
+    const clearFlickTracking = () => {
+      flickTrackingRef.current = false;
+      flickSamplesRef.current = [];
+      flickCleanupRef.current?.();
+      flickCleanupRef.current = null;
     };
 
     const stopRock = () => {
@@ -352,10 +511,40 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
     };
 
     const cancelCameraAnim = () => {
+      stopSpin();
       if (animRafRef.current !== null) {
         cancelAnimationFrame(animRafRef.current);
         animRafRef.current = null;
       }
+    };
+
+    const startSpin = (axis: [number, number, number], speedRadPerSec: number) => {
+      stopSpin();
+      stopRock();
+      cancelCameraAnim();
+      if (!viewerRef.current) return;
+      spinActiveRef.current = true;
+      let lastTs = performance.now();
+      const tick = (now: number) => {
+        if (!spinActiveRef.current || !viewerRef.current) {
+          spinRafRef.current = null;
+          return;
+        }
+        const dt = Math.min(0.05, Math.max(0, (now - lastTs) / 1000));
+        lastTs = now;
+        if (dt > 0) {
+          try {
+            const cur = readNormalizedView(viewerRef.current);
+            const next = stepSpinView(cur, axis, speedRadPerSec, dt);
+            viewerRef.current.setView(next);
+          } catch {
+            stopSpin();
+            return;
+          }
+        }
+        spinRafRef.current = requestAnimationFrame(tick);
+      };
+      spinRafRef.current = requestAnimationFrame(tick);
     };
 
     const readNormalizedView = (viewer: any): View8 => {
@@ -572,8 +761,32 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
       });
     };
 
+    // Re-clamp with the menu's real rendered size so it never spills past the window edges.
+    useLayoutEffect(() => {
+      const el = menuRef.current;
+      if (!ctxMenu || !el) return;
+      const rect = el.getBoundingClientRect();
+      const next = clampMenuPosition(
+        ctxMenu.x,
+        ctxMenu.y,
+        rect.width,
+        rect.height,
+        window.innerWidth,
+        window.innerHeight
+      );
+      if (next.x !== ctxMenu.x || next.y !== ctxMenu.y) setCtxMenu(next);
+    }, [ctxMenu]);
+
+    // The menu is portaled to <body>, so hiding the Workbench page no longer hides it: close it.
+    useEffect(() => {
+      if (!isActive) setCtxMenu(null);
+    }, [isActive]);
+
     useEffect(() => {
       if (!ctxMenu) return;
+      const onBlur = () => setCtxMenu(null);
+      window.addEventListener("blur", onBlur);
+      const offBlur = () => window.removeEventListener("blur", onBlur);
       const onDown = (ev: MouseEvent) => {
         if (menuRef.current && menuRef.current.contains(ev.target as Node)) return;
         setCtxMenu(null);
@@ -589,24 +802,62 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         window.removeEventListener("mousedown", onDown, true);
         window.removeEventListener("keydown", onKey);
         window.removeEventListener("resize", onResize);
+        offBlur();
       };
     }, [ctxMenu]);
 
     useEffect(() => {
-      if (!containerRef.current) return;
+      const containerEl = containerRef.current;
+      if (!containerEl) return;
       try {
         ($3Dmol as any).setSyncSurface?.(true);
       } catch {
         // ignore if unavailable
       }
-      const viewer = $3Dmol.createViewer(containerRef.current, {
+      const viewer = $3Dmol.createViewer(containerEl, {
         backgroundColor: bgColor || "#000000",
         antialias: true,
       });
+      // Standard wheel zoom: scroll up/forward (deltaY < 0) zooms IN, scroll down/back (deltaY > 0)
+      // zooms OUT. Capture before 3Dmol's legacy wheelDelta handler (which is inverted and has a
+      // division singularity at wheelDelta = -600).
+      const handleWheel = (ev: WheelEvent) => {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        cancelCameraAnim();
+        const v = viewerRef.current;
+        if (!v || ev.deltaY === 0) return;
+        const factor = computeWheelZoomFactor(ev.deltaY, ev.deltaMode);
+        if (factor !== 1 && typeof v.zoom === "function") {
+          v.zoom(factor);
+          updateGizmoFromView(v.getView?.());
+        }
+      };
+      containerEl.addEventListener("wheel", handleWheel, { passive: false, capture: true });
       applyDepthFog(viewer, bgColor || "#000000");
       try {
         viewer.setViewChangeCallback?.((view: number[]) => {
           updateGizmoFromView(view);
+          if (flickTrackingRef.current && Array.isArray(view) && view.length >= 8) {
+            const now = performance.now();
+            const samples = flickSamplesRef.current;
+            samples.push({
+              t: now,
+              q: [
+                Number(view[4] ?? 0),
+                Number(view[5] ?? 0),
+                Number(view[6] ?? 0),
+                Number(view[7] ?? 1),
+              ],
+            });
+            const cutoff = now - 220;
+            while (samples.length > 2 && samples[0].t < cutoff) {
+              samples.shift();
+            }
+            if (samples.length > 24) {
+              samples.splice(0, samples.length - 24);
+            }
+          }
         });
       } catch {
         // ignore if unsupported
@@ -625,29 +876,78 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
       updateGizmoFromView(viewer.getView?.());
 
       let resizeRaf: number | null = null;
-      const ro = new ResizeObserver(() => {
+      const triggerViewerResize = () => {
+        try {
+          viewer.resize();
+          viewer.render();
+          updateGizmoFromView(viewer.getView?.());
+        } catch {
+          // ignore if unmounting
+        }
+      };
+      // Single coalescing scheduler shared by the ResizeObserver and the post-drag flush, so a
+      // drag end that also fires the observer still resizes the WebGL framebuffer only once.
+      const scheduleResize = () => {
+        pendingResizeRef.current = false;
         if (resizeRaf !== null) return;
         resizeRaf = requestAnimationFrame(() => {
           resizeRaf = null;
-          try {
-            viewer.resize();
-            viewer.render();
-            updateGizmoFromView(viewer.getView?.());
-          } catch {
-            // ignore if unmounting
-          }
+          triggerViewerResize();
         });
+      };
+      scheduleResizeRef.current = scheduleResize;
+      const ro = new ResizeObserver(() => {
+        if (suspendResizeRef.current) {
+          // Defer WebGL framebuffer resize completely until the layout drag finishes.
+          pendingResizeRef.current = true;
+          return;
+        }
+        scheduleResize();
       });
-      ro.observe(containerRef.current);
+      ro.observe(containerEl);
 
       return () => {
+        containerEl.removeEventListener("wheel", handleWheel, { capture: true });
+        stopSpin();
+        clearFlickTracking();
         stopRock();
         cancelCameraAnim();
         if (resizeRaf !== null) cancelAnimationFrame(resizeRaf);
+        resizeRaf = null;
+        scheduleResizeRef.current = null;
+        pendingResizeRef.current = false;
         ro.disconnect();
         glModelsRef.current.clear();
         viewerRef.current = null;
       };
+    }, []);
+
+    // When a layout drag ends, flush a pending resize through the shared scheduler (coalesced with
+    // any ResizeObserver callback in the same frame). Drags that never changed the canvas size
+    // (e.g. moving the floating console) cause no resize at all.
+    useEffect(() => {
+      if (suspendResize || !pendingResizeRef.current) return;
+      scheduleResizeRef.current?.();
+    }, [suspendResize]);
+
+    // Inertial spin must never keep the GPU busy in the background: stop it when the Workbench
+    // page is deactivated, the scene becomes empty, the window is hidden, or inertia is disabled.
+    useEffect(() => {
+      if (!isActive || objects.length === 0 || !spinInertia) {
+        stopSpin();
+        clearFlickTracking();
+      }
+    }, [isActive, objects.length, spinInertia]);
+
+    useEffect(() => {
+      const onVisibility = () => {
+        if (document.hidden) {
+          stopSpin();
+          clearFlickTracking();
+        }
+      };
+      document.addEventListener("visibilitychange", onVisibility);
+      return () => document.removeEventListener("visibilitychange", onVisibility);
     }, []);
 
     useEffect(() => {
@@ -657,6 +957,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
       if (glModelsRef.current.size > 0) {
         viewerRef.current.render();
       }
+      updateGizmoFromView(viewerRef.current.getView?.());
     }, [bgColor]);
 
     useEffect(() => {
@@ -680,9 +981,26 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
       }
     }, [outlineMode]);
 
+    // Keep the previous selections object while (sele) stays empty (render-inert) so the full
+    // restyle / surface rebuild below does not re-run for changes that draw nothing.
+    const seleReferencedByLayers = objects.some((o) =>
+      o.layers.some((l) => l.visible && selectionTextReferencesSele(l.selection))
+    );
+    const renderSelectionsRef = useRef(selections);
+    if (!selectionsRenderEquivalent(renderSelectionsRef.current, selections, seleReferencedByLayers)) {
+      renderSelectionsRef.current = selections;
+    }
+    const renderSelections = renderSelectionsRef.current;
+
+    // (sele) dot tone depends only on light vs. dark background, so the full restyle re-runs on a
+    // light/dark flip, not on every background color change.
+    const seleOnLightBg = isLightBg(bgColor);
+
     useEffect(() => {
       const viewer = viewerRef.current;
       if (!viewer) return;
+      const selections = renderSelections;
+      const seleDotColor = seleDotColorFor(seleOnLightBg);
 
       const gen = ++renderGenRef.current;
       const wasEmptyScene = glModelsRef.current.size === 0;
@@ -737,8 +1055,11 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
           glModel.setClickable({}, clickable, (atom: any) => {
             if (!atom) return;
             const modeNow = callbacksRef.current.mouseMode;
+            atomHitRef.current = true;
             if (modeNow === "pick") {
               callbacksRef.current.onPickAtom({
+                sessionId: obj.session.session_id,
+                icode: String(atom.icode ?? "").trim(),
                 atom: String(atom.atom || ""),
                 resn: String(atom.resn || ""),
                 resi: Number(atom.resi || 0),
@@ -771,6 +1092,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
             seleObj.residues.length > 0 &&
             obj.session.session_id === activeSessionId
         );
+        const showSeleDotsOnObj = Boolean(hasActiveSeleOnObj && !isRenderInertSele(seleObj));
 
         const visibleSurfaceLayers = obj.layers.filter((l) => l.visible && l.method === "surface");
         // Render-time only: chains drawn by a visible chain copy (e.g. `5FJV_chain_A`) are skipped
@@ -834,10 +1156,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
               obj.session.counts.atoms > 25000
                 ? $3Dmol.SurfaceType.VDW
                 : $3Dmol.SurfaceType.SES;
-            const effOpacity = hasActiveSeleOnObj
-              ? Math.min(layer.opacity, 0.78)
-              : layer.opacity;
-            const surfStyle = { opacity: effOpacity, ...colProps };
+            const surfStyle = { opacity: layer.opacity, ...colProps };
             viewer.addSurface(
               surfType,
               surfStyle,
@@ -900,28 +1219,38 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
           }
         }
 
-        // Overlay active selection highlight on active object
-        if (hasActiveSeleOnObj && seleObj) {
-          const seleSpec = residuesToSpec(seleObj.residues);
+        // PyMOL-style subtle magenta pinpoint dots on selected heavy atoms so cartoon/ribbon
+        // representations remain unobstructed (never draw thick pink sticks or big spheres).
+        const applySelectionDots = (spec: Record<string, any>, color: string) => {
+          if (drawnReps.has("sphere")) {
+            glModel.setStyle(
+              { and: [spec, { not: { elem: "H" } }] },
+              { cross: { radius: 0.34, color, linewidth: 1.5 } },
+              true
+            );
+            return;
+          }
           glModel.setStyle(
-            seleSpec,
-            {
-              stick: { radius: 0.26, color: "#f472b6" },
-              sphere: { scale: 0.42, color: "#f472b6" },
-            },
+            { and: [spec, { not: { elem: "H" } }, { not: { atom: "CA" } }] },
+            { sphere: { radius: SELE_DOT_RADIUS, color } },
             true
           );
+          glModel.setStyle(
+            { and: [spec, { atom: "CA" }] },
+            { sphere: { radius: SELE_CA_DOT_RADIUS, color } },
+            true
+          );
+        };
+
+        if (showSeleDotsOnObj && seleObj) {
+          applySelectionDots(residuesToSpec(seleObj.residues), seleDotColor);
         }
 
         // Other visible named selections
         for (const ns of Object.values(selections)) {
           if (ns.name === "sele" || !ns.visible || ns.residues.length === 0) continue;
           if (obj.session.session_id === activeSessionId) {
-            glModel.setStyle(
-              residuesToSpec(ns.residues),
-              { stick: { radius: 0.22, color: "#e879f9" } },
-              true
-            );
+            applySelectionDots(residuesToSpec(ns.residues), SELE_NAMED_DOT_COLOR);
           }
         }
 
@@ -1060,7 +1389,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
       }
       viewer.render();
       updateGizmoFromView(viewer.getView?.());
-    }, [objects, activeSessionId, selections, mouseMode, measurements, activePreset]);
+    }, [objects, activeSessionId, renderSelections, mouseMode, measurements, activePreset, seleOnLightBg]);
 
     useImperativeHandle(ref, () => ({
       zoomTo(spec?: Record<string, any>, sessionId?: string) {
@@ -1188,6 +1517,16 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
           // ignore
         }
       },
+      getGpuInfo(): GpuDiagnosticInfo | null {
+        const viewer = viewerRef.current as any;
+        if (!viewer) return null;
+        let gl = findViewerGlContext(viewer);
+        if (!gl && containerRef.current) {
+          // Last resort: the canvas 3Dmol mounted inside our container.
+          gl = findViewerGlContext({ getCanvas: () => containerRef.current?.querySelector("canvas") });
+        }
+        return readGpuInfo(gl);
+      },
       resolveSelection(expr: string, sessionId?: string): ResidueKey[] {
         const targetId = sessionId || activeSessionId;
         const entry = glModelsRef.current.get(targetId);
@@ -1267,13 +1606,84 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
     return (
       <div
         data-testid="workbench-canvas"
-        onMouseDownCapture={(e) => {
+        onPointerDownCapture={(e) => {
+          // Portaled context-menu events also arrive here (React tree); ignore them.
+          if (menuRef.current?.contains(e.target as Node)) return;
+          stopSpin();
           cancelCameraAnim();
+          clearFlickTracking();
+          if (
+            e.button === 0 &&
+            spinInertiaRef.current &&
+            !e.ctrlKey &&
+            !e.shiftKey &&
+            !e.altKey &&
+            !e.metaKey &&
+            containerRef.current?.contains(e.target as Node) &&
+            viewerRef.current
+          ) {
+            const cur = readNormalizedView(viewerRef.current);
+            flickTrackingRef.current = true;
+            flickSamplesRef.current = [
+              { t: performance.now(), q: [cur[4], cur[5], cur[6], cur[7]] },
+            ];
+            const finishFlick = (allowSpin: boolean) => {
+              const trackedSamples = flickSamplesRef.current.slice();
+              window.removeEventListener("pointerup", onUp, true);
+              window.removeEventListener("pointercancel", onCancel, true);
+              flickCleanupRef.current = null;
+              flickTrackingRef.current = false;
+              flickSamplesRef.current = [];
+              if (
+                !allowSpin ||
+                !spinInertiaRef.current ||
+                objectsRef.current.length === 0 ||
+                (typeof document !== "undefined" && document.hidden)
+              ) {
+                return;
+              }
+              const spin = computeFlickSpinVelocity(trackedSamples, performance.now());
+              if (spin) {
+                startSpin(spin.axis, spin.speedRadPerSec);
+              }
+            };
+            const onUp = () => finishFlick(true);
+            const onCancel = () => finishFlick(false);
+            flickCleanupRef.current = () => {
+              window.removeEventListener("pointerup", onUp, true);
+              window.removeEventListener("pointercancel", onCancel, true);
+            };
+            window.addEventListener("pointerup", onUp, true);
+            window.addEventListener("pointercancel", onCancel, true);
+          }
+        }}
+        onMouseDownCapture={(e) => {
+          if (menuRef.current?.contains(e.target as Node)) return;
+          cancelCameraAnim();
+          if (e.button === 0) {
+            leftDownPosRef.current = { x: e.clientX, y: e.clientY };
+            atomHitRef.current = false;
+          }
           if (e.button === 2) {
             rightDownPosRef.current = { x: e.clientX, y: e.clientY };
           } else if (ctxMenu && menuRef.current && !menuRef.current.contains(e.target as Node)) {
             setCtxMenu(null);
           }
+        }}
+        onMouseUp={(e) => {
+          if (e.button !== 0) return;
+          const down = leftDownPosRef.current;
+          leftDownPosRef.current = null;
+          if (!down || callbacksRef.current.mouseMode !== "pick") return;
+          if (!containerRef.current?.contains(e.target as Node)) return;
+          if (Math.hypot(e.clientX - down.x, e.clientY - down.y) >= 4) return; // drag, not a click
+          // A Ctrl/Cmd click that misses keeps the (sele) being built (guard against slips).
+          const keepSele = e.ctrlKey || e.metaKey;
+          // 3Dmol resolves the atom hit in its own mouseup handler; check after it has run.
+          window.setTimeout(() => {
+            if (!atomHitRef.current && !keepSele) callbacksRef.current.onPickEmpty?.();
+            atomHitRef.current = false;
+          }, 0);
         }}
         onWheelCapture={() => cancelCameraAnim()}
         onTouchStartCapture={() => cancelCameraAnim()}
@@ -1284,11 +1694,9 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
           rightDownPosRef.current = null;
           const dist = down ? Math.hypot(e.clientX - down.x, e.clientY - down.y) : 0;
           if (dist >= 5) return;
-          const menuW = 212;
-          const menuH = 296;
-          const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
-          const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
-          setCtxMenu({ x, y });
+          // Menu is portaled to <body> (an ancestor uses CSS `contain`, which would turn
+          // position:fixed into container-relative), so raw clientX/Y land exactly at the cursor.
+          setCtxMenu(clampMenuPosition(e.clientX, e.clientY, 212, 296, window.innerWidth, window.innerHeight));
         }}
         onDragOver={(e) => {
           e.preventDefault();
@@ -1315,78 +1723,15 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         {showAxes && (
           <div
             data-testid="axis-gizmo"
-            title="World Orientation Triad (X=Red, Y=Green, Z=Blue)"
-            className="pointer-events-none absolute bottom-2.5 left-2.5 z-10 select-none rounded border border-white/10 bg-black/45 p-0.5 backdrop-blur-[1px]"
+            title="3D Orientation Axes (x=Red, y=Green, z=Blue)"
+            className="pointer-events-none absolute bottom-2.5 left-2.5 z-10 select-none rounded-md border border-[#4a3b31]/70 bg-[#120e0c]/55 p-0.5 shadow-md backdrop-blur-[1px]"
           >
-            <svg ref={axisSvgRef} width="72" height="72" viewBox="0 0 72 72">
-              <line
-                data-axis-line="X"
-                x1="36"
-                y1="36"
-                x2="60"
-                y2="36"
-                stroke="#ff3b30"
-                strokeWidth="2.2"
-                strokeLinecap="round"
-              />
-              <text
-                data-axis-label="X"
-                x="68"
-                y="39"
-                textAnchor="middle"
-                fill="#ff3b30"
-                fontSize="10"
-                fontFamily="Consolas, monospace"
-                fontWeight="700"
-              >
-                X
-              </text>
-              <line
-                data-axis-line="Y"
-                x1="36"
-                y1="36"
-                x2="36"
-                y2="12"
-                stroke="#26e626"
-                strokeWidth="2.2"
-                strokeLinecap="round"
-              />
-              <text
-                data-axis-label="Y"
-                x="36"
-                y="7"
-                textAnchor="middle"
-                fill="#26e626"
-                fontSize="10"
-                fontFamily="Consolas, monospace"
-                fontWeight="700"
-              >
-                Y
-              </text>
-              <line
-                data-axis-line="Z"
-                x1="36"
-                y1="36"
-                x2="36"
-                y2="36"
-                stroke="#3b82f6"
-                strokeWidth="2.2"
-                strokeLinecap="round"
-              />
-              <text
-                data-axis-label="Z"
-                x="36"
-                y="39"
-                textAnchor="middle"
-                fill="#3b82f6"
-                fontSize="10"
-                fontFamily="Consolas, monospace"
-                fontWeight="700"
-              >
-                Z
-              </text>
-              <circle data-axis-origin="1" cx="36" cy="36" r="2.4" fill="#e2e8f0" />
-            </svg>
+            <canvas
+              ref={axisCanvasRef}
+              width={92}
+              height={92}
+              style={{ width: 92, height: 92, display: "block" }}
+            />
           </div>
         )}
         {objects.length === 0 && (
@@ -1413,12 +1758,22 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
             </div>
           </div>
         )}
-        {ctxMenu && (
+        {ctxMenu &&
+          typeof document !== "undefined" &&
+          createPortal(
           <div
             ref={menuRef}
             data-testid="viewport-context-menu"
             style={{ left: ctxMenu.x, top: ctxMenu.y }}
-            onContextMenu={(e) => e.preventDefault()}
+            // React bubbles portal events to the canvas wrapper; keep them inside the menu so a
+            // right-click on the menu does not reopen it and clicks never reach viewport handlers.
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onMouseUp={(e) => e.stopPropagation()}
+            onDragOver={(e) => e.stopPropagation()}
+            onDrop={(e) => e.stopPropagation()}
             className="fixed z-50 min-w-[208px] select-none border border-[#4a3b31] bg-[#201a16] py-1 text-[11px] text-[#f2eae4] shadow-2xl"
           >
             <button
@@ -1541,7 +1896,8 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
             >
               <span>Reinitialize</span>
             </button>
-          </div>
+          </div>,
+          document.body
         )}
       </div>
     );

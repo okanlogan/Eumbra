@@ -1,4 +1,4 @@
-import { Crosshair, MousePointer2, Rotate3d, Ruler } from "lucide-react";
+import { Crosshair, MousePointer2, Rotate3d, RotateCw, Ruler } from "lucide-react";
 import type { EditorCounts, MouseMode } from "../../types/api";
 
 interface StatusBarProps {
@@ -8,6 +8,9 @@ interface StatusBarProps {
   onToggleSeq: () => void;
   showConsole: boolean;
   onToggleConsole: () => void;
+  /** VMD-style flick-to-spin inertia (synced with `spin_inertia` console command). */
+  spinInertia?: boolean;
+  onToggleSpinInertia?: () => void;
   counts: EditorCounts | null;
   selectedCount: number;
   measureCount: number;
@@ -21,6 +24,8 @@ export default function StatusBar({
   onToggleSeq,
   showConsole,
   onToggleConsole,
+  spinInertia = false,
+  onToggleSpinInertia,
   counts,
   selectedCount,
   measureCount,
@@ -79,6 +84,21 @@ export default function StatusBar({
           <Ruler className="h-3 w-3" />
           Measure Distance
         </button>
+        {onToggleSpinInertia && (
+          <button
+            type="button"
+            data-testid="spin-inertia-toggle"
+            aria-pressed={spinInertia}
+            onClick={onToggleSpinInertia}
+            className={modeCls(spinInertia)}
+            title={`Flick Spin (VMD-style inertia after a fast left-drag release): ${
+              spinInertia ? "ON" : "OFF"
+            } — same as console \`spin_inertia toggle\``}
+          >
+            <RotateCw className="h-3 w-3" />
+            Flick Spin
+          </button>
+        )}
         {measureCount > 0 && (
           <button
             type="button"
