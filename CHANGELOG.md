@@ -5,6 +5,25 @@ All notable changes to **Eumbra** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.6] - 2026-12-14
+
+### Added
+- **Native translucent OS pop-out console (`eumbra.py`, `ConsolePopoutPage.tsx`, `lib/consoleSync.ts`):** Replaced the in-window floating console panel with a dedicated secondary `pywebview` window (`Eumbra — Console`, `/?popout=console`) featuring translucent styling, a `📌` **Always on Top** toggle (`set_console_on_top`), persisted `(x, y, width, height, on_top)` geometry in `config.json`, automatic redocking on window close, clean child-window teardown when the main Workbench closes, and bidirectional state/command/log sync over `BroadcastChannel("eumbra-console-sync")`.
+- **Universal 12-format batch converter (`core/converter.py`, `core/chemformats.py`, `ConverterPage.tsx`):** Full conversion across macromolecular (`.pdb`, `.cif`, `.mmcif`, `.bcif`, PDBML `.xml`), small-molecule/docking (`.mol2`, `.sdf`, `.mol`, `.pdbqt`), and electrostatics/MD (`.pqr`, `.gro`, `.xyz`) formats (plus `.gz` inputs), re-parsing and validating atom counts, coordinates, elements, and partial charges before writing output files.
+- **Experimental B-Factor (Thermal) mode & `Ligand` preset (`WorkbenchPage.tsx`):** Added experimental crystallographic **B-Factor (Thermal)** coloring alongside AlphaFold pLDDT mode, plus a one-click **`Ligand`** preset rendering semi-transparent protein cartoons, vibrant ball-and-stick non-water HETATM ligands, and element-colored binding-pocket sticks within `4.5 Å`.
+- **Console `pwd`, `ligand`/`organic` selectors, and selection-scoped `save` (`lib/commands.ts`, `lib/autocomplete.ts`, `api/editor.py`):** Added `pwd` (`/api/cwd`), `ligand` and `organic` non-water HETATM selection keywords, and full `save <filepath> [, <selection_or_object>]` parsing that exports only the targeted selection/object in the format inferred from the file extension (with explicit supported-format errors for unsupported extensions).
+
+### Changed
+- **Redesigned Structural Benchmark UI (`BatchAnalysisPage.tsx`, `api/batch.py`, `core/analyzer.py`, `core/jobs.py`):** Overhauled the batch workflow with dataset preview before execution, selectable metric toggles, nested archive discovery, job cancellation, USalign-free RMSD/lDDT/SASA fallback, and refreshed KPI summary cards.
+- **Zero-dependency built-in RMSD & SASA engines (`engines/rmsd.py`, `engines/sasa.py`, `ToolManagerPage.tsx`):** Standardized batch and workbench calculations on Eumbra's built-in float64 Kabsch RMSD and Shrake–Rupley SASA engines and removed local PyMOL/VMD engine override settings.
+- **Exponentially damped Flick Spin (`lib/cameraMath.ts`, `WorkbenchViewer.tsx`):** Initial angular velocity now scales proportionally with pointer flick speed (up to a safe cap) and smoothly decelerates to rest over ~2–4 s via frame-rate-independent exponential friction (`computeFlickSpinVelocity`, `stepDampedSpin`).
+- **`SEQ: Chains` plain-click toggle (`SequenceStrip.tsx`, `lib/chainSelection.ts`):** Clicking an already-selected chain chip in `SEQ: Chains` now toggles that chain off in `(sele)` without requiring `Ctrl`/`Cmd`, matching `SEQ: Residues`.
+
+### Fixed
+- **Windows WebView2 pop-out & UI-thread deadlock fixes (`eumbra.py`):** Eliminated main-thread blocking and child-window lifecycle deadlocks when opening, pinning, resizing, or closing native pop-out windows on Windows.
+- **Duplicate chain-ID deduplication (`core/editor.py`, `lib/chainSelection.ts`):** Merged split polymer and HETATM/solvent chain blocks (`st.merge_chain_parts()`) and deduplicated chain summaries in first-seen order so structures like `6PYU` (`A, B, A, B`) report unique chains (`A, B`) across `ObjectsPanel` and `SEQ: Chains`.
+- **`save` command comma/extension bug (`lib/commands.ts`, `api/editor.py`):** Fixed `save <path>, <sele>` treating the comma and selection name as part of the literal filename and writing full-structure PDB text into non-PDB filenames.
+
 ## [0.3.5] - 2026-12-09
 
 ### Added
