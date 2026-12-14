@@ -92,6 +92,7 @@ _PDBML_OPTIONAL_FIELDS = (
     "Cartn_z",
     "occupancy",
     "B_iso_or_equiv",
+    "pdbx_formal_charge",
     "pdbx_PDB_model_num",
 )
 
@@ -932,6 +933,7 @@ def parse_pdbml_bytes(raw_bytes: bytes, filename: str = "structure.xml") -> gemm
                     rec.setdefault("pdbx_PDB_ins_code", "?")
                     rec.setdefault("occupancy", "1.00")
                     rec.setdefault("B_iso_or_equiv", "0.00")
+                    rec.setdefault("pdbx_formal_charge", "?")
                     rec.setdefault("pdbx_PDB_model_num", "1")
 
                     for k in cols:

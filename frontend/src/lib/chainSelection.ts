@@ -1,52 +1,69 @@
 /**
- * Pure helpers for the SEQ strip's PyMOL-style "Chains" mode (chain identifier tokens).
+ * Pure helpers for the SEQ strip's PyMOL-style "Chains" mode (chain identifier tokens)
+ * and chain-ID deduplication.
  */
 import type { EditorChain, ResidueKey, SequenceMode } from "../types/api";
 
 export interface ChainClickMods {
-  ctrl?: boolean; // Ctrl or Cmd: toggle one chain in/out of the selection
-  shift?: boolean; // Shift: select the range from the anchor chain to the clicked chain
+  ctrl?: boolean; // Ctrl or Cmd: same toggle behavior as plain click (kept for Shift+Ctrl consistency)
+  shift?: boolean; // Shift: select/add the range from the anchor chain to the clicked chain
 }
 
 /**
- * Next chain-ID selection after clicking a chain token.
- * - plain click: just that chain
- * - Ctrl/Cmd+click: toggle that chain, keep the others
- * - Shift+click: every chain between the anchor and the clicked one (display order), added to the
- *   current selection when Ctrl/Cmd is also held
+ * Deduplicate `EditorChain[]` by chain ID (`name`), preserving first-seen order and merging
+ * residue lists from split blocks (e.g. polymer + HETATM/solvent blocks sharing `A, B, A, B`).
+ */
+export function deduplicateChains(chains: ReadonlyArray<EditorChain>): EditorChain[] {
+  if (chains.length <= 1) return [...chains];
+  const byName = new Map<string, EditorChain>();
+  for (const ch of chains) {
+    const existing = byName.get(ch.name);
+    if (!existing) {
+      byName.set(ch.name, { name: ch.name, residues: [...ch.residues] });
+    } else if (ch.residues.length > 0) {
+      existing.residues.push(...ch.residues);
+    }
+  }
+  return Array.from(byName.values());
+}
+
+/**
+ * Next chain-ID selection after clicking a chain token (Ctrl-free toggle by default, matching
+ * `SEQ: Residues` and 3D `Pick Atom`):
+ * - plain click (or Ctrl/Cmd+click): toggle `clicked` in/out of `current`, preserving other selected chains
+ * - Shift+click: add every chain between `anchor` and `clicked` (display order) into the selection
  */
 export function nextChainSelection(
   current: string[],
   clicked: string,
   order: string[],
-  mods: ChainClickMods,
-  anchor: string | null
+  mods: ChainClickMods = {},
+  anchor: string | null = null
 ): { selection: string[]; anchor: string } {
+  const uniqueOrder = Array.from(new Set(order));
   const sortByOrder = (ids: Iterable<string>) => {
     const set = new Set(ids);
-    return order.filter((c) => set.has(c));
+    return uniqueOrder.filter((c) => set.has(c));
   };
-  if (mods.shift && anchor && order.includes(anchor) && order.includes(clicked)) {
-    const a = order.indexOf(anchor);
-    const b = order.indexOf(clicked);
-    const range = order.slice(Math.min(a, b), Math.max(a, b) + 1);
-    return { selection: sortByOrder(mods.ctrl ? [...current, ...range] : range), anchor };
+  if (mods.shift && anchor && uniqueOrder.includes(anchor) && uniqueOrder.includes(clicked)) {
+    const a = uniqueOrder.indexOf(anchor);
+    const b = uniqueOrder.indexOf(clicked);
+    const range = uniqueOrder.slice(Math.min(a, b), Math.max(a, b) + 1);
+    return { selection: sortByOrder([...current, ...range]), anchor };
   }
-  if (mods.ctrl) {
-    const has = current.includes(clicked);
-    return {
-      selection: sortByOrder(has ? current.filter((c) => c !== clicked) : [...current, clicked]),
-      anchor: clicked,
-    };
-  }
-  return { selection: [clicked], anchor: clicked };
+  const has = current.includes(clicked);
+  return {
+    selection: sortByOrder(has ? current.filter((c) => c !== clicked) : [...current, clicked]),
+    anchor: clicked,
+  };
 }
 
 /** Every residue key of the given chains (what "select whole chain" puts into `sele`). */
-export function chainResidueKeys(chains: EditorChain[], ids: string[]): ResidueKey[] {
+export function chainResidueKeys(chains: ReadonlyArray<EditorChain>, ids: string[]): ResidueKey[] {
+  const deduped = deduplicateChains(chains);
   const want = new Set(ids);
   const out: ResidueKey[] = [];
-  for (const ch of chains) {
+  for (const ch of deduped) {
     if (!want.has(ch.name)) continue;
     for (const r of ch.residues) out.push({ chain: ch.name, seq: r.seq, icode: r.icode });
   }
@@ -54,10 +71,18 @@ export function chainResidueKeys(chains: EditorChain[], ids: string[]): ResidueK
 }
 
 /** Chains whose residues are ALL in the selection (highlighted tokens in Chains mode). */
-export function fullySelectedChains(chains: EditorChain[], selected: ResidueKey[]): string[] {
+export function fullySelectedChains(
+  chains: ReadonlyArray<EditorChain>,
+  selected: ReadonlyArray<ResidueKey>
+): string[] {
+  const deduped = deduplicateChains(chains);
   const keys = new Set(selected.map((r) => `${r.chain}:${r.seq}:${r.icode || ""}`));
-  return chains
-    .filter((ch) => ch.residues.length > 0 && ch.residues.every((r) => keys.has(`${ch.name}:${r.seq}:${r.icode || ""}`)))
+  return deduped
+    .filter(
+      (ch) =>
+        ch.residues.length > 0 &&
+        ch.residues.every((r) => keys.has(`${ch.name}:${r.seq}:${r.icode || ""}`))
+    )
     .map((ch) => ch.name);
 }
 

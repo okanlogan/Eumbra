@@ -1,4 +1,4 @@
-"""RMSD engine using Biopython (BLOSUM62 global alignment + Kabsch Superimposer) or optional PyMOL."""
+"""Built-in RMSD engine (BLOSUM62 global alignment + Kabsch superposition); no external binaries."""
 
 from __future__ import annotations
 
@@ -11,9 +11,8 @@ from Bio.PDB import Superimposer
 from Bio.PDB.Atom import Atom as BioAtom
 from Bio.PDB.Chain import Chain as BioChain
 
-from ..config import AppConfig, load_config
-from ..core.structure_io import LoadedStructure, ensure_pdb, to_biopython
-from .pymol import PYMOL_ENGINE
+from ..config import AppConfig
+from ..core.structure_io import LoadedStructure, to_biopython
 
 _BLOSUM62 = substitution_matrices.load("BLOSUM62")
 _ALLOWED_AA = set(_BLOSUM62.alphabet) - {"*"}
@@ -88,41 +87,14 @@ def compute_rmsd(
     model_loaded: LoadedStructure,
     native_loaded: LoadedStructure,
     chain_pairs: list[tuple[str, str]],
-    work_dir: Path,
+    work_dir: Path | None = None,
     cfg: AppConfig | None = None,
 ) -> RMSDResult:
-    """Compute Per-Chain and Complex C-alpha RMSD for mapped chains."""
-    cfg = cfg or load_config()
-    warnings: list[str] = []
+    """Compute Per-Chain and Complex C-alpha RMSD for mapped chains (built-in engine only).
 
-    if cfg.use_pymol_rmsd:
-        pymol_status = PYMOL_ENGINE.detect(cfg)
-        if pymol_status.found:
-            try:
-                py_dir = work_dir / "pymol_rmsd"
-                mb = ensure_pdb(model_loaded, py_dir, analysis_only=True, filename_prefix="m")
-                nb = ensure_pdb(native_loaded, py_dir, analysis_only=True, filename_prefix="n")
-                mapped_pdb_pairs = [
-                    (mb.orig_to_pdb_chain[m_ch], nb.orig_to_pdb_chain[n_ch])
-                    for m_ch, n_ch in chain_pairs
-                ]
-                comp_rmsd, ch_rmsds = PYMOL_ENGINE.compute_rmsd(
-                    mb.pdb_path, nb.pdb_path, mapped_pdb_pairs, py_dir, cfg
-                )
-                per_chain = [
-                    ChainRMSDInfo(model_chain=m_ch, native_chain=n_ch, rmsd=r, aligned_ca=0)
-                    for (m_ch, n_ch), r in zip(chain_pairs, ch_rmsds)
-                ]
-                return RMSDResult(
-                    complex_rmsd=comp_rmsd,
-                    per_chain=per_chain,
-                    engine_used="pymol",
-                    warnings=warnings,
-                )
-            except Exception as exc:
-                warnings.append(f"PyMOL RMSD failed ({exc}); fell back to Biopython.")
-        else:
-            warnings.append("PyMOL RMSD enabled in settings, but PyMOL was not found; used Biopython.")
+    ``work_dir`` and ``cfg`` are accepted for backward compatibility and ignored.
+    """
+    warnings: list[str] = []
 
     m_bio = to_biopython(model_loaded.analysis_structure, "model")
     n_bio = to_biopython(native_loaded.analysis_structure, "native")

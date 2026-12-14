@@ -14,10 +14,17 @@ from backend.core.analyzer import analyze_structure_pair
 from backend.core.export import ALL_DATA_COLUMNS, NUMERIC_METRIC_COLUMNS, export_csv, export_xlsx
 from backend.core.jobs import JobManager
 from backend.core.matcher import match_zip
+from backend.engines.usalign import USALIGN_ENGINE
 
 pytestmark = pytest.mark.skipif(
     not get_sample_zip_path().exists(),
     reason="sample_data/Part III.zip not present",
+)
+
+# Reference TM-scores need the USalign binary; without it pairs still succeed (TM = None).
+requires_usalign = pytest.mark.skipif(
+    USALIGN_ENGINE.find_executable()[0] is None,
+    reason="USalign binary not available (TM-score reference values cannot be checked)",
 )
 
 
@@ -37,6 +44,7 @@ def completed_sample_job(tmp_path_factory: pytest.TempPathFactory):
     return job, work_dir
 
 
+@requires_usalign
 def test_all_21_pairs_complete_with_no_nan_or_err(completed_sample_job):
     job, _ = completed_sample_job
     assert job.status == "completed"
@@ -55,6 +63,7 @@ def test_all_21_pairs_complete_with_no_nan_or_err(completed_sample_job):
         assert "ERR" not in res.per_chain_tm_list
 
 
+@requires_usalign
 def test_four_benchmark_complexes(completed_sample_job):
     job, _ = completed_sample_job
     by_id = {r.pdb_id: r for r in job.results}

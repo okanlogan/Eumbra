@@ -16,13 +16,13 @@ SESSION_MAGIC = "EUMBRA_SESSION"
 SESSION_SCHEMA_VERSION = 1
 
 _VALID_COLOR_METHODS = frozenset(
-    {"chain", "element", "ss", "ss_vmd", "bfactor", "plddt", "rainbow", "solid"}
+    {"chain", "element", "ss", "ss_vmd", "bfactor", "bfactor_thermal", "plddt", "rainbow", "solid"}
 )
 _VALID_REP_METHODS = frozenset(
     {"cartoon", "stick", "ball_stick", "line", "sphere", "surface"}
 )
 _VALID_PRESETS = frozenset(
-    {"pymol", "vmd", "surface", "atoms_vdw", "licorice", "publication"}
+    {"pymol", "vmd", "surface", "atoms_vdw", "licorice", "ligand", "publication"}
 )
 
 

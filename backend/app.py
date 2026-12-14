@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from fastapi import APIRouter, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -37,6 +39,10 @@ def create_app() -> FastAPI:
             "version": APP_VERSION,
             "sample_available": get_sample_zip_path().exists(),
         }
+
+    @api_router.get("/cwd")
+    def get_working_directory():
+        return {"cwd": str(Path.cwd().resolve())}
 
     api_router.include_router(tools.router)
     api_router.include_router(batch.router)

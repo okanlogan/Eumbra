@@ -428,20 +428,17 @@ def _post_extract_verify(dest_dir: Path) -> None:
                 raise ArchiveError(f"Unsafe extracted path outside destination: {candidate}")
 
 
-def safe_extract_archive(
-    archive_path: Path,
-    dest_dir: Path,
-    *,
-    is_structure_fn: Callable[[Path], bool] | None = None,
-) -> Path:
-    """Safely extract any supported archive preventing traversal, returning effective root dir."""
+MAX_NESTED_ARCHIVE_DEPTH = 3
+MAX_NESTED_ARCHIVES = 64
+
+
+def _extract_one(archive_path: Path, dest_dir: Path) -> None:
     kind = detect_archive_kind(archive_path)
     if kind is None:
         raise ArchiveError(
             f"Unsupported archive format '{archive_path.name}'. "
             f"Supported archives: {SUPPORTED_ARCHIVE_FORMATS_LABEL}."
         )
-
     dest_dir.mkdir(parents=True, exist_ok=True)
     if kind == "zip":
         _extract_zip(archive_path, dest_dir)
@@ -451,8 +448,69 @@ def safe_extract_archive(
         _extract_7z(archive_path, dest_dir)
     elif kind == "rar":
         _extract_rar(archive_path, dest_dir)
-
     _post_extract_verify(dest_dir)
+
+
+def _archive_stem(name: str) -> str:
+    low = name.lower()
+    for suffix, _ in _ARCHIVE_KIND_SUFFIXES:
+        if low.endswith(suffix):
+            return name[: -len(suffix)] or "archive"
+    return name
+
+
+def _extract_nested(dest_dir: Path, max_depth: int = MAX_NESTED_ARCHIVE_DEPTH) -> None:
+    """Expand archives found inside an extracted archive (e.g. a .zip holding .tar.gz bundles).
+
+    Each nested archive is extracted next to itself into ``<name>/`` with the same traversal and
+    symlink protections, then removed from the working copy. A corrupted nested archive is left in
+    place (the matcher reports it as ignored) instead of failing the whole dataset.
+    """
+    done = 0
+    for _depth in range(max_depth):
+        nested = sorted(
+            p for p in dest_dir.rglob("*") if p.is_file() and not p.is_symlink() and is_archive_file(p.name)
+        )
+        if not nested:
+            return
+        progressed = False
+        for arch in nested:
+            if done >= MAX_NESTED_ARCHIVES:
+                return
+            target = arch.parent / _archive_stem(arch.name)
+            k = 2
+            while target.exists():
+                target = arch.parent / f"{_archive_stem(arch.name)}_{k}"
+                k += 1
+            try:
+                _extract_one(arch, target)
+            except ArchiveError:
+                shutil.rmtree(target, ignore_errors=True)
+                continue
+            try:
+                arch.unlink()
+            except OSError:
+                pass
+            done += 1
+            progressed = True
+        if not progressed:
+            return
+
+
+def safe_extract_archive(
+    archive_path: Path,
+    dest_dir: Path,
+    *,
+    is_structure_fn: Callable[[Path], bool] | None = None,
+    nested: bool = True,
+) -> Path:
+    """Safely extract any supported archive preventing traversal, returning effective root dir.
+
+    With ``nested=True`` (default) archives inside the archive are expanded too (bounded depth).
+    """
+    _extract_one(archive_path, dest_dir)
+    if nested:
+        _extract_nested(dest_dir)
 
     entries = [
         p for p in dest_dir.iterdir() if not p.name.startswith("__MACOSX") and not p.name.startswith(".")

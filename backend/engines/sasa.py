@@ -1,4 +1,4 @@
-"""SASA and Interface SASA (half-BSA) engine via Biopython ShrakeRupley or optional VMD."""
+"""Built-in SASA and Interface SASA (half-BSA) engine (Shrake-Rupley); no external binaries."""
 
 from __future__ import annotations
 
@@ -7,9 +7,8 @@ from pathlib import Path
 
 from Bio.PDB.SASA import ShrakeRupley
 
-from ..config import AppConfig, load_config
-from ..core.structure_io import LoadedStructure, ensure_pdb, to_biopython
-from .vmd import VMD_ENGINE
+from ..config import AppConfig
+from ..core.structure_io import LoadedStructure, to_biopython
 
 
 @dataclass
@@ -56,55 +55,17 @@ def _compute_single_shrake_rupley(loaded: LoadedStructure, struct_id: str) -> SA
     )
 
 
-def _compute_single_vmd(loaded: LoadedStructure, out_dir: Path, prefix: str, cfg: AppConfig) -> SASASummary:
-    bridge = ensure_pdb(loaded, out_dir, analysis_only=True, filename_prefix=prefix)
-    comp_sasa, raw_per_chain = VMD_ENGINE.compute_sasa(bridge.pdb_path, cfg)
-    per_chain = {
-        bridge.chain_map_to_orig.get(ch_id, ch_id): val
-        for ch_id, val in raw_per_chain.items()
-    }
-    sum_isolated = sum(per_chain.values())
-    if len(per_chain) <= 1 or comp_sasa <= 0.0:
-        interface_sasa = 0.0
-        norm_iface = 0.0
-    else:
-        interface_sasa = max(0.0, (sum_isolated - comp_sasa) / 2.0)
-        norm_iface = interface_sasa / comp_sasa
-    return SASASummary(
-        complex_sasa=comp_sasa,
-        per_chain_sasa=per_chain,
-        interface_sasa=interface_sasa,
-        norm_interface_sasa=norm_iface,
-    )
-
-
 def compute_sasa(
     model_loaded: LoadedStructure,
     native_loaded: LoadedStructure,
-    work_dir: Path,
+    work_dir: Path | None = None,
     cfg: AppConfig | None = None,
 ) -> PairSASAResult:
-    """Compute Per-Chain, Complex, and half-BSA Interface SASA for Native and Model."""
-    cfg = cfg or load_config()
-    warnings: list[str] = []
+    """Compute Per-Chain, Complex, and half-BSA Interface SASA for Native and Model.
 
-    if cfg.use_vmd_sasa:
-        vmd_status = VMD_ENGINE.detect(cfg)
-        if vmd_status.found:
-            try:
-                vmd_dir = work_dir / "vmd_sasa"
-                nat_sum = _compute_single_vmd(native_loaded, vmd_dir, "n", cfg)
-                mod_sum = _compute_single_vmd(model_loaded, vmd_dir, "m", cfg)
-                return PairSASAResult(
-                    native=nat_sum,
-                    model=mod_sum,
-                    engine_used="vmd",
-                    warnings=warnings,
-                )
-            except Exception as exc:
-                warnings.append(f"VMD SASA failed ({exc}); fell back to Biopython ShrakeRupley.")
-        else:
-            warnings.append("VMD SASA enabled in settings, but VMD was not found; used Biopython.")
+    Built-in Shrake-Rupley only; ``work_dir`` and ``cfg`` are accepted for backward compatibility and ignored.
+    """
+    warnings: list[str] = []
 
     nat_sum = _compute_single_shrake_rupley(native_loaded, "native")
     mod_sum = _compute_single_shrake_rupley(model_loaded, "model")

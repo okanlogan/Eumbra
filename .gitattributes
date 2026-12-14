@@ -1,0 +1,40 @@
+# Normalize line endings: store text as LF in the repo so CRLF working copies
+# (Windows editors / agents) don't inflate `git diff` with whole-file changes.
+* text=auto eol=lf
+
+# Windows-only scripts keep CRLF in the working tree.
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Structure / data files: never touch bytes (fixtures, checksums, byte-exact tests).
+*.pdb  -text
+*.pdb1 -text
+*.ent  -text
+*.cif  -text
+*.mmcif -text
+*.gro  -text
+*.xyz  -text
+*.mol2 -text
+*.sdf  -text
+*.pae  -text
+*.eumbra binary
+
+# Binaries
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.icns binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.tgz binary
+*.xlsx binary
+*.exe binary
+*.dll binary
+*.so binary
+*.dylib binary
+*.woff binary
+*.woff2 binary

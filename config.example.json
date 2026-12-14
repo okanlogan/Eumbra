@@ -10,7 +10,5 @@
     "dssp": "",
     "modeller": ""
   },
-  "use_pymol_rmsd": false,
-  "use_vmd_sasa": false,
   "worker_count": 0
 }

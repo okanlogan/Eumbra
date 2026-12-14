@@ -41,6 +41,7 @@ import {
   exportChartToPath,
   exportWorkbenchSessionBlob,
   fetchCaDeviation,
+  fetchCwd,
   fetchRecentSessions,
   fetchRemoteStructure,
   openWorkbenchSession,
@@ -59,21 +60,19 @@ import {
   COMMAND_TOPIC_HELP,
   EASTER_EGG_42_LINES,
   EUMBRA_EASTER_EGG_LINES,
+  inferSaveFormat,
   parseCommand,
   splitCommandStatements,
 } from "../lib/commands";
 import {
-  clampFloatingRect,
   createInitialConsoleDockState,
   detachConsole,
   dockConsole,
   exceedsDragThreshold,
-  parseStoredDetached,
-  parseStoredFloatingRect,
-  rectsEqual,
+  parseStoredConsoleFlag,
   type ConsoleDockState,
-  type FloatingConsoleRect,
 } from "../lib/consoleDock";
+import { postConsoleSync, subscribeConsoleSync } from "../lib/consoleSync";
 import { superposeObjectsStoredHeight, superposeObjectsVisualHeight } from "../lib/panelLayout";
 import { applyPickToSelection } from "../lib/pickHighlight";
 import {
@@ -87,7 +86,12 @@ import {
   swapDraftChains,
   validateChainRenameDraft,
 } from "../lib/chainRename";
-import { chainResidueKeys, freeObjectName, normalizeSequenceMode } from "../lib/chainSelection";
+import {
+  chainResidueKeys,
+  deduplicateChains,
+  freeObjectName,
+  normalizeSequenceMode,
+} from "../lib/chainSelection";
 import {
   EMPTY_SUPERPOSE_STATE,
   formatPairLoadLog,
@@ -102,6 +106,9 @@ import {
   replaceCustomColors,
 } from "../lib/pymolColors";
 import {
+  isNativeDesktop,
+  nativeCloseConsoleWindow,
+  nativeOpenConsoleWindow,
   nativeOpenFiles,
   nativeOpenPlotsWindow,
   nativeSaveFile,
@@ -188,21 +195,20 @@ function readStoredInt(key: string, fallback: number, lo: number, hi: number): n
   return fallback;
 }
 
-function readStoredFloatingRect(key: string): Partial<FloatingConsoleRect> | null {
+function readStoredConsoleOnTop(): boolean {
   try {
-    return parseStoredFloatingRect(localStorage.getItem(key));
-  } catch {
-    // ignore storage access issues
-    return null;
-  }
-}
-
-function readStoredDetached(key: string): boolean {
-  try {
-    return parseStoredDetached(localStorage.getItem(key));
+    return parseStoredConsoleFlag(localStorage.getItem("eumbra_wb_console_on_top"));
   } catch {
     return false;
   }
+}
+
+function normalizeSessionSummary(sess: EditorSessionSummary): EditorSessionSummary {
+  if (!sess.chains || sess.chains.length <= 1) return sess;
+  return {
+    ...sess,
+    chains: deduplicateChains(sess.chains),
+  };
 }
 
 /** Flick-to-spin preference: explicit stored choice wins, else off when the OS asks for reduced motion. */
@@ -318,6 +324,36 @@ function buildPresetLayers(
           visible: true,
         },
       ];
+    case "ligand":
+      return [
+        {
+          id: newLayerId(),
+          selection: "protein",
+          method: "cartoon",
+          colorMethod: paletteIndex === 0 ? "chain" : "solid",
+          solidColor: baseColor,
+          opacity: 0.52,
+          visible: true,
+        },
+        {
+          id: newLayerId(),
+          selection: "byres (protein within 4.5 of ligand)",
+          method: "stick",
+          colorMethod: "element",
+          solidColor: "#cbd5e1",
+          opacity: 1,
+          visible: true,
+        },
+        {
+          id: newLayerId(),
+          selection: "ligand",
+          method: "ball_stick",
+          colorMethod: "element",
+          solidColor: "#ff9f1c",
+          opacity: 1,
+          visible: true,
+        },
+      ];
     case "vmd":
       return [
         {
@@ -382,6 +418,7 @@ const PRESET_OPTIONS: Array<{ id: VisualPreset; label: string }> = [
   { id: "surface", label: "Surface (SES)" },
   { id: "atoms_vdw", label: "Atoms (VDW)" },
   { id: "licorice", label: "Sticks" },
+  { id: "ligand", label: "Ligand" },
   { id: "publication", label: "Publication" },
 ];
 
@@ -513,15 +550,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
   const [windowHeight, setWindowHeight] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerHeight : 900
   );
-
-  // Floating console move/resize is position:fixed and must never trigger React re-renders,
-  // isDraggingLayout, or WorkbenchViewer resize; only block viewport pointer capture via DOM ref.
-  const handleFloatingConsoleDragChange = useCallback((active: boolean) => {
-    const el = viewportWrapperRef.current;
-    if (!el) return;
-    el.style.pointerEvents = active ? "none" : "";
-    el.style.userSelect = active ? "none" : "";
-  }, []);
+  const popoutWinRef = useRef<Window | null>(null);
 
   const [rightWidth, setRightWidth] = useState<number>(() =>
     readStoredInt("eumbra_wb_right_width", 320, 240, 600)
@@ -529,16 +558,16 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
   const [objectsHeight, setObjectsHeight] = useState<number>(() =>
     readStoredInt("eumbra_wb_objects_height", 220, 120, 500)
   );
-  // The docked console height lives only in consoleDock (single source of truth).
+  // The docked console height & native pop-out state live in consoleDock (single source of truth).
   const [consoleDock, setConsoleDock] = useState<ConsoleDockState>(() =>
     createInitialConsoleDockState(
       readStoredInt("eumbra_wb_console_height", 150, 90, 420),
-      readStoredFloatingRect("eumbra_wb_console_float_rect"),
-      typeof window !== "undefined" ? window.innerWidth : 1280,
-      typeof window !== "undefined" ? window.innerHeight : 800,
-      readStoredDetached("eumbra_wb_console_detached")
+      readStoredConsoleOnTop(),
+      false
     )
   );
+  const consoleDetachedRef = useRef(consoleDock.detached);
+  consoleDetachedRef.current = consoleDock.detached;
   const consoleHeight = consoleDock.dockedHeight;
   const setConsoleHeight = useCallback((next: number) => {
     setConsoleDock((prev) => (prev.dockedHeight === next ? prev : { ...prev, dockedHeight: next }));
@@ -559,6 +588,8 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       text: "Eumbra — Fovea 3D Workbench ready. Type 'help' for console commands.",
     },
   ]);
+  const logsRef = useRef<ConsoleEntry[]>(logs);
+  logsRef.current = logs;
 
   const [superposeState, setSuperposeState] = useState<SuperposeViewState>(EMPTY_SUPERPOSE_STATE);
   const [paeOpen, setPaeOpen] = useState(false);
@@ -582,7 +613,15 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
 
   const appendLog = useCallback((kind: ConsoleEntry["kind"], text: string) => {
     const id = logSeqRef.current++;
-    setLogs((prev) => [...prev.slice(-199), { id, kind, text }]);
+    const entry: ConsoleEntry = { id, kind, text };
+    setLogs((prev) => {
+      const next = [...prev.slice(-199), entry];
+      logsRef.current = next;
+      return next;
+    });
+    if (consoleDetachedRef.current) {
+      postConsoleSync({ type: "console:log", entry });
+    }
   }, []);
 
   const activeObject = useMemo(
@@ -826,7 +865,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
 
   const upsertLoadedSession = useCallback(
     (
-      sess: EditorSessionSummary,
+      rawSess: EditorSessionSummary,
       opts?: {
         explicitColor?: string;
         colorMethod?: ColorMethod;
@@ -835,6 +874,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         skipHistory?: boolean;
       }
     ) => {
+      const sess = normalizeSessionSummary(rawSess);
       const beforeSnap = opts?.skipHistory ? undefined : captureCurrentSnapshot();
       const existing = objectsRef.current.find(
         (o) =>
@@ -942,7 +982,8 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
     [upsertLoadedSession]
   );
 
-  const replaceSessionSummary = useCallback((updated: EditorSessionSummary) => {
+  const replaceSessionSummary = useCallback((rawUpdated: EditorSessionSummary) => {
+    const updated = normalizeSessionSummary(rawUpdated);
     const next = objectsRef.current.map((obj) =>
       obj.session.session_id === updated.session_id
         ? {
@@ -1011,13 +1052,15 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         if (prevNatObj && sup.native_session) {
           void editorDeleteSession(sup.native_session.session_id).catch(() => undefined);
         }
-        const natSess =
+        const natSess = normalizeSessionSummary(
           prevNatObj?.session ||
-          sup.native_session ||
-          (await editorFromText(`${sup.pdb_id}_native`, sup.native_data, sup.native_format));
-        const modSess =
+            sup.native_session ||
+            (await editorFromText(`${sup.pdb_id}_native`, sup.native_data, sup.native_format))
+        );
+        const modSess = normalizeSessionSummary(
           sup.model_session ||
-          (await editorFromText(`${sup.pdb_id}_model`, sup.model_data, sup.model_format));
+            (await editorFromText(`${sup.pdb_id}_model`, sup.model_data, sup.model_format))
+        );
         if (cancelled) return;
 
         if (colorCounterRef.current < 2) {
@@ -1127,25 +1170,28 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
     (res: EumbraSessionRestoreResponse) => {
       const s = res.session;
       replaceCustomColors(s.custom_colors);
-      const restoredObjs: WorkbenchObject[] = (s.objects || []).map((o, idx) => ({
-        session: o.session,
-        baseColor: o.baseColor || PYMOL_OBJECT_SOLID_PALETTE[idx % PYMOL_OBJECT_SOLID_PALETTE.length],
-        paletteIndex: o.paletteIndex ?? idx,
-        visible: o.visible ?? true,
-        labelMode: o.labelMode || "none",
-        customLabels: o.customLabels || [],
-        layers:
-          o.layers && o.layers.length > 0
-            ? o.layers
-            : buildPresetLayers(
-                o.session,
-                s.active_preset || "pymol",
-                o.baseColor || "#26e626",
-                o.paletteIndex ?? idx
-              ),
-        version: 1,
-        ...(o.derivedFrom ? { derivedFrom: { ...o.derivedFrom } } : {}),
-      }));
+      const restoredObjs: WorkbenchObject[] = (s.objects || []).map((o, idx) => {
+        const normSess = normalizeSessionSummary(o.session);
+        return {
+          session: normSess,
+          baseColor: o.baseColor || PYMOL_OBJECT_SOLID_PALETTE[idx % PYMOL_OBJECT_SOLID_PALETTE.length],
+          paletteIndex: o.paletteIndex ?? idx,
+          visible: o.visible ?? true,
+          labelMode: o.labelMode || "none",
+          customLabels: o.customLabels || [],
+          layers:
+            o.layers && o.layers.length > 0
+              ? o.layers
+              : buildPresetLayers(
+                  normSess,
+                  s.active_preset || "pymol",
+                  o.baseColor || "#26e626",
+                  o.paletteIndex ?? idx
+                ),
+          version: 1,
+          ...(o.derivedFrom ? { derivedFrom: { ...o.derivedFrom } } : {}),
+        };
+      });
 
       objectsRef.current = restoredObjs;
       const nextActive =
@@ -2083,11 +2129,35 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
     );
   }, [activeObject]);
 
+  const isThermalActive = useMemo(
+    () => Boolean(activeObject?.layers.some((l) => l.visible && l.colorMethod === "bfactor_thermal")),
+    [activeObject]
+  );
+  const activeBfactor = activeObject?.session.bfactor;
+  const plddtOnExperimental = isPlddtActive && activeBfactor?.kind === "experimental";
+
   const handleTogglePlddt = useCallback(() => {
     const ao = activeObjectRef.current;
     if (!ao || !ao.session.editable) return;
     const currentlyPlddt = ao.layers.some((l) => l.visible && l.colorMethod === "plddt");
     handleColorLayers(ao.session.session_id, currentlyPlddt ? "chain" : "plddt", undefined, "protein");
+    const bf = ao.session.bfactor;
+    if (!currentlyPlddt && bf?.kind === "experimental") {
+      // Non-blocking: the user asked for pLDDT colours, so apply them but explain what is mapped.
+      appendLog(
+        "warn",
+        `${ao.session.name} looks experimental${bf.method ? ` (${bf.method})` : ""}: B-factors ` +
+          `(${bf.min ?? "?"}–${bf.max ?? "?"} Å²) are thermal displacement, not AlphaFold confidence. ` +
+          "They are mapped onto the pLDDT palette; use 'B-Factor (Thermal)' for a data-scaled colouring."
+      );
+    }
+  }, [handleColorLayers, appendLog]);
+
+  const handleToggleThermal = useCallback(() => {
+    const ao = activeObjectRef.current;
+    if (!ao || !ao.session.editable) return;
+    const current = ao.layers.some((l) => l.visible && l.colorMethod === "bfactor_thermal");
+    handleColorLayers(ao.session.session_id, current ? "chain" : "bfactor_thermal", undefined, "protein");
   }, [handleColorLayers]);
 
   const handleFocusPaeResidueIndex = useCallback(
@@ -2244,7 +2314,11 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
     aliasesRef.current = {};
     setAliases({});
     viewerRef.current?.resetView();
+    logsRef.current = [];
     setLogs([]);
+    if (consoleDetachedRef.current) {
+      postConsoleSync({ type: "console:clear" });
+    }
     if (hadChanges) {
       recordUndoCheckpoint("Reinitialize", beforeSnap);
     }
@@ -2391,7 +2465,11 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       }
 
       if (parsed.type === "clear") {
+        logsRef.current = [];
         setLogs([]);
+        if (consoleDetachedRef.current) {
+          postConsoleSync({ type: "console:clear" });
+        }
         return;
       }
 
@@ -2510,6 +2588,12 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                 "  Note: WEBGL_debug_renderer_info extension unavailable; showing masked WebGL RENDERER."
               );
             }
+            return;
+          }
+
+          case "pwd": {
+            const res = await fetchCwd();
+            appendLog("ok", res.cwd);
             return;
           }
 
@@ -3088,9 +3172,89 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
             await handleReinitialize();
             return;
 
-          case "save":
-            await handleSaveAs(undefined, parsed.path);
+          case "save": {
+            if (!parsed.path && !parsed.selection) {
+              await handleSaveAs();
+              return;
+            }
+            let targetObj = liveActive;
+            let residuesFilter: ResidueKey[] | undefined;
+            let selectionDesc = "";
+
+            if (parsed.selection) {
+              const { targetSid, innerExpr } = resolveTargetAndExpr(parsed.selection);
+              if (!targetSid) throw new Error("No active structure loaded");
+              targetObj =
+                liveObjects.find((o) => o.session.session_id === targetSid) || null;
+              if (!targetObj) {
+                throw new Error(`Object '${parsed.selection}' not found`);
+              }
+              if (innerExpr !== "all") {
+                if (!targetObj.session.editable) {
+                  throw new Error(
+                    `'${targetObj.session.name}' is view-only (${targetObj.session.format}) and does not support selection-scoped export.`
+                  );
+                }
+                const named = Object.values(liveSelections).find(
+                  (sel) => sel.name.toLowerCase() === innerExpr.toLowerCase()
+                );
+                if (named) {
+                  if (named.residues.length === 0) {
+                    throw new Error(
+                      `Selection '(${named.name})' is empty (0 residues); nothing to save.`
+                    );
+                  }
+                  residuesFilter = named.residues;
+                  selectionDesc = `(${named.name}, ${named.residues.length} residue(s))`;
+                } else {
+                  assertValidSelection(innerExpr);
+                  if (!viewerRef.current) throw new Error("3D viewer not ready");
+                  const resolved = viewerRef.current.resolveSelectionForSave(
+                    innerExpr,
+                    targetObj.session.session_id
+                  );
+                  if (resolved.length === 0) {
+                    throw new Error(
+                      `Selection '${parsed.selection}' matched 0 atoms/residues; nothing to save.`
+                    );
+                  }
+                  residuesFilter = resolved;
+                  selectionDesc = `('${parsed.selection}', ${resolved.length} residue(s))`;
+                }
+              }
+            }
+
+            if (!targetObj) {
+              throw new Error("No active structure loaded");
+            }
+            if (!parsed.path) {
+              await handleSaveAs();
+              return;
+            }
+
+            if (targetObj.session.editable) {
+              const { format: inferredFmt } = inferSaveFormat(parsed.path);
+              const res = await editorSave(
+                targetObj.session.session_id,
+                parsed.path,
+                inferredFmt,
+                residuesFilter
+              );
+              appendLog(
+                "ok",
+                `Saved ${targetObj.session.name}${selectionDesc ? ` ${selectionDesc}` : ""} to ${res.path} (${res.format.toUpperCase()})`
+              );
+              if (res.warnings?.length) appendLog("warn", res.warnings.join(" | "));
+            } else {
+              const res = await editorSave(targetObj.session.session_id, parsed.path);
+              appendLog(
+                "ok",
+                `Saved ${targetObj.session.name} to ${res.path} (${res.format.toUpperCase()})`
+              );
+              if (res.warnings?.length) appendLog("warn", res.warnings.join(" | "));
+            }
             return;
+          }
 
           case "save_session":
             await handleSaveSession(parsed.path);
@@ -3490,27 +3654,6 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
     isActive,
   ]);
 
-  // Keep floating console clamped within viewport on window resize (rAF-throttled; no-op when unchanged)
-  useEffect(() => {
-    if (!consoleDock.detached) return;
-    let raf: number | null = null;
-    const onWinResize = () => {
-      if (raf !== null) return;
-      raf = requestAnimationFrame(() => {
-        raf = null;
-        setConsoleDock((prev) => {
-          const next = clampFloatingRect(prev.floatingRect, window.innerWidth, window.innerHeight);
-          return rectsEqual(next, prev.floatingRect) ? prev : { ...prev, floatingRect: next };
-        });
-      });
-    };
-    window.addEventListener("resize", onWinResize);
-    return () => {
-      window.removeEventListener("resize", onWinResize);
-      if (raf !== null) cancelAnimationFrame(raf);
-    };
-  }, [consoleDock.detached]);
-
   // Track window height only while it matters (superpose Objects cap); rAF-throttled, no-op if unchanged.
   // Layout effect: the height is synced before the first paint with superpose active, so the
   // Objects panel never shows one frame computed from a stale window height.
@@ -3534,44 +3677,128 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
     };
   }, [superposeState.active]);
 
-  // The viewer's ResizeObserver picks up the canvas size change from detach/dock.
-  const handleDetachConsole = useCallback(() => {
-    setConsoleDock((prev) =>
-      detachConsole(prev, prev.dockedHeight, window.innerWidth, window.innerHeight)
-    );
+  const broadcastConsoleState = useCallback(() => {
+    postConsoleSync({
+      type: "console:state",
+      logs: logsRef.current,
+      commandHistory: consoleHistoryRef.current,
+      objectNames: objectsRef.current.map((o) => o.session.name),
+      selectionNames: Object.keys(selectionsRef.current),
+      aliasNames: Object.keys(aliasesRef.current),
+    });
   }, []);
 
   const handleDockConsole = useCallback(() => {
     setConsoleDock(dockConsole);
-  }, []);
-
-  // Remember docked vs. floating across restarts.
-  useEffect(() => {
+    setShowConsole(true);
+    void nativeCloseConsoleWindow();
     try {
-      localStorage.setItem("eumbra_wb_console_detached", consoleDock.detached ? "1" : "0");
+      if (popoutWinRef.current && !popoutWinRef.current.closed) {
+        popoutWinRef.current.close();
+      }
     } catch {
-      // ignore storage errors
+      // ignore cross-window close errors
     }
-  }, [consoleDock.detached]);
-
-  const handleFloatingRectChange = useCallback((rect: FloatingConsoleRect) => {
-    setConsoleDock((prev) =>
-      rectsEqual(prev.floatingRect, rect) ? prev : { ...prev, floatingRect: rect }
-    );
+    popoutWinRef.current = null;
   }, []);
 
-  // Single place that persists the floating rect: covers drag/resize commits and the clamp applied
-  // on window resize, so a restart restores exactly what was last on screen. Skipped while docked
-  // (the rect cannot change then) so the default rect is never pinned to a first-run window size.
-  const floatingRect = consoleDock.floatingRect;
+  const handleDetachConsole = useCallback(async () => {
+    const onTopPref = readStoredConsoleOnTop();
+    if (isNativeDesktop()) {
+      const ok = await nativeOpenConsoleWindow(onTopPref);
+      if (ok) {
+        setConsoleDock((prev) => detachConsole(prev, prev.dockedHeight));
+        broadcastConsoleState();
+      }
+      return;
+    }
+    const win = window.open("/?popout=console", "eumbra-console", "width=760,height=340");
+    if (win) {
+      popoutWinRef.current = win;
+      setConsoleDock((prev) => detachConsole(prev, prev.dockedHeight));
+      try {
+        win.focus();
+      } catch {
+        // ignore focus issues
+      }
+    } else {
+      appendLog("warn", "Pop-out console window was blocked by the browser. Allow pop-ups for this site.");
+    }
+  }, [appendLog, broadcastConsoleState]);
+
+  useEffect(() => {
+    const unsubscribe = subscribeConsoleSync((msg) => {
+      switch (msg.type) {
+        case "console:ready":
+          setConsoleDock((prev) => detachConsole(prev, prev.dockedHeight));
+          broadcastConsoleState();
+          break;
+        case "console:exec":
+          if (msg.commandHistory) {
+            consoleHistoryRef.current = msg.commandHistory;
+            setConsoleHistory(msg.commandHistory);
+          }
+          void handleExecuteCommand(msg.command);
+          break;
+        case "console:clear":
+          logsRef.current = [];
+          setLogs([]);
+          break;
+        case "console:dock":
+          handleDockConsole();
+          break;
+        case "console:closed":
+          popoutWinRef.current = null;
+          setConsoleDock(dockConsole);
+          setShowConsole(true);
+          break;
+        default:
+          break;
+      }
+    });
+
+    const onNativeConsoleClosed = () => {
+      popoutWinRef.current = null;
+      setConsoleDock(dockConsole);
+      setShowConsole(true);
+    };
+
+    const onMainUnload = () => {
+      postConsoleSync({ type: "console:close" });
+      try {
+        if (popoutWinRef.current && !popoutWinRef.current.closed) {
+          popoutWinRef.current.close();
+        }
+      } catch {
+        // ignore
+      }
+      popoutWinRef.current = null;
+    };
+
+    window.addEventListener("eumbra:console-window-closed", onNativeConsoleClosed);
+    window.addEventListener("beforeunload", onMainUnload);
+    return () => {
+      window.removeEventListener("eumbra:console-window-closed", onNativeConsoleClosed);
+      window.removeEventListener("beforeunload", onMainUnload);
+      unsubscribe();
+    };
+  }, [broadcastConsoleState, handleDockConsole, handleExecuteCommand]);
+
+  // Push fresh autocomplete context & history whenever scene objects, selections, aliases, or history change while popped out.
+  const objectNamesKey = objects.map((o) => o.session.name).join("\0");
+  const selectionNamesKey = Object.keys(selections).join("\0");
+  const aliasNamesKey = Object.keys(aliases).join("\0");
   useEffect(() => {
     if (!consoleDock.detached) return;
-    try {
-      localStorage.setItem("eumbra_wb_console_float_rect", JSON.stringify(floatingRect));
-    } catch {
-      // ignore storage errors
-    }
-  }, [consoleDock.detached, floatingRect]);
+    broadcastConsoleState();
+  }, [
+    consoleDock.detached,
+    objectNamesKey,
+    selectionNamesKey,
+    aliasNamesKey,
+    consoleHistory,
+    broadcastConsoleState,
+  ]);
 
   // Aborts a splitter drag still in progress (unmount or page deactivation).
   const splitterDragCleanupRef = useRef<(() => void) | null>(null);
@@ -3861,7 +4088,13 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         onOpenPlot={(tab) => openPlotDrawer(tab)}
         onComputeSasa={() => activeObject && void handleComputeSasa(activeObject.session.session_id)}
         onToggleSeq={() => setShowSeq((v) => !v)}
-        onToggleConsole={() => setShowConsole((v) => !v)}
+        onToggleConsole={() => {
+          if (consoleDock.detached) {
+            handleDockConsole();
+          } else {
+            setShowConsole((v) => !v);
+          }
+        }}
         onToggleAxes={() => setShowAxes((v) => !v)}
         onResetCamera={() => viewerRef.current?.resetView()}
         onClearMeasurements={() => {
@@ -4006,6 +4239,26 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         >
           <Palette className="h-3.5 w-3.5 text-[#65CBF3]" />
           pLDDT Color
+        </button>
+
+        <button
+          type="button"
+          data-testid="bfactor-thermal-btn"
+          disabled={!activeObject?.session.editable}
+          onClick={handleToggleThermal}
+          title={
+            activeBfactor?.kind === "experimental"
+              ? `Color by crystallographic / cryo-EM B-factor (thermal displacement), scaled to this structure (${activeBfactor.p05 ?? activeBfactor.min}–${activeBfactor.p95 ?? activeBfactor.max} Å²)`
+              : "Color by B-factor column scaled to this structure's range (blue = rigid, red = mobile)"
+          }
+          className={`flex items-center gap-1 border px-2.5 py-1 font-medium transition disabled:opacity-40 ${
+            isThermalActive
+              ? "border-[#e06c58] bg-[#e06c58]/20 text-[#f2eae4]"
+              : "border-[#362b24] bg-[#201a16] text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+          }`}
+        >
+          <Palette className="h-3.5 w-3.5 text-[#e06c58]" />
+          B-Factor (Thermal)
         </button>
 
         <button
@@ -4285,6 +4538,22 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                       Mean {plddtSummary.mean_plddt.toFixed(1)}
                     </span>
                   </div>
+                  {plddtOnExperimental && (
+                    <div
+                      data-testid="plddt-experimental-notice"
+                      className="mb-1.5 rounded border border-amber-500/40 bg-amber-500/10 p-1.5 text-[10px] leading-snug text-amber-100"
+                    >
+                      Looks experimental{activeBfactor?.method ? ` (${activeBfactor.method})` : ""}: these are thermal
+                      B-factors ({activeBfactor?.min}–{activeBfactor?.max} Å²) mapped onto the pLDDT scale.
+                      <button
+                        type="button"
+                        onClick={handleToggleThermal}
+                        className="ml-1 font-semibold text-amber-300 underline hover:text-amber-200"
+                      >
+                        Use B-Factor (Thermal)
+                      </button>
+                    </div>
+                  )}
                   <div className="space-y-1">
                     {ALPHAFOLD_PLDDT_BINS.map((bin) => {
                       const st = plddtSummary.bins[bin.key];
@@ -4308,6 +4577,24 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
               )}
             </div>
 
+              {isThermalActive && activeBfactor && activeBfactor.min !== null && (
+                <div
+                  data-testid="bfactor-thermal-legend"
+                  className="pointer-events-auto absolute bottom-3 right-3 z-20 w-56 rounded-lg border border-[#362b24] bg-[#120e0c]/90 p-2.5 text-[10px] shadow-xl backdrop-blur-sm"
+                >
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <span className="font-bold uppercase tracking-wider text-[#f2eae4]">B-Factor (Thermal)</span>
+                    <span className="font-mono text-[#b0a195]">Å²</span>
+                  </div>
+                  <div className="h-2.5 w-full rounded-sm border border-white/20 bg-gradient-to-r from-[#0000ff] via-white to-[#ff0000]" />
+                  <div className="mt-1 flex justify-between font-mono tabular-nums text-[#b0a195]">
+                    <span>≤{activeBfactor.p05 ?? activeBfactor.min}</span>
+                    <span>mean {activeBfactor.mean}</span>
+                    <span>≥{activeBfactor.p95 ?? activeBfactor.max}</span>
+                  </div>
+                  <div className="mt-1 text-[#8a7b70]">Blue = rigid, red = mobile (5th–95th percentile of Cα B).</div>
+                </div>
+              )}
             <PaeHeatmapPanel
               open={paeOpen}
               paeData={paeData}
@@ -4344,31 +4631,27 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
             onError={(msg) => appendLog("err", msg)}
           />
 
-          {showConsole && (
+          {showConsole && !consoleDock.detached && (
             <>
-              {!consoleDock.detached && (
-                <div
-                  title="Drag to resize Command Console"
-                  onPointerDown={(e) =>
-                    startSplitterDrag(
-                      e,
-                      "y",
-                      "--wb-console-h",
-                      consoleHeight,
-                      90,
-                      420,
-                      true,
-                      "eumbra_wb_console_height",
-                      setConsoleHeight
-                    )
-                  }
-                  className="h-1 shrink-0 cursor-row-resize bg-[#362b24] hover:bg-[#c68b59] transition-colors"
-                />
-              )}
+              <div
+                title="Drag to resize Command Console"
+                onPointerDown={(e) =>
+                  startSplitterDrag(
+                    e,
+                    "y",
+                    "--wb-console-h",
+                    consoleHeight,
+                    90,
+                    420,
+                    true,
+                    "eumbra_wb_console_height",
+                    setConsoleHeight
+                  )
+                }
+                className="h-1 shrink-0 cursor-row-resize bg-[#362b24] hover:bg-[#c68b59] transition-colors"
+              />
               <CommandConsole
                 height="var(--wb-console-h)"
-                detached={consoleDock.detached}
-                floatingRect={consoleDock.floatingRect}
                 logs={logs}
                 objectNames={objects.map((o) => o.session.name)}
                 selectionNames={Object.keys(selections)}
@@ -4377,12 +4660,15 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                 onCommandHistoryChange={setConsoleHistory}
                 onHint={(text) => appendLog("info", text)}
                 onExecute={handleExecuteCommand}
-                onClear={() => setLogs([])}
+                onClear={() => {
+                  logsRef.current = [];
+                  setLogs([]);
+                  if (consoleDetachedRef.current) {
+                    postConsoleSync({ type: "console:clear" });
+                  }
+                }}
                 onCollapse={() => setShowConsole(false)}
-                onDetach={handleDetachConsole}
-                onDock={handleDockConsole}
-                onFloatingRectChange={handleFloatingRectChange}
-                onInteractiveDragChange={handleFloatingConsoleDragChange}
+                onDetach={() => void handleDetachConsole()}
               />
             </>
           )}
@@ -4693,8 +4979,14 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         }}
         showSeq={showSeq}
         onToggleSeq={() => setShowSeq((v) => !v)}
-        showConsole={showConsole}
-        onToggleConsole={() => setShowConsole((v) => !v)}
+        showConsole={showConsole || consoleDock.detached}
+        onToggleConsole={() => {
+          if (consoleDock.detached) {
+            handleDockConsole();
+          } else {
+            setShowConsole((v) => !v);
+          }
+        }}
         spinInertia={spinInertia}
         onToggleSpinInertia={handleToggleSpinInertia}
         counts={activeObject?.session.counts || null}

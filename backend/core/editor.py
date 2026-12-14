@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import re
 import threading
 import uuid
@@ -29,7 +30,7 @@ from .superpose import (
     optimal_chain_mapping,
     rmsd,
 )
-from .plots import compute_secondary_structure_5state
+from .plots import _detect_bfactor_mode, compute_secondary_structure_5state
 from .rcsb_formats import check_non_coordinate_payload, parse_pdbml_bytes
 from .structure_io import (
     coords_fit_pdb,
@@ -50,6 +51,37 @@ from .structure_io import (
 
 MAX_UNDO = 30
 _RE_CHAIN_NAME = re.compile(r"^[A-Za-z0-9]{1,4}$")
+SUPPORTED_EXPORT_FORMATS_TEXT = ".pdb, .ent, .cif, .mmcif, .pdb.gz, .cif.gz, .mmcif.gz"
+
+
+def _infer_export_format(
+    fmt: Literal["pdb", "cif"] | None,
+    filename_hint: str = "",
+) -> tuple[Literal["pdb", "cif"], bool]:
+    """Infer ('pdb' | 'cif', is_gzip) from an explicit format or output filename extension."""
+    inner_name, is_gz = strip_gz_suffix(filename_hint) if filename_hint else ("", False)
+    ext = Path(inner_name).suffix.lower() if inner_name else ""
+    raw_ext_label = f"{ext}.gz" if (ext and is_gz) else (".gz" if is_gz else ext)
+
+    if ext:
+        if ext in {".cif", ".mmcif"}:
+            inferred: Literal["pdb", "cif"] = "cif"
+        elif is_pdb_like_ext(ext):
+            inferred = "pdb"
+        else:
+            raise EditorError(
+                f"Unsupported export format '{raw_ext_label}'. "
+                f"Supported export formats: {SUPPORTED_EXPORT_FORMATS_TEXT}."
+            )
+    elif is_gz:
+        raise EditorError(
+            f"Unsupported export format '{raw_ext_label}'. "
+            f"Supported export formats: {SUPPORTED_EXPORT_FORMATS_TEXT}."
+        )
+    else:
+        inferred = "pdb"
+
+    return (fmt if fmt is not None else inferred), is_gz
 
 
 def _ca_xyz(atoms: list[Any]) -> np.ndarray:
@@ -91,8 +123,17 @@ def _res_icode(res: gemmi.Residue) -> str:
 
 
 def _residue_key_tuple(item: dict[str, Any]) -> tuple[str, int, str]:
+    if not isinstance(item, dict):
+        raise EditorError(f"Invalid residue key (expected an object with 'chain' and 'seq'): {item!r}")
+    if "chain" not in item or item.get("chain") is None or str(item.get("chain")).strip() == "":
+        raise EditorError(f"Residue key is missing 'chain': {item!r}")
+    if "seq" not in item or item.get("seq") is None:
+        raise EditorError(f"Residue key is missing 'seq': {item!r}")
+    try:
+        seq = int(item["seq"])
+    except (TypeError, ValueError) as exc:
+        raise EditorError(f"Residue key has a non-integer 'seq': {item.get('seq')!r}") from exc
     chain = str(item["chain"])
-    seq = int(item["seq"])
     icode = str(item.get("icode") or "").strip()
     return (chain, seq, icode)
 
@@ -153,7 +194,11 @@ class EditorSessionStore:
             out: list[dict[str, Any]] = []
             for sess in self._sessions.values():
                 has_model = bool(sess.editable and sess.structure is not None and len(sess.structure) > 0)
-                chain_count = len(sess.structure[0]) if has_model and sess.structure is not None else 0
+                chain_count = (
+                    len(dict.fromkeys(ch.name for ch in sess.structure[0]))
+                    if has_model and sess.structure is not None
+                    else 0
+                )
                 res_count = (
                     sum(len(ch) for ch in sess.structure[0])
                     if has_model and sess.structure is not None
@@ -328,7 +373,7 @@ class EditorSessionStore:
         if len(st) > 1:
             del st[1:]
         st.name = stem
-        st.setup_entities()
+        self._refresh_entities(st)
 
         sess = EditorSession(
             session_id=sid,
@@ -365,7 +410,7 @@ class EditorSessionStore:
         if len(st) > 1:
             del st[1:]
         st.name = stem
-        st.setup_entities()
+        self._refresh_entities(st)
         sess = EditorSession(
             session_id=sid,
             name=stem,
@@ -432,7 +477,10 @@ class EditorSessionStore:
 
     def _refresh_entities(self, st: gemmi.Structure) -> None:
         st.remove_empty_chains()
+        st.merge_chain_parts()
         st.entities.clear()
+        # Freshly parsed files may lack entity_type; assign_subchains(force=True) requires it.
+        st.add_entity_types(True)
         st.assign_subchains(force=True)
         st.setup_entities()
 
@@ -891,48 +939,128 @@ class EditorSessionStore:
             sess.edited = True
             return self._serialize(sess)
 
+    def _filter_structure_to_selection(
+        self,
+        st_src: gemmi.Structure,
+        residues: list[dict[str, Any]],
+    ) -> gemmi.Structure:
+        """Return a non-destructive clone containing only the selected residues (and optional atom subsets)."""
+        if len(residues) == 0:
+            raise EditorError("Selection matched 0 residues; nothing to save.")
+
+        # Map (chain, seq, icode) -> (allowed_resns_or_None, allowed_atoms_or_None).
+        # None means all residue names / all atoms at that residue key are included.
+        resn_filters: dict[tuple[str, int, str], set[str] | None] = {}
+        atom_filters: dict[tuple[str, int, str], set[str] | None] = {}
+        for item in residues:
+            key = _residue_key_tuple(item)
+            raw_resn = str(item.get("resn") or "").strip().upper()
+            if key not in resn_filters:
+                resn_filters[key] = {raw_resn} if raw_resn else None
+            elif resn_filters[key] is not None:
+                if raw_resn:
+                    resn_filters[key].add(raw_resn)
+                else:
+                    resn_filters[key] = None
+
+            raw_atoms = item.get("atoms")
+            atom_set = (
+                {str(a).strip().upper() for a in raw_atoms if str(a).strip()}
+                if isinstance(raw_atoms, list) and len(raw_atoms) > 0
+                else None
+            )
+            if key not in atom_filters:
+                atom_filters[key] = atom_set
+            elif atom_filters[key] is not None:
+                if atom_set is not None:
+                    atom_filters[key].update(atom_set)
+                else:
+                    atom_filters[key] = None
+
+        work = st_src.clone()
+        if len(work) == 0:
+            raise EditorError("Structure contains no models")
+        model = work[0]
+        for ch in model:
+            for r_idx in range(len(ch) - 1, -1, -1):
+                res = ch[r_idx]
+                key = (ch.name, res.seqid.num, _res_icode(res))
+                if key not in atom_filters:
+                    del ch[r_idx]
+                    continue
+                allowed_resns = resn_filters.get(key)
+                if allowed_resns is not None and res.name.strip().upper() not in allowed_resns:
+                    del ch[r_idx]
+                    continue
+                allowed_atoms = atom_filters.get(key)
+                if allowed_atoms is not None:
+                    for a_idx in range(len(res) - 1, -1, -1):
+                        if res[a_idx].name.strip().upper() not in allowed_atoms:
+                            del res[a_idx]
+                    if len(res) == 0:
+                        del ch[r_idx]
+
+        self._refresh_entities(work)
+        if len(work) == 0 or sum(len(r) for c in work[0] for r in c) == 0:
+            raise EditorError("Selection matched 0 atoms in structure; nothing to save.")
+        return work
+
     def export_bytes(
         self,
         session_id: str,
         fmt: Literal["pdb", "cif"] | None = None,
         filename_hint: str = "",
+        residues: list[dict[str, Any]] | None = None,
     ) -> tuple[bytes, str, list[str]]:
         with self._lock:
             sess = self._get(session_id)
             if not sess.editable or sess.structure is None:
+                if residues is not None:
+                    raise EditorError(
+                        f"'{sess.name}' is loaded in view-only mode ({sess.raw_format}); "
+                        "selection-scoped export requires PDB or mmCIF format."
+                    )
+                if filename_hint:
+                    ext = Path(filename_hint).suffix.lstrip(".").lower()
+                    if ext and ext != sess.raw_format.lower():
+                        raise EditorError(
+                            f"'{sess.name}' is view-only ({sess.raw_format}) and cannot be exported as '.{ext}'."
+                        )
                 return sess.raw_text.encode("utf-8"), sess.raw_format, []
 
-            resolved_fmt = fmt
-            if resolved_fmt is None:
-                ext = Path(filename_hint).suffix.lower() if filename_hint else ""
-                if ext in {".cif", ".mmcif"}:
-                    resolved_fmt = "cif"
-                else:
-                    resolved_fmt = "pdb"
+            resolved_fmt, is_gz = _infer_export_format(fmt, filename_hint)
+            target_st = (
+                self._filter_structure_to_selection(sess.structure, residues)
+                if residues is not None
+                else sess.structure
+            )
 
             if resolved_fmt == "cif":
-                doc = prepare_mmcif(sess.structure, sess.name)
-                return doc.as_string().encode("utf-8"), "cif", []
+                doc = prepare_mmcif(target_st, sess.name)
+                raw = doc.as_string().encode("utf-8")
+                return (gzip.compress(raw) if is_gz else raw), "cif", []
 
-            pdb_st, _, _, warnings = _normalize_chains_for_pdb(sess.structure)
+            pdb_st, _, _, warnings = _normalize_chains_for_pdb(target_st)
             if not coords_fit_pdb(pdb_st):
                 warnings = list(warnings) + [
                     "Coordinates fall outside the PDB format range (-999.999..9999.999 Å) and were written "
                     "with reduced precision; save as mmCIF (.cif) to keep full precision."
                 ]
-            return pdb_st.make_pdb_string().encode("utf-8"), "pdb", warnings
+            raw = pdb_st.make_pdb_string().encode("utf-8")
+            return (gzip.compress(raw) if is_gz else raw), "pdb", warnings
 
     def save_to_path(
         self,
         session_id: str,
         output_path: Path,
         fmt: Literal["pdb", "cif"] | None = None,
+        residues: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        raw_bytes, used_fmt, warnings = self.export_bytes(
-            session_id, fmt=fmt, filename_hint=output_path.name
-        )
         if output_path.exists() and output_path.is_dir():
             raise EditorError(f"Output path is a directory, not a file: {output_path}")
+        raw_bytes, used_fmt, warnings = self.export_bytes(
+            session_id, fmt=fmt, filename_hint=output_path.name, residues=residues
+        )
         try:
             output_path.parent.mkdir(parents=True, exist_ok=True)
             output_path.write_bytes(raw_bytes)
@@ -1424,13 +1552,15 @@ class EditorSessionStore:
         ligand_count = 0
         hydrogen_count = 0
         chains_summary: list[dict[str, Any]] = []
+        ca_b_vals: list[float] = []
         ss_map = compute_secondary_structure_5state(st) if model is not None else {}
 
         if model is not None:
+            chains_by_name: dict[str, list[dict[str, Any]]] = {}
             for ch in model:
                 poly = ch.get_polymer()
                 poly_subchain = poly.subchain_id() if poly else None
-                res_list: list[dict[str, Any]] = []
+                res_list = chains_by_name.setdefault(ch.name, [])
                 for res in ch:
                     total_residues += 1
                     is_wat = res.is_water()
@@ -1448,6 +1578,8 @@ class EditorSessionStore:
                         total_atoms += 1
                         if atom.is_hydrogen():
                             hydrogen_count += 1
+                        elif atom.name == "CA" and not is_het:
+                            ca_b_vals.append(atom.b_iso)
 
                     ic = _res_icode(res)
                     res_list.append(
@@ -1461,7 +1593,10 @@ class EditorSessionStore:
                             "ss": ss_map.get((ch.name, res.seqid.num, ic), "C"),
                         }
                     )
-                chains_summary.append({"name": ch.name, "residues": res_list})
+            chains_summary = [
+                {"name": ch_name, "residues": res_items}
+                for ch_name, res_items in chains_by_name.items()
+            ]
 
         if model is not None and pdb_text_is_lossless(st):
             data = st.make_pdb_string()
@@ -1469,6 +1604,8 @@ class EditorSessionStore:
         else:
             data = prepare_mmcif(st, sess.name).as_string()
             fmt = "cif"
+
+        bfactor = _bfactor_info(st, sess.name, sess.source_path, ca_b_vals)
 
         return {
             "session_id": sess.session_id,
@@ -1490,7 +1627,48 @@ class EditorSessionStore:
             "can_redo": len(sess.redo_stack) > 0,
             "history": list(sess.history),
             "warnings": list(sess.warnings),
+            "bfactor": bfactor,
         }
+
+
+def _experimental_method(st: gemmi.Structure) -> str:
+    """Experimental method recorded in the header (EXPDTA / _exptl.method), or ''."""
+    try:
+        methods = [e.method for e in st.meta.experiments if e.method]
+        if methods:
+            return "; ".join(dict.fromkeys(m.strip().upper() for m in methods))
+    except Exception:
+        pass
+    try:
+        for key in ("_exptl.method", "_exptl.method.0"):
+            val = st.info.get(key) if hasattr(st.info, "get") else None
+            if val:
+                return str(val).strip("'\" ").upper()
+    except Exception:
+        pass
+    return ""
+
+
+def _bfactor_info(st: gemmi.Structure, name: str, source_path: str, ca_b: list[float]) -> dict[str, Any]:
+    """Classify the B-factor column as AlphaFold-style pLDDT (0-100 confidence) or experimental
+    thermal displacement, so the UI can warn before mapping B-factors onto the pLDDT palette."""
+    method = _experimental_method(st)
+    if not ca_b:
+        return {"kind": "none", "min": None, "max": None, "mean": None, "method": method}
+    kind = _detect_bfactor_mode(st, name, source_path or "", ca_b)
+    if method and any(m in method for m in ("X-RAY", "ELECTRON", "NMR", "NEUTRON", "FIBER")):
+        kind = "bfactor"
+    arr = np.asarray(ca_b, dtype=np.float64)
+    return {
+        "kind": "plddt" if kind == "plddt" else "experimental",
+        "min": round(float(arr.min()), 2),
+        "max": round(float(arr.max()), 2),
+        "mean": round(float(arr.mean()), 2),
+        # Robust colour range for thermal B-factors (outliers would otherwise flatten the gradient).
+        "p05": round(float(np.percentile(arr, 5)), 2),
+        "p95": round(float(np.percentile(arr, 95)), 2),
+        "method": method,
+    }
 
 
 SESSIONS = EditorSessionStore()

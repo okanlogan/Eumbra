@@ -167,6 +167,7 @@ export default function RepresentationsPanel({
                     <option value="ss_vmd">By SecStruct (5-State)</option>
                     <option value="bfactor">By B-Factor</option>
                     <option value="plddt">By pLDDT</option>
+                    <option value="bfactor_thermal">By B-Factor (Thermal)</option>
                     <option value="rainbow">Rainbow (N-&gt;C)</option>
                     <option value="solid">Solid</option>
                   </select>

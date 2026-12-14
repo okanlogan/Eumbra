@@ -11,6 +11,7 @@ export type ParsedCommand =
   | { type: "eumbra" }
   | { type: "easter_42" }
   | { type: "gpu" }
+  | { type: "pwd" }
   | { type: "ls" }
   | { type: "load"; path: string }
   | { type: "fetch"; query: string }
@@ -41,7 +42,7 @@ export type ParsedCommand =
   | { type: "count_residues"; expr?: string }
   | { type: "preset"; preset: VisualPreset }
   | { type: "png"; filename?: string }
-  | { type: "save"; path?: string }
+  | { type: "save"; path?: string; selection?: string }
   | { type: "save_session"; path?: string }
   | { type: "load_session"; path: string }
   | { type: "bg_color"; color: string }
@@ -85,20 +86,20 @@ export const EASTER_EGG_42_LINES: readonly string[] = [
 
 export const COMMAND_HELP_LINES = [
   "Eumbra Command Console — Supported Commands (Tab to autocomplete, 'help <cmd>' for details):",
-  "  load <path> | fetch <pdb/uniprot> | save [path] | save_session [path] | load_session <path> | png [file] | docs",
+  "  load <path> | fetch <pdb/uniprot> | save [path[, sel]] | pwd | save_session [path] | load_session <path> | png [file] | docs",
   "  align / fit [mobile, target] | rms / rms_cur [obj1[/ch], obj2[/ch]] | rms_chains [mobile, target]",
   "  select [name,] <expr> | create / extract <new>, <sel> | split_chains [obj] | delete <obj|sel|all> | reinitialize",
   "  alter <sel>, chain='X' | match_chains [mobile, target[, rmsd|tm]] (relabel chains to optimal mapping)",
   "  show | hide | as <cartoon|sticks|surface|spheres|lines|ball_stick> [, <sel>]",
   "  color <scheme|color> [, <obj chain X|obj and sel|obj/X|sel>] | set_color <name>, [r,g,b] | util.cbc | util.cnc",
-  "  label <sel> [, <resn|resi|chain|name>] | unlabel | remove solvent|hydrogens|hetatm|<sel>",
+  "  label <sel> [, <resn|resi|chain|name>] | unlabel | remove solvent|hydrogens|hetatm|ligand|<sel>",
   "  orient [sel] | zoom [sel] | center [sel] | reset | undo | redo",
   "  turn / move <x|y|z>, <val> | rock | clip <slab|near|far>, <val> | get_view | set_view <arr>",
   "  dist [name,] <s1>, <s2> | measure sasa [sel] | count_atoms [sel] | count_residues [sel]",
-  "  preset <cartoon|secstruct|surface|atoms|sticks|publication> | bg_color <color>",
+  "  preset <cartoon|secstruct|surface|atoms|sticks|ligand|publication> | bg_color <color>",
   "  @<file.pml> | run <file.pml|py> | source / vmd_run <file.tcl> | pymol_run <file>",
   "  ramachandran | contactmap [cutoff] | profiles (or bfactor) | gpu / sysinfo | alias <short>, <cmd> | clear",
-  "  rock | spin_inertia [on|off|toggle] (flick-to-spin after a fast left-drag release)",
+  "  rock | spin_inertia [on|off|toggle] (damped flick-to-spin after a fast left-drag release)",
 ];
 
 export const COMMAND_TOPIC_HELP: Record<string, string[]> = {
@@ -115,9 +116,17 @@ export const COMMAND_TOPIC_HELP: Record<string, string[]> = {
   ],
   spin_inertia: [
     "Usage: spin_inertia [on|off|toggle]   (alias: flick_spin)",
-    "  VMD-style flick-to-spin: a fast left-drag release keeps the scene rotating until the next click.",
-    "  Without an argument prints the current state. Remembered across restarts; defaults to off",
-    "  when the OS requests reduced motion.",
+    "  Damped flick-to-spin: a fast left-drag release spins proportionally to flick speed and decelerates",
+    "  smoothly to rest over ~2-4 s (any click stops immediately). Remembered across restarts.",
+  ],
+  pwd: [
+    "Usage: pwd",
+    "  Print the current working / default save directory used for relative 'save' and 'save_session' paths.",
+  ],
+  save: [
+    "Usage: save [<filepath> [, <selection_or_object>]]",
+    "  Export full structure or only matching atoms/residues of a selection (e.g. 'save lig.pdb, sele' or 'save lig.cif, ligand').",
+    "  Supported export formats: .pdb, .ent, .cif, .mmcif, .pdb.gz, .cif.gz, .mmcif.gz.",
   ],
   load: ["Usage: load <path>", "  Example: load C:/structures/4L0P.pdb"],
   save_session: [
@@ -200,7 +209,10 @@ export const COMMAND_TOPIC_HELP: Record<string, string[]> = {
     "  Coloring one chain creates/updates a copy object '<obj>_chain_<X>' (e.g. 'colour green, 5FJV chain A' -> 5FJV_chain_A).",
     "  The parent keeps every atom; hide or delete the copy and the parent shows that chain again. Only 'extract' removes atoms.",
   ],
-  preset: ["Usage: preset <cartoon|secstruct|surface|atoms|sticks|publication>", "  Apply 1-click visual preset. Example: preset secstruct"],
+  preset: [
+    "Usage: preset <cartoon|secstruct|surface|atoms|sticks|ligand|publication>",
+    "  Apply 1-click visual preset (e.g. 'preset ligand' for binding-pocket sticks + ligand ball-and-stick).",
+  ],
   alias: ["Usage: alias <shortcut>, <command>", "  Define console shortcut (or run bare 'alias' to list shortcuts). Example: alias cbc, util.cbc"],
   run: ["Usage: run <script.pml | script.py>", "  Execute .pml macro line-by-line or run .py script in Eumbra's Python environment."],
   source: ["Usage: source <script.tcl>", "  Execute VMD TCL script via configured headless VMD ('vmd -dispdev text -e ...')."],
@@ -218,6 +230,73 @@ function stripOuterQuotes(raw: string): string {
     return t.slice(1, -1).trim();
   }
   return t;
+}
+
+/** Split `raw` on the first top-level comma outside single or double quotes. */
+export function splitFirstCommaRespectingQuotes(raw: string): [string, string | undefined] {
+  let inSq = false;
+  let inDq = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === "'" && !inDq) {
+      inSq = !inSq;
+    } else if (ch === '"' && !inSq) {
+      inDq = !inDq;
+    } else if (ch === "," && !inSq && !inDq) {
+      return [raw.slice(0, i).trim(), raw.slice(i + 1).trim()];
+    }
+  }
+  return [raw.trim(), undefined];
+}
+
+export const SUPPORTED_SAVE_FORMATS_TEXT =
+  ".pdb, .ent, .cif, .mmcif, .pdb.gz, .cif.gz, .mmcif.gz";
+
+const SAVE_ARCHIVE_GZIP_EXTS = [".tar.gz", ".tgz"];
+
+/**
+ * Infer coordinate export format (`"pdb"` or `"cif"`) from an output file path.
+ * Throws a clear error listing supported export formats when an unsupported extension (e.g. `.mol2`) is requested.
+ */
+export function inferSaveFormat(filepath: string): { format: "pdb" | "cif"; isGz: boolean } {
+  const trimmed = filepath.trim();
+  const baseName = trimmed.split(/[\\/]/).pop() || trimmed;
+  const lower = baseName.toLowerCase();
+  for (const arch of SAVE_ARCHIVE_GZIP_EXTS) {
+    if (lower.endsWith(arch)) {
+      throw new Error(
+        `Unsupported export format '${arch}'. Supported export formats: ${SUPPORTED_SAVE_FORMATS_TEXT}.`
+      );
+    }
+  }
+  const isGz = lower.endsWith(".gz");
+  const inner = isGz ? baseName.slice(0, -3) : baseName;
+  const dotIdx = inner.lastIndexOf(".");
+  const ext = dotIdx > 0 ? inner.slice(dotIdx).toLowerCase() : "";
+  const extLabel = ext ? `${ext}${isGz ? ".gz" : ""}` : isGz ? ".gz" : "";
+
+  if (!ext) {
+    if (isGz) {
+      throw new Error(
+        `Unsupported export format '${extLabel}'. Supported export formats: ${SUPPORTED_SAVE_FORMATS_TEXT}.`
+      );
+    }
+    return { format: "pdb", isGz: false };
+  }
+  if (ext === ".cif" || ext === ".mmcif") {
+    return { format: "cif", isGz };
+  }
+  if (ext === ".pdb" || ext === ".ent" || /^\.pdb[1-9]$/.test(ext)) {
+    return { format: "pdb", isGz };
+  }
+  if (ext === ".eumbra") {
+    throw new Error(
+      `'.eumbra' is a full workspace session format — use 'save_session ${trimmed}' instead. Supported coordinate export formats: ${SUPPORTED_SAVE_FORMATS_TEXT}.`
+    );
+  }
+  throw new Error(
+    `Unsupported export format '${extLabel}'. Supported export formats: ${SUPPORTED_SAVE_FORMATS_TEXT}.`
+  );
 }
 
 export function splitCommandStatements(rawInput: string): string[] {
@@ -324,6 +403,10 @@ export function parseCommand(rawInput: string): ParsedCommand {
   if (cmd === "eumbra") return { type: "eumbra" };
   if (cmd === "42") return { type: "easter_42" };
   if (cmd === "gpu" || cmd === "sysinfo") return { type: "gpu" };
+  if (cmd === "pwd") {
+    if (rest) throw new Error("Usage: pwd");
+    return { type: "pwd" };
+  }
   if (cmd === "spin_inertia" || cmd === "flick_spin") {
     const arg = stripOuterQuotes(rest).toLowerCase();
     if (!arg) return { type: "spin_inertia" };
@@ -563,6 +646,8 @@ export function parseCommand(rawInput: string): ParsedCommand {
       "vmd",
       "bfactor",
       "b",
+      "bfactor_thermal",
+      "thermal",
       "plddt",
       "rainbow",
       "spectrum",
@@ -612,6 +697,9 @@ export function parseCommand(rawInput: string): ParsedCommand {
       return { type: "color", colorMethod: "ss_vmd", expr };
     }
     if (colTok === "bfactor" || colTok === "b") return { type: "color", colorMethod: "bfactor", expr };
+    if (colTok === "bfactor_thermal" || colTok === "thermal") {
+      return { type: "color", colorMethod: "bfactor_thermal", expr };
+    }
     if (colTok === "plddt") return { type: "color", colorMethod: "plddt", expr };
     if (colTok === "rainbow" || colTok === "spectrum" || colTok === "chainbow") {
       return { type: "color", colorMethod: "rainbow", expr };
@@ -688,12 +776,17 @@ export function parseCommand(rawInput: string): ParsedCommand {
       sticks: "licorice",
       stick: "licorice",
       licorice: "licorice",
+      ligand: "ligand",
+      ligands: "ligand",
+      ligand_site: "ligand",
+      binding_site: "ligand",
+      pocket: "ligand",
       publication: "publication",
       pub: "publication",
     };
     const matched = map[k];
     if (!matched) {
-      throw new Error("Usage: preset <cartoon|secstruct|surface|atoms|sticks|publication>");
+      throw new Error("Usage: preset <cartoon|secstruct|surface|atoms|sticks|ligand|publication>");
     }
     return { type: "preset", preset: matched };
   }
@@ -703,7 +796,20 @@ export function parseCommand(rawInput: string): ParsedCommand {
   }
 
   if (cmd === "save") {
-    return { type: "save", path: rest ? stripOuterQuotes(rest) : undefined };
+    if (!rest) return { type: "save" };
+    const [rawPath, rawSel] = splitFirstCommaRespectingQuotes(rest);
+    const cleanPath = stripOuterQuotes(rawPath);
+    if (!cleanPath) {
+      throw new Error("Usage: save [<filepath> [, <selection_or_object>]]");
+    }
+    if (rawSel !== undefined) {
+      const cleanSel = stripOuterQuotes(rawSel);
+      if (!cleanSel) {
+        throw new Error("Usage: save <filepath> [, <selection_or_object>]");
+      }
+      return { type: "save", path: cleanPath, selection: cleanSel };
+    }
+    return { type: "save", path: cleanPath };
   }
 
   if (cmd === "save_session") {

@@ -191,10 +191,11 @@ class AppConfig:
     tool_paths: dict[str, str] = field(
         default_factory=lambda: {tool_id: "" for tool_id in TOOL_IDS}
     )
-    use_pymol_rmsd: bool = False
-    use_vmd_sasa: bool = False
     worker_count: int = 0  # 0 means auto: max(1, cpu_count - 1)
     recent_sessions: list[str] = field(default_factory=list)
+    console_window: dict[str, Any] = field(default_factory=dict)
+    # Pop-out console window opacity on Windows (WinForms Form.Opacity), clamped to 0.3-1.0.
+    console_opacity: float = 0.84
 
     def resolved_worker_count(self) -> int:
         if self.worker_count and self.worker_count > 0:
@@ -233,12 +234,22 @@ def load_config() -> AppConfig:
                     if len(recent_list) >= 5:
                         break
 
+        raw_console = raw.get("console_window")
+        console_prefs: dict[str, Any] = {}
+        if isinstance(raw_console, dict):
+            for key in ("x", "y", "width", "height"):
+                val = raw_console.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    console_prefs[key] = int(val)
+            if isinstance(raw_console.get("on_top"), bool):
+                console_prefs["on_top"] = raw_console["on_top"]
+
         return AppConfig(
             tool_paths=merged_paths,
-            use_pymol_rmsd=bool(raw.get("use_pymol_rmsd", False)),
-            use_vmd_sasa=bool(raw.get("use_vmd_sasa", False)),
             worker_count=int(raw.get("worker_count", 0) or 0),
             recent_sessions=recent_list,
+            console_window=console_prefs,
+            console_opacity=_clamp_console_opacity(raw.get("console_opacity", DEFAULT_CONSOLE_OPACITY)),
         )
 
 
@@ -259,8 +270,6 @@ def save_config(cfg: AppConfig) -> AppConfig:
 def update_config(
     *,
     tool_paths: dict[str, str] | None = None,
-    use_pymol_rmsd: bool | None = None,
-    use_vmd_sasa: bool | None = None,
     worker_count: int | None = None,
 ) -> AppConfig:
     """Update specific configuration fields and save."""
@@ -270,10 +279,6 @@ def update_config(
             for k, v in tool_paths.items():
                 if k in cfg.tool_paths:
                     cfg.tool_paths[k] = (v or "").strip()
-        if use_pymol_rmsd is not None:
-            cfg.use_pymol_rmsd = bool(use_pymol_rmsd)
-        if use_vmd_sasa is not None:
-            cfg.use_vmd_sasa = bool(use_vmd_sasa)
         if worker_count is not None:
             cfg.worker_count = max(0, int(worker_count))
         return save_config(cfg)
@@ -305,3 +310,56 @@ def record_recent_session(session_path: Path | str) -> list[dict[str, Any]]:
         cfg.recent_sessions = deduped
         save_config(cfg)
         return get_recent_sessions()
+
+
+DEFAULT_CONSOLE_OPACITY = 0.84
+
+
+def _clamp_console_opacity(value: Any) -> float:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_CONSOLE_OPACITY
+    if v != v:  # NaN
+        return DEFAULT_CONSOLE_OPACITY
+    return round(min(1.0, max(0.3, v)), 3)
+
+
+def get_console_opacity() -> float:
+    """Pop-out console opacity from config.json (``console_opacity``, default 0.84)."""
+    with _CONFIG_LOCK:
+        return load_config().console_opacity
+
+
+def get_console_window_prefs() -> dict[str, Any]:
+    """Return persisted native pop-out console geometry and Always-on-Top state."""
+    with _CONFIG_LOCK:
+        cfg = load_config()
+        return dict(cfg.console_window)
+
+
+def update_console_window_prefs(
+    *,
+    x: int | None = None,
+    y: int | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    on_top: bool | None = None,
+) -> dict[str, Any]:
+    """Update and persist native pop-out console window bounds / Always-on-Top preference."""
+    with _CONFIG_LOCK:
+        cfg = load_config()
+        prefs = dict(cfg.console_window)
+        if x is not None:
+            prefs["x"] = int(x)
+        if y is not None:
+            prefs["y"] = int(y)
+        if width is not None:
+            prefs["width"] = int(width)
+        if height is not None:
+            prefs["height"] = int(height)
+        if on_top is not None:
+            prefs["on_top"] = bool(on_top)
+        cfg.console_window = prefs
+        save_config(cfg)
+        return dict(prefs)

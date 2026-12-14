@@ -53,6 +53,7 @@ export const CONSOLE_COMMAND_NAMES: string[] = [
   "png",
   "preset",
   "profiles",
+  "pwd",
   "pymol_run",
   "ramachandran",
   "redo",
@@ -91,8 +92,12 @@ const ALL_PYMOL_COLOR_NAMES: string[] = PYMOL_COLOR_GROUPS.flatMap((g) =>
 const SELECTION_KEYWORDS: string[] = [
   "all",
   "protein",
+  "ligand",
+  "ligands",
+  "organic",
   "hetatm",
   "water",
+  "solvent",
   "hydrogen",
   "backbone",
   "sidechain",
@@ -169,6 +174,7 @@ function buildCandidates(cmdRaw: string, hasCommaBefore: boolean, ctx: Autocompl
         "ss",
         "ss_5state",
         "bfactor",
+        "bfactor_thermal",
         "plddt",
         "rainbow",
         ...customColors,
@@ -200,7 +206,11 @@ function buildCandidates(cmdRaw: string, hasCommaBefore: boolean, ctx: Autocompl
   }
 
   if (cmd === "preset") {
-    return ["cartoon", "secstruct", "surface", "atoms", "sticks", "publication"];
+    return ["cartoon", "secstruct", "surface", "atoms", "sticks", "ligand", "publication"];
+  }
+
+  if (cmd === "save") {
+    return hasCommaBefore ? dedupPreserve([...baseDynamic, ...SELECTION_KEYWORDS]) : [];
   }
 
   if (cmd === "mol") {

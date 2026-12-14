@@ -24,7 +24,16 @@ import webview
 
 from backend.app import create_app
 from backend.api.sessions import set_launch_session_path
-from backend.config import APP_VERSION, get_data_dir, get_resource_root, get_user_documents_dir, is_frozen
+from backend.config import (
+    APP_VERSION,
+    get_console_opacity,
+    get_console_window_prefs,
+    get_data_dir,
+    get_resource_root,
+    get_user_documents_dir,
+    is_frozen,
+    update_console_window_prefs,
+)
 from backend.platform_support import (
     apply_windows_icon_async,
     icon_paths,
@@ -36,6 +45,11 @@ from backend.platform_support import (
 
 MAIN_WINDOW_TITLE = "Eumbra — Fovea 3D Workbench"
 PLOTS_WINDOW_TITLE = "Eumbra — Fovea Plots"
+CONSOLE_WINDOW_TITLE = "Eumbra — Console"
+CONSOLE_DEFAULT_WIDTH = 780
+CONSOLE_DEFAULT_HEIGHT = 360
+CONSOLE_MIN_WIDTH = 420
+CONSOLE_MIN_HEIGHT = 200
 
 
 def _resolve_runtime_icons() -> Path | None:
@@ -87,16 +101,332 @@ def _dialog_enum(name: str, legacy_name: str):
     return getattr(webview, legacy_name)
 
 
+
+def apply_window_opacity(win: "webview.Window", opacity: float) -> None:
+    """Set WinForms ``Form.Opacity`` on the window's UI thread (Windows only; no-op elsewhere).
+
+    A layered top-level window keeps its native frame, title bar and Windows Snap; only the
+    whole window becomes slightly see-through. Marshalled with ``BeginInvoke`` so the caller
+    (js_api worker thread / event thread) never blocks on the UI thread.
+    """
+    native = getattr(win, "native", None)
+    if sys.platform != "win32" or native is None or not hasattr(native, "BeginInvoke"):
+        return
+    value = min(1.0, max(0.3, float(opacity)))
+
+    def _apply():
+        try:
+            native.Opacity = value
+        except Exception:
+            pass
+        return None
+
+    try:
+        from System import Func, Type  # pythonnet (WinForms backend)
+
+        native.BeginInvoke(Func[Type](_apply))
+    except Exception:
+        pass
+
 class DesktopCoordinator:
-    """Coordinates the main Workbench window and dedicated Plots child window."""
+    """Coordinates the main Workbench window and dedicated child windows (Plots & Console)."""
 
     def __init__(self, base_url: str, win_ico_path: Path | None = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.win_ico_path = win_ico_path
         self.main_window: webview.Window | None = None
         self.plots_window: webview.Window | None = None
+        self.console_window: webview.Window | None = None
         self._smoke_folder: str | None = None
-        self._lock = threading.Lock()
+        self._shutting_down: bool = False
+        # Re-entrant: open_console_window() -> _schedule_console_prefs_save() re-acquires it.
+        self._lock = threading.RLock()
+        # Serializes open_console_window(); never acquired from UI-thread event handlers.
+        self._console_open_lock = threading.Lock()
+        self._console_bounds: dict[str, int | bool] = {}
+        self._console_save_timer: threading.Timer | None = None
+        try:
+            saved = get_console_window_prefs()
+            for key in ("x", "y", "width", "height"):
+                val = saved.get(key)
+                if isinstance(val, int) and not isinstance(val, bool):
+                    self._console_bounds[key] = val
+            if isinstance(saved.get("on_top"), bool):
+                self._console_bounds["on_top"] = saved["on_top"]
+        except Exception:
+            pass
+
+    def _flush_console_prefs(self) -> None:
+        with self._lock:
+            timer = self._console_save_timer
+            self._console_save_timer = None
+            snap = dict(self._console_bounds)
+        if timer is not None:
+            timer.cancel()
+        if not snap:
+            return
+        try:
+            update_console_window_prefs(
+                x=snap["x"] if isinstance(snap.get("x"), int) and not isinstance(snap.get("x"), bool) else None,
+                y=snap["y"] if isinstance(snap.get("y"), int) and not isinstance(snap.get("y"), bool) else None,
+                width=snap["width"] if isinstance(snap.get("width"), int) and not isinstance(snap.get("width"), bool) else None,
+                height=snap["height"] if isinstance(snap.get("height"), int) and not isinstance(snap.get("height"), bool) else None,
+                on_top=snap["on_top"] if isinstance(snap.get("on_top"), bool) else None,
+            )
+        except Exception:
+            pass
+
+    def _schedule_console_prefs_save(self) -> None:
+        with self._lock:
+            if self._console_save_timer is not None:
+                self._console_save_timer.cancel()
+            t = threading.Timer(0.25, self._flush_console_prefs)
+            t.daemon = True
+            self._console_save_timer = t
+            t.start()
+
+    @staticmethod
+    def _sanitize_console_position(
+        x: int | None, y: int | None, width: int, height: int
+    ) -> tuple[int | None, int | None]:
+        if x is None or y is None or x <= -16000 or y <= -16000:
+            return None, None
+        screens = getattr(webview, "screens", None) or []
+        if screens:
+            visible_on_any = False
+            for scr in screens:
+                try:
+                    sx, sy = int(scr.x), int(scr.y)
+                    sw, sh = int(scr.width), int(scr.height)
+                except Exception:
+                    continue
+                if sw <= 0 or sh <= 0:
+                    continue
+                ix0 = max(x, sx)
+                iy0 = max(y, sy)
+                ix1 = min(x + width, sx + sw)
+                iy1 = min(y + 48, sy + sh)
+                if (ix1 - ix0) >= 64 and (iy1 - iy0) >= 24:
+                    visible_on_any = True
+                    break
+            if not visible_on_any:
+                return None, None
+        return x, y
+
+    def _on_console_moved(self, x: float, y: float) -> None:
+        ix, iy = int(x), int(y)
+        if ix <= -16000 or iy <= -16000:
+            return
+        with self._lock:
+            self._console_bounds["x"] = ix
+            self._console_bounds["y"] = iy
+        self._schedule_console_prefs_save()
+
+    def _on_console_resized(self, width: float, height: float) -> None:
+        iw, ih = int(width), int(height)
+        if iw < CONSOLE_MIN_WIDTH or ih < CONSOLE_MIN_HEIGHT:
+            return
+        with self._lock:
+            self._console_bounds["width"] = iw
+            self._console_bounds["height"] = ih
+        self._schedule_console_prefs_save()
+
+    def _notify_main_console_closed(self) -> None:
+        with self._lock:
+            if self._shutting_down:
+                return
+            mw = self.main_window
+        if mw is None or mw not in webview.windows:
+            return
+
+        def _deliver() -> None:
+            try:
+                mw.evaluate_js(
+                    "(() => {"
+                    " try { const ch = new BroadcastChannel('eumbra-console-sync'); ch.postMessage({ type: 'console:closed' }); ch.close(); } catch (_) {}"
+                    " try { window.dispatchEvent(new CustomEvent('eumbra:console-window-closed')); } catch (_) {}"
+                    " })()"
+                )
+            except Exception:
+                pass
+
+        threading.Thread(target=_deliver, daemon=True, name="eumbra-console-closed").start()
+
+    def _on_console_closed(self) -> None:
+        with self._lock:
+            self.console_window = None
+        self._schedule_console_prefs_save()
+        self._notify_main_console_closed()
+
+    def open_console_window(self, on_top: bool | None = None) -> bool:
+        # _console_open_lock serializes concurrent opens (e.g. a double-clicked pop-out button) so
+        # only one console window is ever created. It is never taken by UI-thread callbacks, so it
+        # can safely be held across window API calls; self._lock is only held for state access.
+        with self._console_open_lock:
+            return self._open_console_window_serialized(on_top)
+
+    def _open_console_window_serialized(self, on_top: bool | None) -> bool:
+        console_url = f"{self.base_url}/?popout=console"
+        try:
+            opacity = get_console_opacity()
+        except Exception:
+            opacity = 0.84
+        with self._lock:
+            saved_on_top = bool(self._console_bounds.get("on_top", False))
+            eff_on_top = saved_on_top if on_top is None else bool(on_top)
+            self._console_bounds["on_top"] = eff_on_top
+            existing = self.console_window
+            if existing is not None and existing not in webview.windows:
+                existing = None
+
+            raw_w = self._console_bounds.get("width")
+            raw_h = self._console_bounds.get("height")
+            raw_x = self._console_bounds.get("x")
+            raw_y = self._console_bounds.get("y")
+
+        if existing is not None:
+            # Window APIs are called outside self._lock (they may block on the UI thread).
+            try:
+                if getattr(existing, "minimized", False):
+                    existing.restore()
+                existing.show()
+                self._apply_on_top_async(existing, eff_on_top)
+                apply_window_opacity(existing, opacity)
+                self._schedule_console_prefs_save()
+                return True
+            except Exception:
+                with self._lock:
+                    if self.console_window is existing:
+                        self.console_window = None
+
+        width = max(
+            CONSOLE_MIN_WIDTH,
+            min(3840, int(raw_w) if isinstance(raw_w, int) and not isinstance(raw_w, bool) else CONSOLE_DEFAULT_WIDTH),
+        )
+        height = max(
+            CONSOLE_MIN_HEIGHT,
+            min(2160, int(raw_h) if isinstance(raw_h, int) and not isinstance(raw_h, bool) else CONSOLE_DEFAULT_HEIGHT),
+        )
+        pos_x, pos_y = self._sanitize_console_position(
+            int(raw_x) if isinstance(raw_x, int) and not isinstance(raw_x, bool) else None,
+            int(raw_y) if isinstance(raw_y, int) and not isinstance(raw_y, bool) else None,
+            width,
+            height,
+        )
+
+        console_api = JsApi(self)
+        cw = webview.create_window(
+            CONSOLE_WINDOW_TITLE,
+            console_url,
+            js_api=console_api,
+            width=width,
+            height=height,
+            x=pos_x,
+            y=pos_y,
+            min_size=(CONSOLE_MIN_WIDTH, CONSOLE_MIN_HEIGHT),
+            resizable=True,
+            on_top=eff_on_top,
+            background_color="#14110e",  # Eumbra console surface (no white flash on open)
+        )
+        if cw is None:
+            return False
+        console_api.bind_window(cw)
+        cw.events.moved += self._on_console_moved
+        cw.events.resized += self._on_console_resized
+        cw.events.closed += self._on_console_closed
+        shown_event = getattr(cw.events, "shown", None)
+        if shown_event is not None:
+            shown_event += lambda *_a: apply_window_opacity(cw, opacity)
+        if self.win_ico_path is not None:
+            apply_windows_icon_async(CONSOLE_WINDOW_TITLE, self.win_ico_path)
+        with self._lock:
+            self.console_window = cw
+
+        self._schedule_console_prefs_save()
+        return True
+
+    def close_console_window(self) -> bool:
+        with self._lock:
+            cw = self.console_window
+            self.console_window = None
+        if cw is not None and cw in webview.windows:
+            try:
+                cx = getattr(cw, "x", None)
+                cy = getattr(cw, "y", None)
+                cw_w = getattr(cw, "width", None)
+                cw_h = getattr(cw, "height", None)
+                with self._lock:
+                    if isinstance(cx, (int, float)) and int(cx) > -16000:
+                        self._console_bounds["x"] = int(cx)
+                    if isinstance(cy, (int, float)) and int(cy) > -16000:
+                        self._console_bounds["y"] = int(cy)
+                    if isinstance(cw_w, (int, float)) and int(cw_w) >= CONSOLE_MIN_WIDTH:
+                        self._console_bounds["width"] = int(cw_w)
+                    if isinstance(cw_h, (int, float)) and int(cw_h) >= CONSOLE_MIN_HEIGHT:
+                        self._console_bounds["height"] = int(cw_h)
+                self._schedule_console_prefs_save()
+            except Exception:
+                pass
+            try:
+                cw.destroy()
+                return True
+            except Exception:
+                return False
+        return False
+
+    @staticmethod
+    def _apply_on_top_async(win: "webview.Window", flag: bool) -> None:
+        """Apply Always-on-Top without blocking the caller (never call with self._lock held).
+
+        pywebview's WinForms backend sets ``Form.TopMost`` directly from the calling thread
+        (``set_on_top`` has no ``Invoke``). js_api calls run on a worker thread, and a cross-thread
+        ``TopMost`` change (``SetWindowPos``) can block on the UI thread and freeze both windows.
+        On WinForms we therefore marshal the change with ``Form.BeginInvoke`` (fire-and-forget).
+        Other backends (GTK ``idle_add``, Cocoa ``callAfter``) already marshal asynchronously.
+        """
+        native = getattr(win, "native", None)
+        if sys.platform == "win32" and native is not None and hasattr(native, "BeginInvoke"):
+            try:
+                from System import Func, Type  # pythonnet; present with the WinForms backend
+
+                def _set_topmost():
+                    try:
+                        native.TopMost = flag
+                    except Exception:
+                        pass
+                    return None
+
+                native.BeginInvoke(Func[Type](_set_topmost))
+                try:
+                    # Keep pywebview's cached state in sync without re-entering gui.set_on_top.
+                    setattr(win, "_Window__on_top", flag)
+                except Exception:
+                    pass
+                return
+            except Exception:
+                pass  # fall through to the backend's own setter
+        try:
+            win.on_top = flag
+        except Exception:
+            pass
+
+    def set_console_on_top(self, enabled: bool) -> bool:
+        flag = bool(enabled)
+        with self._lock:
+            cw = self.console_window
+            self._console_bounds["on_top"] = flag
+        # Persist the preference immediately (outside the lock) so it survives a crash/hang.
+        try:
+            update_console_window_prefs(on_top=flag)
+        except Exception:
+            pass
+        if cw is not None and cw in webview.windows:
+            self._apply_on_top_async(cw, flag)
+        return flag
+
+    def get_console_on_top(self) -> bool:
+        with self._lock:
+            return bool(self._console_bounds.get("on_top", False))
 
     def _on_plots_closed(self) -> None:
         with self._lock:
@@ -111,6 +441,13 @@ class DesktopCoordinator:
                 pw.destroy()
             except Exception:
                 pass
+
+    def close_child_windows(self) -> None:
+        with self._lock:
+            self._shutting_down = True
+        self.close_console_window()
+        self.close_plots_window()
+        self._flush_console_prefs()
 
     def open_plots_window(
         self, sid: str, tab: str = "ramachandran", cutoff: float | None = None
@@ -229,6 +566,26 @@ class JsApi:
         if not self._coordinator:
             return False
         return self._coordinator.open_plots_window(sid, tab, cutoff)
+
+    def open_console_window(self, on_top: bool = False) -> bool:
+        if not self._coordinator:
+            return False
+        return self._coordinator.open_console_window(on_top=bool(on_top))
+
+    def close_console_window(self) -> bool:
+        if not self._coordinator:
+            return False
+        return self._coordinator.close_console_window()
+
+    def set_console_on_top(self, enabled: bool) -> bool:
+        if not self._coordinator:
+            return False
+        return self._coordinator.set_console_on_top(bool(enabled))
+
+    def get_console_on_top(self) -> bool:
+        if not self._coordinator:
+            return False
+        return self._coordinator.get_console_on_top()
 
     def close_current_window(self) -> bool:
         win = self._window
@@ -502,7 +859,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     api.bind_window(window)
     coord.main_window = window
-    window.events.closed += coord.close_plots_window
+    window.events.closed += coord.close_child_windows
     if fallback_ico is not None:
         apply_windows_icon_async(MAIN_WINDOW_TITLE, fallback_ico)
 
@@ -943,7 +1300,7 @@ def main(argv: list[str] | None = None) -> int:
                         json.dumps(result, indent=2) + "\n", encoding="utf-8"
                     )
                     time.sleep(0.5)
-                    coord.close_plots_window()
+                    coord.close_child_windows()
                     try:
                         window.destroy()
                     except Exception:
@@ -959,6 +1316,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             webview.start(debug=args.dev)
     finally:
+        coord.close_child_windows()
         server.should_exit = True
 
     return 0

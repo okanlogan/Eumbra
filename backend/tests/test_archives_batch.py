@@ -213,9 +213,12 @@ def test_batch_upload_and_run_all_archive_formats(
             assert by_cat[cat]["complex_tm"] is not None and by_cat[cat]["complex_tm"] > 0.95
             assert by_cat[cat]["complex_rmsd"] is not None and by_cat[cat]["complex_rmsd"] < 0.05
     else:
+        # Without USalign the built-in metrics still run; TM-score is reported as unavailable.
         for cat in ("Homo4Mers", "Compressed"):
-            assert by_cat[cat]["status"] == "error"
-            assert "USalign" in (by_cat[cat]["error"] or "")
+            assert by_cat[cat]["status"] == "ok", by_cat[cat]
+            assert by_cat[cat]["complex_tm"] is None
+            assert by_cat[cat]["complex_rmsd"] is not None and by_cat[cat]["complex_rmsd"] < 0.05
+            assert any("USalign" in w for w in by_cat[cat]["warnings"])
 
     # Also test native-picker direct path launch via source_type="archive"
     direct_resp = client.post(
@@ -260,8 +263,9 @@ def test_7z_archive_extraction_and_batch_when_backend_available(
                 assert job["results"][0]["status"] == "ok", job["results"][0]
                 assert job["results"][0]["complex_rmsd"] < 0.05
             else:
-                assert job["results"][0]["status"] == "error"
-                assert "USalign" in (job["results"][0]["error"] or "")
+                assert job["results"][0]["status"] == "ok", job["results"][0]
+                assert job["results"][0]["complex_tm"] is None
+                assert any("USalign" in w for w in job["results"][0]["warnings"])
             return
 
     # Fallback check: verify error message if no 7z extractor exists
@@ -418,5 +422,7 @@ def test_isolated_data_dir_preserves_outer_usalign_and_missing_usalign_fallback(
     by_cat = {r["category"]: r for r in job["results"]}
     assert set(by_cat.keys()) == {"Homo4Mers", "Compressed"}
     for cat in ("Homo4Mers", "Compressed"):
-        assert by_cat[cat]["status"] == "error"
-        assert "USalign" in (by_cat[cat]["error"] or "")
+        # Missing USalign no longer fails the pair: built-in RMSD/lDDT/SASA still run.
+        assert by_cat[cat]["status"] == "ok", by_cat[cat]
+        assert by_cat[cat]["complex_tm"] is None and by_cat[cat]["complex_rmsd"] is not None
+        assert any("USalign" in w for w in by_cat[cat]["warnings"])

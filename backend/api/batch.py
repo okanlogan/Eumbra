@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import functools
 import json
+import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Literal
@@ -11,20 +14,34 @@ from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
 
 from ..config import get_jobs_dir, get_sample_zip_path
-from ..core.analyzer import analyze_structure_pair
+from ..core.analyzer import AnalysisOptions, analyze_structure_pair
 from ..core.archives import ArchiveError, is_archive_file
 from ..core.jobs import JOB_MANAGER
-from ..core.matcher import match_archive, match_file_list, match_folder
+from ..core.matcher import MatchReport, match_archive, match_file_list, match_folder
 
 router = APIRouter(tags=["batch"])
 
 
+MetricName = Literal["tm", "rmsd", "lddt", "sasa"]
+
+
 class BatchRequest(BaseModel):
-    source_type: Literal["sample", "archive", "zip", "folder", "files", "upload"]
+    source_type: Literal["sample", "archive", "zip", "folder", "files", "upload"] = "sample"
     path: str | None = None
     paths: list[str] | None = None
     upload_id: str | None = None
     run_async: bool = True
+    # Re-use the dataset matched by POST /batch/preview (no second archive extraction).
+    preview_id: str | None = None
+    # Metrics to compute; Kabsch RMSD is always computed (it defines the chain mapping).
+    metrics: list[MetricName] | None = None
+
+
+# preview_id -> (report, work_dir, source_label, created_at)
+_PREVIEWS: dict[str, tuple[MatchReport, Path, str, float]] = {}
+_PREVIEW_LOCK = threading.Lock()
+_PREVIEW_TTL_SEC = 6 * 3600
+_PREVIEW_MAX = 32
 
 
 @router.post("/upload")
@@ -73,9 +90,8 @@ async def upload_files(
     }
 
 
-@router.post("/batch")
-def start_batch(req: BatchRequest):
-    job_id, work_dir = JOB_MANAGER.create_work_dir()
+def _resolve_source(req: BatchRequest, work_dir: Path) -> tuple[MatchReport, str]:
+    """Extract / scan the requested dataset and match Native vs Model pairs."""
 
     if req.source_type == "sample":
         sample_zip = get_sample_zip_path()
@@ -136,6 +152,63 @@ def start_batch(req: BatchRequest):
             source_label = f"{len(uploaded_files)} uploaded files"
     else:
         raise HTTPException(status_code=400, detail=f"Unsupported source_type: {req.source_type}")
+    return report, source_label
+
+
+def _preview_payload(preview_id: str, report: MatchReport, source_label: str) -> dict:
+    return {
+        "preview_id": preview_id,
+        "source_label": source_label,
+        "pairs": [
+            {
+                "pair_id": p.pair_id,
+                "category": p.category,
+                "pdb_id": p.pdb_id,
+                "native": Path(p.native_path).name,
+                "model": Path(p.model_path).name,
+                "native_path": str(p.native_path),
+                "model_path": str(p.model_path),
+            }
+            for p in report.pairs
+        ],
+        "unpaired": list(report.unpaired),
+        "ignored": list(report.ignored),
+    }
+
+
+def _store_preview(preview_id: str, report: MatchReport, work_dir: Path, label: str) -> None:
+    now = time.time()
+    with _PREVIEW_LOCK:
+        for key in [k for k, v in _PREVIEWS.items() if now - v[3] > _PREVIEW_TTL_SEC]:
+            _PREVIEWS.pop(key, None)
+        while len(_PREVIEWS) >= _PREVIEW_MAX:
+            _PREVIEWS.pop(next(iter(_PREVIEWS)))
+        _PREVIEWS[preview_id] = (report, work_dir, label, now)
+
+
+@router.post("/batch/preview")
+def preview_batch(req: BatchRequest):
+    """Match Native vs Model pairs without analysing them (dataset step of the benchmark UI)."""
+    preview_id, work_dir = JOB_MANAGER.create_work_dir()
+    report, label = _resolve_source(req, work_dir)
+    _store_preview(preview_id, report, work_dir, label)
+    return _preview_payload(preview_id, report, label)
+
+
+@router.post("/batch")
+def start_batch(req: BatchRequest):
+    cached = None
+    if req.preview_id:
+        with _PREVIEW_LOCK:
+            cached = _PREVIEWS.pop(req.preview_id, None)
+        if cached is None:
+            raise HTTPException(status_code=404, detail="Dataset preview expired; load the dataset again")
+    if cached is not None:
+        report, work_dir, source_label, _ = cached
+        job_id = work_dir.name
+    else:
+        job_id, work_dir = JOB_MANAGER.create_work_dir()
+        report, source_label = _resolve_source(req, work_dir)
 
     if not report.pairs:
         extra = ""
@@ -155,8 +228,9 @@ def start_batch(req: BatchRequest):
         work_dir=work_dir,
         source_label=source_label,
         match_report=report,
-        analyzer=analyze_structure_pair,
+        analyzer=functools.partial(analyze_structure_pair, options=AnalysisOptions.from_metrics(req.metrics)),
         run_async=req.run_async,
+        metrics=["rmsd", *[m for m in (req.metrics or ["tm", "lddt", "sasa"]) if m != "rmsd"]],
     )
     return {
         "job_id": job.job_id,
@@ -165,6 +239,14 @@ def start_batch(req: BatchRequest):
         "unpaired": job.unpaired,
         "ignored": job.ignored,
     }
+
+
+@router.post("/jobs/{job_id}/cancel")
+def cancel_job(job_id: str):
+    job = JOB_MANAGER.cancel_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+    return {"job_id": job_id, "status": job.status, "cancel_requested": job.cancel_requested}
 
 
 @router.get("/jobs/{job_id}")

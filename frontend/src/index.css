@@ -33,3 +33,20 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #4a3b31;
 }
+
+/* ---- Pop-out console: solid Eumbra dark surface. The see-through effect comes from the native
+   window opacity (WinForms Form.Opacity, config.json "console_opacity", default 0.84), which keeps
+   the Windows title bar and Snap intact. ---- */
+.eumbra-console-surface {
+  background-color: #14110e;
+}
+
+.eumbra-console-header {
+  background-color: #191510;
+  border-color: #2a231d;
+}
+
+.eumbra-console-input {
+  background-color: #110e0b;
+  border-color: #2a231d;
+}

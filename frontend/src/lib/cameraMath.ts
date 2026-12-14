@@ -386,15 +386,20 @@ export interface FlickSpinVelocity {
   speedRadPerSec: number;
 }
 
-export const DEFAULT_FLICK_MIN_SPEED_RAD_S = 1.15;
-export const DEFAULT_FLICK_MAX_SPEED_RAD_S = 5.5;
+export const DEFAULT_FLICK_MIN_SPEED_RAD_S = 0.9;
+export const DEFAULT_FLICK_MAX_SPEED_RAD_S = 12.0;
 export const DEFAULT_FLICK_MAX_IDLE_MS = 90;
 export const DEFAULT_FLICK_WINDOW_MS = 100;
+/** Exponential angular friction rate (1/s): decelerates flick spins naturally to rest in ~2–4 s. */
+export const DEFAULT_FLICK_DAMPING_PER_SEC = 1.45;
+/** Angular speed threshold (rad/s) below which damped spin terminates cleanly (~2.3 deg/s). */
+export const DEFAULT_FLICK_STOP_SPEED_RAD_S = 0.04;
 
 /**
- * Computes screen-space inertial spin velocity (VMD flick-to-spin) from recent rotation
- * quaternion samples collected during a left-button drag. Returns null when the drag was
- * slow, paused before release, or did not rotate the scene.
+ * Computes screen-space inertial spin velocity (damped flick-to-spin) from recent rotation
+ * quaternion samples collected during a left-button drag. Initial angular velocity scales
+ * proportionally to the user's pointer flick speed up to `maxSpeedRadPerSec`.
+ * Returns null when the drag was slow, paused before release, or did not rotate the scene.
  */
 export function computeFlickSpinVelocity(
   samples: ReadonlyArray<QuatSample>,
@@ -404,6 +409,7 @@ export function computeFlickSpinVelocity(
     maxSpeedRadPerSec?: number;
     maxIdleBeforeReleaseMs?: number;
     windowMs?: number;
+    velocityGain?: number;
   }
 ): FlickSpinVelocity | null {
   if (samples.length < 2) return null;
@@ -411,6 +417,7 @@ export function computeFlickSpinVelocity(
   const maxSpeed = opts?.maxSpeedRadPerSec ?? DEFAULT_FLICK_MAX_SPEED_RAD_S;
   const maxIdleMs = opts?.maxIdleBeforeReleaseMs ?? DEFAULT_FLICK_MAX_IDLE_MS;
   const windowMs = opts?.windowMs ?? DEFAULT_FLICK_WINDOW_MS;
+  const gain = opts?.velocityGain ?? 1.0;
 
   const last = samples[samples.length - 1];
   if (releaseTimeMs - last.t > maxIdleMs) return null;
@@ -438,17 +445,17 @@ export function computeFlickSpinVelocity(
   if (sinHalf < 1e-6) return null;
 
   const angleRad = 2 * Math.atan2(sinHalf, dq[3]);
-  const speed = angleRad / dtSec;
-  if (!Number.isFinite(speed) || speed < minSpeed) return null;
+  const rawSpeed = (angleRad / dtSec) * gain;
+  if (!Number.isFinite(rawSpeed) || rawSpeed < minSpeed) return null;
 
   return {
     axis: [dq[0] / sinHalf, dq[1] / sinHalf, dq[2] / sinHalf],
-    speedRadPerSec: Math.min(speed, maxSpeed),
+    speedRadPerSec: Math.min(rawSpeed, maxSpeed),
   };
 }
 
 /**
- * Advances a 3Dmol View8 quaternion by one inertial spin frame around a screen-space axis.
+ * Advances a 3Dmol View8 quaternion by one constant-velocity spin frame around a screen-space axis.
  */
 export function stepSpinView(
   view: View8,
@@ -459,6 +466,67 @@ export function stepSpinView(
   const stepQ = axisAngleToQuat(axis, speedRadPerSec * dtSec);
   const nextQ = normalizeQuat(multiplyQuat(stepQ, [view[4], view[5], view[6], view[7]]));
   return [view[0], view[1], view[2], view[3], nextQ[0], nextQ[1], nextQ[2], nextQ[3]];
+}
+
+export interface DampedSpinStepResult {
+  view: View8;
+  nextSpeedRadPerSec: number;
+  stopped: boolean;
+}
+
+/**
+ * Analytical stopping time (seconds) for exponential angular damping `w(t) = w0 * exp(-lambda * t)`
+ * to decay from `initialSpeedRadPerSec` down to `stopSpeedRadPerSec`.
+ */
+export function estimateDampedSpinDurationSec(
+  initialSpeedRadPerSec: number,
+  dampingPerSec = DEFAULT_FLICK_DAMPING_PER_SEC,
+  stopSpeedRadPerSec = DEFAULT_FLICK_STOP_SPEED_RAD_S
+): number {
+  if (
+    !Number.isFinite(initialSpeedRadPerSec) ||
+    !Number.isFinite(dampingPerSec) ||
+    dampingPerSec <= 0 ||
+    initialSpeedRadPerSec <= stopSpeedRadPerSec
+  ) {
+    return 0;
+  }
+  return Math.log(initialSpeedRadPerSec / Math.max(1e-6, stopSpeedRadPerSec)) / dampingPerSec;
+}
+
+/**
+ * Frame-rate-independent exponentially damped spin step (`w(t) = w0 * exp(-lambda * t)`).
+ * Integrates `int_0^dt w0 * exp(-lambda * u) du = w0 * (1 - exp(-lambda * dt)) / lambda`
+ * exactly over `dtSec`, decays angular velocity, and signals `stopped` once below `stopSpeedRadPerSec`.
+ */
+export function stepDampedSpin(
+  view: View8,
+  axis: [number, number, number],
+  speedRadPerSec: number,
+  dtSec: number,
+  opts?: {
+    dampingPerSec?: number;
+    stopSpeedRadPerSec?: number;
+  }
+): DampedSpinStepResult {
+  const damping = Math.max(0, opts?.dampingPerSec ?? DEFAULT_FLICK_DAMPING_PER_SEC);
+  const stopSpeed = Math.max(1e-5, opts?.stopSpeedRadPerSec ?? DEFAULT_FLICK_STOP_SPEED_RAD_S);
+  if (!Number.isFinite(speedRadPerSec) || speedRadPerSec <= stopSpeed) {
+    return { view, nextSpeedRadPerSec: 0, stopped: true };
+  }
+  const dt = Number.isFinite(dtSec) && dtSec > 0 ? dtSec : 0;
+  if (dt === 0) {
+    return { view, nextSpeedRadPerSec: speedRadPerSec, stopped: false };
+  }
+  const decay = damping > 1e-9 ? Math.exp(-damping * dt) : 1;
+  const deltaAngle =
+    damping > 1e-9 ? (speedRadPerSec * (1 - decay)) / damping : speedRadPerSec * dt;
+  const nextView = stepSpinView(view, axis, deltaAngle, 1);
+  const nextSpeed = speedRadPerSec * decay;
+  if (nextSpeed <= stopSpeed) {
+    return { view: nextView, nextSpeedRadPerSec: 0, stopped: true };
+  }
+  return { view: nextView, nextSpeedRadPerSec: nextSpeed, stopped: false };
 }
 
 export interface ProjectedAxis {

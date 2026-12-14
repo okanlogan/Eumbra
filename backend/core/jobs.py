@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import math
+import statistics
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -124,7 +126,7 @@ class BatchJob:
     job_id: str
     source_label: str
     work_dir: Path
-    status: str = "queued"  # queued | running | completed | failed
+    status: str = "queued"  # queued | running | completed | failed | cancelled
     total: int = 0
     completed: int = 0
     current_item: str = ""
@@ -133,9 +135,22 @@ class BatchJob:
     results: list[PairResult] = field(default_factory=list)
     error: str | None = None
     created_at: float = field(default_factory=time.time)
+    started_at: float | None = None
     finished_at: float | None = None
+    metrics: list[str] = field(default_factory=lambda: ["tm", "rmsd", "lddt", "sasa"])
+    cancel_requested: bool = False
+    _futures: list[Future] = field(default_factory=list, repr=False)
+
+    def progress(self) -> dict[str, Any]:
+        now = self.finished_at or time.time()
+        elapsed = (now - self.started_at) if self.started_at else 0.0
+        eta = None
+        if self.status == "running" and self.completed > 0 and self.total > self.completed:
+            eta = round(elapsed / self.completed * (self.total - self.completed), 1)
+        return {"elapsed_sec": round(elapsed, 1), "eta_sec": eta}
 
     def to_dict(self) -> dict[str, Any]:
+        results = list(self.results)
         return {
             "job_id": self.job_id,
             "source_label": self.source_label,
@@ -145,11 +160,60 @@ class BatchJob:
             "current_item": self.current_item,
             "unpaired": self.unpaired,
             "ignored": self.ignored,
-            "results": [r.to_dict() for r in self.results],
+            "results": [r.to_dict() for r in results],
+            "summary": summarize_results(results),
+            "metrics": list(self.metrics),
             "error": self.error,
             "created_at": self.created_at,
+            "started_at": self.started_at,
             "finished_at": self.finished_at,
+            **self.progress(),
         }
+
+
+def _stats(values: list[float]) -> dict[str, Any] | None:
+    vals = [float(v) for v in values if v is not None and math.isfinite(float(v))]
+    if not vals:
+        return None
+    return {
+        "n": len(vals),
+        "mean": round(statistics.fmean(vals), 4),
+        "median": round(statistics.median(vals), 4),
+        "std": round(statistics.stdev(vals), 4) if len(vals) > 1 else 0.0,
+        "min": round(min(vals), 4),
+        "max": round(max(vals), 4),
+    }
+
+
+def summarize_results(results: list["PairResult"]) -> dict[str, Any]:
+    """Batch-level KPIs: counts plus mean/median/std/min/max of the headline metrics."""
+    ok = [r for r in results if r.status == "ok"]
+    dsasa = [
+        r.model_interface_sasa - r.native_interface_sasa
+        for r in ok
+        if r.model_interface_sasa is not None and r.native_interface_sasa is not None
+    ]
+    by_category: dict[str, dict[str, Any]] = {}
+    for cat in sorted({r.category for r in results}):
+        rows = [r for r in ok if r.category == cat]
+        by_category[cat] = {
+            "pairs": sum(1 for r in results if r.category == cat),
+            "ok": len(rows),
+            "complex_tm": _stats([r.complex_tm for r in rows]),
+            "complex_rmsd": _stats([r.complex_rmsd for r in rows]),
+            "complex_lddt": _stats([r.complex_lddt for r in rows]),
+        }
+    return {
+        "pairs": len(results),
+        "succeeded": len(ok),
+        "failed": len(results) - len(ok),
+        "with_warnings": sum(1 for r in ok if r.warnings),
+        "complex_tm": _stats([r.complex_tm for r in ok]),
+        "complex_rmsd": _stats([r.complex_rmsd for r in ok]),
+        "complex_lddt": _stats([r.complex_lddt for r in ok]),
+        "interface_dsasa": _stats(dsasa),
+        "by_category": by_category,
+    }
 
 
 PairAnalyzerFn = Callable[[StructurePair, Path, AppConfig], PairResult]
@@ -221,6 +285,7 @@ class JobManager:
         match_report: MatchReport,
         analyzer: PairAnalyzerFn,
         run_async: bool = True,
+        metrics: list[str] | None = None,
     ) -> BatchJob:
         job = BatchJob(
             job_id=job_id,
@@ -231,6 +296,8 @@ class JobManager:
             unpaired=list(match_report.unpaired),
             ignored=list(match_report.ignored),
         )
+        if metrics is not None:
+            job.metrics = list(metrics)
         with self._lock:
             self._jobs[job_id] = job
 
@@ -254,6 +321,7 @@ class JobManager:
     ) -> None:
         cfg = load_config()
         job.status = "running"
+        job.started_at = time.time()
         if not pairs:
             job.status = "completed"
             job.finished_at = time.time()
@@ -270,10 +338,18 @@ class JobManager:
                     pair_tmp.mkdir(parents=True, exist_ok=True)
                     fut = pool.submit(self._safe_analyze, analyzer, pair, pair_tmp, cfg)
                     future_to_idx[fut] = (idx, pair)
+                with self._lock:
+                    job._futures = list(future_to_idx)
+                    if job.cancel_requested:  # cancelled before the pool started
+                        for f in job._futures:
+                            f.cancel()
 
                 for fut in as_completed(future_to_idx):
                     idx, pair = future_to_idx[fut]
-                    res = fut.result()
+                    try:
+                        res = fut.result()
+                    except CancelledError:
+                        continue
                     vc = getattr(res, "_viewer_cache", None)
                     if isinstance(vc, ViewerPairCache):
                         self.set_viewer_cache(job.job_id, res.pair_id, vc)
@@ -286,14 +362,27 @@ class JobManager:
 
             with self._lock:
                 job.results = [ordered_results[i] for i in sorted(ordered_results)]
-                job.status = "completed"
+                job.status = "cancelled" if job.cancel_requested and job.completed < job.total else "completed"
                 job.current_item = ""
                 job.finished_at = time.time()
+                job._futures = []
         except Exception as exc:
             with self._lock:
                 job.status = "failed"
                 job.error = str(exc)
                 job.finished_at = time.time()
+
+    def cancel_job(self, job_id: str) -> BatchJob | None:
+        """Stop a running batch: pairs already being analysed finish, queued pairs are skipped."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            if job.status in {"queued", "running"}:
+                job.cancel_requested = True
+                for f in job._futures:
+                    f.cancel()
+            return job
 
     @staticmethod
     def _safe_analyze(

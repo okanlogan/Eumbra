@@ -1,5 +1,10 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { chainResidueKeys, fullySelectedChains, nextChainSelection } from "../../lib/chainSelection";
+import {
+  chainResidueKeys,
+  deduplicateChains,
+  fullySelectedChains,
+  nextChainSelection,
+} from "../../lib/chainSelection";
 import { applySeqDragRange } from "../../lib/pickHighlight";
 import { getPymolChainColor } from "../../lib/pymolColors";
 import type { EditorChain, ResidueKey, SequenceMode } from "../../types/api";
@@ -121,6 +126,8 @@ const SequenceStrip = memo(function SequenceStrip({
     };
   }, [chainMenu]);
 
+  const uniqueChains = useMemo(() => deduplicateChains(chains), [chains]);
+
   // PyMOL-style: scroll the picked residue into view. Columns are virtualized, so compute the
   // position from the residue index instead of relying on a rendered DOM node.
   // Each pick (nonce) scrolls at most once: later `chains` changes (edits, undo, recolor) must not
@@ -131,9 +138,9 @@ const SequenceStrip = memo(function SequenceStrip({
     const el = stripRef.current;
     if (!focusResidue || !el || sequenceMode !== "residues") return;
     if (focusHandledNonceRef.current === focusResidue.nonce) return;
-    const chainIdx = chains.findIndex((c) => c.name === focusResidue.chain);
+    const chainIdx = uniqueChains.findIndex((c) => c.name === focusResidue.chain);
     if (chainIdx < 0) return;
-    const resIdx = chains[chainIdx].residues.findIndex(
+    const resIdx = uniqueChains[chainIdx].residues.findIndex(
       (r) => r.seq === focusResidue.resi && (r.icode || "") === (focusResidue.icode || "")
     );
     if (resIdx < 0) return;
@@ -156,7 +163,7 @@ const SequenceStrip = memo(function SequenceStrip({
     if (left !== el.scrollLeft || top !== el.scrollTop) {
       el.scrollTo({ left, top, behavior: "smooth" });
     }
-  }, [focusResidue, chains, sequenceMode]);
+  }, [focusResidue, uniqueChains, sequenceMode]);
 
   const selectedSet = useMemo(() => {
     const s = new Set<string>();
@@ -219,8 +226,8 @@ const SequenceStrip = memo(function SequenceStrip({
     onChangeSelection(applySeqDragRange(dragState.baseSelection, rangeItems, dragState.mode));
   };
 
-  const chainOrder = chains.map((c) => c.name);
-  const selectedChains = fullySelectedChains(chains, selectedResidues);
+  const chainOrder = uniqueChains.map((c) => c.name);
+  const selectedChains = fullySelectedChains(uniqueChains, selectedResidues);
 
   const handleChainClick = (e: React.MouseEvent, chainId: string) => {
     e.preventDefault();
@@ -232,7 +239,13 @@ const SequenceStrip = memo(function SequenceStrip({
       chainAnchorRef.current
     );
     chainAnchorRef.current = next.anchor;
-    onChangeSelection(chainResidueKeys(chains, next.selection));
+    const nextSet = new Set(next.selection);
+    const prevFullSet = new Set(selectedChains);
+    // Preserve any partial residue selections on chains that were neither fully selected nor toggled off.
+    const preservedPartial = selectedResidues.filter(
+      (r) => r.chain !== chainId && !prevFullSet.has(r.chain) && !nextSet.has(r.chain)
+    );
+    onChangeSelection([...preservedPartial, ...chainResidueKeys(uniqueChains, next.selection)]);
   };
 
   const handleChainContext = (e: React.MouseEvent, chainId: string) => {
@@ -241,7 +254,7 @@ const SequenceStrip = memo(function SequenceStrip({
     if (!selectedChains.includes(chainId)) {
       target = [chainId];
       chainAnchorRef.current = chainId;
-      onChangeSelection(chainResidueKeys(chains, target));
+      onChangeSelection(chainResidueKeys(uniqueChains, target));
     }
     setChainMenu({ x: e.clientX, y: e.clientY, chains: target });
   };
@@ -313,7 +326,7 @@ const SequenceStrip = memo(function SequenceStrip({
           )}
           <span className="text-[#7c6d62]">
             {sequenceMode === "chains"
-              ? "(click chain / Ctrl+click add / Shift+click range / right-click menu)"
+              ? "(click chain to toggle / Shift+click range / right-click menu / Esc or Clear to reset)"
               : "(click or drag to toggle / Shift+click range / Esc or Clear to reset)"}
           </span>
         </div>
@@ -354,14 +367,14 @@ const SequenceStrip = memo(function SequenceStrip({
       </div>
 
       {sequenceMode === "chains" ? (
-        chains.length === 0 ? (
+        uniqueChains.length === 0 ? (
           <div className="py-1 text-[10px] text-[#7c6d62]" data-testid="seq-chain-tokens">
             No chains in {objectName}.
           </div>
         ) : (
           <div className="flex flex-wrap items-center gap-1 py-0.5" data-testid="seq-chain-tokens">
             <span className="mr-1 text-[11px] font-bold text-[#b0a195]">/{objectName}//</span>
-            {chains.map((ch) => {
+            {uniqueChains.map((ch) => {
               const color = getPymolChainColor(ch.name, colorByChain ? paletteIndex : 0);
               const isSel = selectedChains.includes(ch.name);
               const poly = ch.residues.filter((r) => !r.het && !r.water).length;
@@ -372,7 +385,7 @@ const SequenceStrip = memo(function SequenceStrip({
                   type="button"
                   data-testid={`seq-chain-token-${ch.name}`}
                   data-selected={isSel ? "true" : "false"}
-                  title={`Chain ${ch.name}: ${poly} residue(s)${other ? ` + ${other} het/water` : ""} — click to select, right-click for actions`}
+                  title={`Chain ${ch.name}: ${poly} residue(s)${other ? ` + ${other} het/water` : ""} — click to toggle selection, right-click for actions`}
                   onMouseDown={(e) => e.button === 0 && handleChainClick(e, ch.name)}
                   onContextMenu={(e) => handleChainContext(e, ch.name)}
                   className={`min-w-[26px] rounded border px-1.5 py-0.5 text-center text-[11px] font-bold leading-4 ${
@@ -420,13 +433,13 @@ const SequenceStrip = memo(function SequenceStrip({
             )}
           </div>
         )
-      ) : chains.length === 0 ? (
+      ) : uniqueChains.length === 0 ? (
         <div className="py-1 text-[10px] text-[#7c6d62]">
           No polymer sequence rows in {objectName} (view-only format).
         </div>
       ) : (
         <div className="space-y-1">
-          {chains.map((ch) => {
+          {uniqueChains.map((ch) => {
             const totalRes = ch.residues.length;
             const virtualize = totalRes > SEQ_VIRTUAL_THRESHOLD;
             const rawStart = virtualize

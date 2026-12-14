@@ -1,5 +1,5 @@
 /**
- * Native OS dialog bridge via pywebview JsApi with safe browser fallbacks.
+ * Native OS dialog & child-window bridge via pywebview JsApi with safe browser fallbacks.
  */
 
 export function isNativeDesktop(): boolean {
@@ -41,6 +41,38 @@ export async function nativeOpenPlotsWindow(
   }
   const ok = await window.pywebview.api.open_plots_window(sid, tab, cutoff ?? null);
   return Boolean(ok);
+}
+
+export async function nativeOpenConsoleWindow(onTop = false): Promise<boolean> {
+  if (!window.pywebview?.api?.open_console_window) {
+    return false;
+  }
+  const ok = await window.pywebview.api.open_console_window(Boolean(onTop));
+  return Boolean(ok);
+}
+
+export async function nativeCloseConsoleWindow(): Promise<boolean> {
+  if (!window.pywebview?.api?.close_console_window) {
+    return false;
+  }
+  const ok = await window.pywebview.api.close_console_window();
+  return Boolean(ok);
+}
+
+export async function nativeSetConsoleOnTop(enabled: boolean): Promise<boolean | null> {
+  if (!window.pywebview?.api?.set_console_on_top) {
+    return null;
+  }
+  const res = await window.pywebview.api.set_console_on_top(Boolean(enabled));
+  return Boolean(res);
+}
+
+export async function nativeGetConsoleOnTop(): Promise<boolean | null> {
+  if (!window.pywebview?.api?.get_console_on_top) {
+    return null;
+  }
+  const res = await window.pywebview.api.get_console_on_top();
+  return Boolean(res);
 }
 
 export async function nativeCloseCurrentWindow(): Promise<void> {

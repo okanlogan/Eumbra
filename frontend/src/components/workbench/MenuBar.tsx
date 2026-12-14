@@ -172,7 +172,7 @@ export default function MenuBar(props: MenuBarProps) {
     { label: "All", disabled: !hasActive, onClick: () => props.onSelectExpr("sele", "all") },
     { label: "Protein / Polymer", disabled: !hasActive, onClick: () => props.onSelectExpr("sele", "protein") },
     { label: "Water / Solvent", disabled: !hasActive, onClick: () => props.onSelectExpr("sele", "water") },
-    { label: "Ligands / HETATM", disabled: !hasActive, onClick: () => props.onSelectExpr("sele", "hetatm") },
+    { label: "Ligands (non-water HETATM)", disabled: !hasActive, onClick: () => props.onSelectExpr("sele", "ligand") },
     { label: "Interface (< 4.5 Å)", disabled: !editable, onClick: props.onSelectInterface },
     { divider: true },
     { label: "Invert Selection", disabled: !hasActive, onClick: props.onInvertSelection },

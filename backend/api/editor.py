@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import math
+import re
 from pathlib import Path
+from urllib.parse import quote
 from typing import Any, Literal
 
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from fastapi.responses import Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from ..core.editor import SESSIONS, EditorError, SessionNotFoundError
 from ..core.structure_io import StructureError
@@ -57,10 +60,19 @@ class CropRequest(BaseModel):
 class SaveRequest(BaseModel):
     path: str
     format: Literal["pdb", "cif"] | None = None
+    residues: list[dict[str, Any]] | None = None
+
+
+class ExportSelectionRequest(BaseModel):
+    filename: str = ""
+    format: Literal["pdb", "cif"] | None = None
+    residues: list[dict[str, Any]] | None = None
 
 
 class InterfaceRequest(BaseModel):
-    cutoff: float = Field(default=4.5, gt=0.0, le=30.0)
+    # Range is validated in the endpoint: a NaN/inf input inside a 422 body can't be JSON-encoded
+    # (Starlette uses allow_nan=False) and would surface as a 500 instead of a client error.
+    cutoff: float = 4.5
 
 
 class SasaRequest(BaseModel):
@@ -101,6 +113,21 @@ class SyncSessionItem(BaseModel):
 
 class SyncSessionsRequest(BaseModel):
     sessions: list[SyncSessionItem]
+
+
+_RE_UNSAFE_FILENAME_CHARS = re.compile(r'[\x00-\x1f\x7f"\\]')
+
+
+def _content_disposition(filename: str) -> str:
+    """Build a safe `attachment` Content-Disposition header (RFC 6266 / RFC 5987).
+
+    Strips directory components, control characters (incl. CR/LF), quotes and backslashes from the
+    ASCII fallback, and adds a percent-encoded UTF-8 `filename*` so non-ASCII names survive.
+    """
+    name = Path(str(filename).replace("\\", "/")).name
+    name = _RE_UNSAFE_FILENAME_CHARS.sub("", name).strip() or "structure"
+    ascii_name = name.encode("ascii", "replace").decode("ascii").replace("?", "_")
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name, safe='')}"
 
 
 def _handle_err(exc: Exception) -> HTTPException:
@@ -300,7 +327,30 @@ def editor_redo(sid: str):
 @router.post("/{sid}/save")
 def editor_save(sid: str, req: SaveRequest):
     try:
-        return SESSIONS.save_to_path(sid, Path(req.path), fmt=req.format)
+        return SESSIONS.save_to_path(
+            sid, Path(req.path), fmt=req.format, residues=req.residues
+        )
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
+@router.post("/{sid}/export")
+def editor_export_bytes(sid: str, req: ExportSelectionRequest):
+    try:
+        sess = SESSIONS.get_summary(sid)
+        raw, fmt, _ = SESSIONS.export_bytes(
+            sid,
+            fmt=req.format,
+            filename_hint=req.filename,
+            residues=req.residues,
+        )
+        filename = req.filename or f"{sess['name']}.{fmt}"
+        media = "chemical/x-cif" if fmt == "cif" else "chemical/x-pdb"
+        return Response(
+            content=raw,
+            media_type=media,
+            headers={"Content-Disposition": _content_disposition(filename)},
+        )
     except Exception as exc:
         raise _handle_err(exc) from exc
 
@@ -317,7 +367,7 @@ def editor_download(sid: str, format: Literal["pdb", "cif"] | None = Query(defau
         return Response(
             content=raw,
             media_type=media,
-            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            headers={"Content-Disposition": _content_disposition(filename)},
         )
     except Exception as exc:
         raise _handle_err(exc) from exc
@@ -325,6 +375,17 @@ def editor_download(sid: str, format: Literal["pdb", "cif"] | None = Query(defau
 
 @router.post("/{sid}/interface")
 def editor_interface(sid: str, req: InterfaceRequest):
+    if not math.isfinite(req.cutoff):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid interface cutoff: {str(req.cutoff)} (must be a finite number in (0, 30] Å).",
+        )
+    if not (0.0 < req.cutoff <= 30.0):
+        # Same status the former Field(gt=0, le=30) constraint produced.
+        raise HTTPException(
+            status_code=422,
+            detail=f"Interface cutoff must be in (0, 30] Å, got {req.cutoff}.",
+        )
     try:
         return {"residues": SESSIONS.interface_residues(sid, cutoff=req.cutoff)}
     except Exception as exc:

@@ -20,10 +20,13 @@ import {
   computeGeometricCenter,
   computeOrientQuaternion,
   computeWheelZoomFactor,
+  DEFAULT_FLICK_MAX_SPEED_RAD_S,
+  estimateDampedSpinDurationSec,
   interpolateView,
   normalizeQuat,
   projectOrientationAxes,
   slerpQuaternion,
+  stepDampedSpin,
   stepSpinView,
   type Quat4,
   type View8,
@@ -50,30 +53,37 @@ import {
   COMMAND_TOPIC_HELP,
   EASTER_EGG_42_LINES,
   EUMBRA_EASTER_EGG_LINES,
+  inferSaveFormat,
   parseCommand,
   splitCommandStatements,
   splitConsoleScriptLines,
   type ParsedCommand,
 } from "./commands";
 import {
-  clampFloatingRect,
-  computeDefaultFloatingRect,
+  clampDockedConsoleHeight,
   createInitialConsoleDockState,
+  DEFAULT_DOCKED_CONSOLE_HEIGHT,
   detachConsole,
   dockConsole,
   exceedsDragThreshold,
-  moveFloatingRect,
-  parseStoredDetached,
-  parseStoredFloatingRect,
-  rectsEqual,
-  resizeFloatingRect,
-  MIN_FLOATING_HEIGHT,
-  MIN_FLOATING_WIDTH,
+  MAX_DOCKED_CONSOLE_HEIGHT,
+  MIN_DOCKED_CONSOLE_HEIGHT,
+  parseStoredConsoleFlag,
+  setConsoleOnTopPref,
 } from "./consoleDock";
+import {
+  appendConsoleLogEntry,
+  CONSOLE_LOG_LIMIT,
+  CONSOLE_SYNC_CHANNEL,
+  createInitialConsoleMirrorState,
+  isConsoleSyncMessage,
+  reduceConsoleMirrorState,
+} from "./consoleSync";
 import { superposeObjectsStoredHeight, superposeObjectsVisualHeight } from "./panelLayout";
 import { classifyGpuRenderer, findViewerGlContext, readGpuInfo } from "./gpuInfo";
 import {
   chainResidueKeys,
+  deduplicateChains,
   freeObjectName,
   fullySelectedChains,
   nextChainSelection,
@@ -95,6 +105,7 @@ import { EMPTY_SUPERPOSE_STATE, formatPairLoadLog, summarizePairMetrics } from "
 import { resolvePymolColor } from "./pymolColors";
 import {
   chainCopyName,
+  extractSaveResidueFiltersFromAtoms,
   extractSingleChainTarget,
   occludedChainsFor,
   parseSelectionExpr,
@@ -232,15 +243,55 @@ function testCommandParsing(): void {
     ["surface", "surface"],
     ["atoms", "atoms_vdw"],
     ["sticks", "licorice"],
+    ["ligand", "ligand"],
+    ["ligand_site", "ligand"],
+    ["pocket", "ligand"],
     ["publication", "publication"],
     ["PUBLICATION", "publication"],
   ] as const) {
     parses(`preset ${tok}`, (p) => p.type === "preset" && p.preset === preset);
   }
+  parses("pwd", (p) => p.type === "pwd");
+  parses("PWD", (p) => p.type === "pwd");
   parses("png", (p) => p.type === "png" && !p.filename);
   parses("png shot.png", (p) => p.type === "png" && p.filename === "shot.png");
-  parses("save", (p) => p.type === "save" && !p.path);
-  parses("save C:/out/5FJV.cif", (p) => p.type === "save" && p.path === "C:/out/5FJV.cif");
+  parses("save", (p) => p.type === "save" && !p.path && !p.selection);
+  parses("save C:/out/5FJV.cif", (p) => p.type === "save" && p.path === "C:/out/5FJV.cif" && !p.selection);
+  parses(
+    "save 6PYU_ligand_v2.mol2, sele",
+    (p) => p.type === "save" && p.path === "6PYU_ligand_v2.mol2" && p.selection === "sele"
+  );
+  parses(
+    'save "C:/dir, 1/6PYU_ligand.pdb", chain A and ligand',
+    (p) =>
+      p.type === "save" &&
+      p.path === "C:/dir, 1/6PYU_ligand.pdb" &&
+      p.selection === "chain A and ligand"
+  );
+  parses(
+    "save 'C:/my out/lig.mmcif', organic",
+    (p) => p.type === "save" && p.path === "C:/my out/lig.mmcif" && p.selection === "organic"
+  );
+  check(inferSaveFormat("6PYU_lig.pdb").format === "pdb", "inferSaveFormat .pdb");
+  check(inferSaveFormat("6PYU_lig.ent").format === "pdb", "inferSaveFormat .ent");
+  check(inferSaveFormat("6PYU_lig.cif").format === "cif", "inferSaveFormat .cif");
+  check(inferSaveFormat("6PYU_lig.mmcif").format === "cif", "inferSaveFormat .mmcif");
+  check(
+    inferSaveFormat("6PYU_lig.cif.gz").format === "cif" && inferSaveFormat("6PYU_lig.cif.gz").isGz,
+    "inferSaveFormat .cif.gz"
+  );
+  for (const badSavePath of ["6PYU_ligand_v2.mol2", "out.sdf", "out.pdbqt", "out.gro", "out.xyz", "out.tar.gz"]) {
+    let errMsg = "";
+    try {
+      inferSaveFormat(badSavePath);
+    } catch (err) {
+      errMsg = (err as Error).message;
+    }
+    check(
+      errMsg.includes("Unsupported export format") && errMsg.includes(".pdb") && errMsg.includes(".cif"),
+      `inferSaveFormat rejects ${badSavePath} with supported format list -> ${errMsg}`
+    );
+  }
   parses("save_session C:/w/a.eumbra", (p) => p.type === "save_session" && p.path === "C:/w/a.eumbra");
   parses("load_session C:/w/a.eumbra", (p) => p.type === "load_session");
   parses("open_session C:/w/a.eumbra", (p) => p.type === "load_session");
@@ -307,6 +358,9 @@ function testInvalidCommands(): void {
     "label chain A, weight",
     "preset",
     "preset neon",
+    "pwd extra_arg",
+    "save , sele",
+    "save out.pdb,",
     "load_session",
     "bg_color",
     "measure",
@@ -456,10 +510,50 @@ function testSelections(): void {
     "(chain A or chain B) and not resi 1",
     "protein",
     "hetatm",
+    "ligand",
+    "ligands",
+    "organic",
     "water",
+    "solvent",
+    "byres (protein within 4.5 of ligand)",
   ]) {
     ok(e);
   }
+  const ligSpec = parseSelectionExpr("ligand", { namedSelections: {} });
+  const orgSpec = parseSelectionExpr("organic", { namedSelections: {} });
+  check(
+    ligSpec.hetflag === true &&
+      Array.isArray(ligSpec.not?.resn) &&
+      ligSpec.not.resn.includes("HOH") &&
+      JSON.stringify(ligSpec) === JSON.stringify(orgSpec),
+    "ligand and organic map to non-water hetatm residues"
+  );
+  const allModelAtoms = [
+    { chain: "A", resi: 1, icode: "", resn: "ALA", atom: "N" },
+    { chain: "A", resi: 1, icode: "", resn: "ALA", atom: "CA" },
+    { chain: "A", resi: 401, icode: "", resn: "ATP", atom: "C1" },
+    { chain: "A", resi: 401, icode: "", resn: "ATP", atom: "O1" },
+  ];
+  const fullLigSave = extractSaveResidueFiltersFromAtoms(
+    allModelAtoms.filter((a) => a.resn === "ATP"),
+    allModelAtoms
+  );
+  check(
+    fullLigSave.length === 1 &&
+      fullLigSave[0].seq === 401 &&
+      fullLigSave[0].resn === "ATP" &&
+      fullLigSave[0].atoms === undefined,
+    "extractSaveResidueFiltersFromAtoms omits atoms list when full residue matches"
+  );
+  const partialCaSave = extractSaveResidueFiltersFromAtoms(
+    [allModelAtoms[1]],
+    allModelAtoms
+  );
+  check(
+    partialCaSave.length === 1 &&
+      JSON.stringify(partialCaSave[0].atoms) === '["CA"]',
+    "extractSaveResidueFiltersFromAtoms preserves atom subset for partial-residue selection"
+  );
   for (const e of ["chain", "resi", "resi abc", "(chain A", "chain A and", "zzz_unknown_kw 5"]) {
     bad(e);
   }
@@ -480,6 +574,16 @@ function testAutocomplete(): void {
   check(r4.matches.length === 0 && r4.nextInput === "zzzz", "no-match leaves input untouched");
   const r5 = completeConsoleInput("color tv_", 9, ctx);
   check(r5.matches.length >= 2, "multi-match color names");
+  check(CONSOLE_COMMAND_NAMES.includes("pwd"), "autocomplete includes pwd");
+  check(Boolean(COMMAND_TOPIC_HELP.pwd) && Boolean(COMMAND_TOPIC_HELP.save), "help topics for pwd and save exist");
+  const pwdComp = completeConsoleInput("pw", 2, ctx);
+  check(pwdComp.nextInput === "pwd ", `pw -> '${pwdComp.nextInput}'`);
+  const selLigComp = completeConsoleInput("select lig", 10, ctx);
+  check(selLigComp.matches.includes("ligand"), "select lig autocompletes ligand");
+  const saveSelComp = completeConsoleInput("save out.pdb, po", 16, ctx);
+  check(saveSelComp.nextInput === "save out.pdb, pocket", `save selection completion -> '${saveSelComp.nextInput}'`);
+  const presetLigComp = completeConsoleInput("preset lig", 10, ctx);
+  check(presetLigComp.nextInput === "preset ligand", `preset lig -> '${presetLigComp.nextInput}'`);
   // Every advertised command must parse or demand arguments (never 'Unknown command')
   for (const name of CONSOLE_COMMAND_NAMES) {
     try {
@@ -819,20 +923,39 @@ function testChainsMode(): void {
   check(CONSOLE_COMMAND_NAMES.includes("alter") && CONSOLE_COMMAND_NAMES.includes("match_chains"), "autocomplete knows alter/match_chains");
   check(Boolean(COMMAND_TOPIC_HELP.alter) && Boolean(COMMAND_TOPIC_HELP.match_chains), "help topics for alter/match_chains");
 
-  // Chain-token selection: click, Ctrl/Cmd toggle, Shift range (display order), Ctrl+Shift additive range
+  // Chain-token selection: Ctrl-free toggle by default (matching SEQ: Residues), plus Shift range
   const order = ["A", "B", "C", "D", "E"];
   let st = nextChainSelection([], "B", order, {}, null);
-  check(JSON.stringify(st.selection) === '["B"]' && st.anchor === "B", "plain click selects one chain");
-  st = nextChainSelection(st.selection, "D", order, { ctrl: true }, st.anchor);
-  check(JSON.stringify(st.selection) === '["B","D"]', `ctrl adds: ${st.selection}`);
-  st = nextChainSelection(st.selection, "B", order, { ctrl: true }, st.anchor);
-  check(JSON.stringify(st.selection) === '["D"]', `ctrl toggles off: ${st.selection}`);
+  check(JSON.stringify(st.selection) === '["B"]' && st.anchor === "B", "plain click selects chain B");
+  st = nextChainSelection(st.selection, "D", order, {}, st.anchor);
+  check(JSON.stringify(st.selection) === '["B","D"]', `plain click adds chain D without Ctrl: ${st.selection}`);
+  st = nextChainSelection(st.selection, "B", order, {}, st.anchor);
+  check(JSON.stringify(st.selection) === '["D"]', `plain click on already-selected chain B toggles it off: ${st.selection}`);
+  st = nextChainSelection(st.selection, "D", order, {}, st.anchor);
+  check(st.selection.length === 0, "clicking last selected chain toggles selection empty");
   st = nextChainSelection(["A"], "D", order, { shift: true }, "A");
   check(JSON.stringify(st.selection) === '["A","B","C","D"]' && st.anchor === "A", `shift range: ${st.selection}`);
-  st = nextChainSelection(["E"], "B", order, { shift: true, ctrl: true }, "C");
-  check(JSON.stringify(st.selection) === '["B","C","E"]', `ctrl+shift additive range: ${st.selection}`);
+  st = nextChainSelection(["E"], "B", order, { shift: true }, "C");
+  check(JSON.stringify(st.selection) === '["B","C","E"]', `shift additive range preserves existing chains: ${st.selection}`);
   st = nextChainSelection(["A"], "C", order, { shift: true }, null);
-  check(JSON.stringify(st.selection) === '["C"]', "shift without anchor = plain click");
+  check(JSON.stringify(st.selection) === '["A","C"]', "shift without anchor acts as toggle");
+
+  // 6PYU-style duplicate chain IDs (polymer A, B followed by HETATM/solvent A, B) deduplicate cleanly
+  const dupChains6PYU = [
+    { name: "A", residues: [{ seq: 1, icode: "", resn: "ALA", code: "A", het: false, water: false }] },
+    { name: "B", residues: [{ seq: 1, icode: "", resn: "VAL", code: "V", het: false, water: false }] },
+    { name: "A", residues: [{ seq: 401, icode: "", resn: "LIG", code: "X", het: true, water: false }] },
+    { name: "B", residues: [{ seq: 501, icode: "", resn: "HOH", code: "O", het: true, water: true }] },
+  ];
+  const dedup6PYU = deduplicateChains(dupChains6PYU);
+  check(
+    dedup6PYU.length === 2 &&
+      dedup6PYU[0].name === "A" &&
+      dedup6PYU[1].name === "B" &&
+      dedup6PYU[0].residues.length === 2 &&
+      dedup6PYU[1].residues.length === 2,
+    `deduplicateChains merges A,B,A,B into unique A,B -> ${JSON.stringify(dedup6PYU)}`
+  );
 
   const chains = [
     { name: "A", residues: [{ seq: 1, icode: "", resn: "ALA", code: "A", het: false, water: false }, { seq: 2, icode: "", resn: "GLY", code: "G", het: false, water: false }] },
@@ -1235,109 +1358,104 @@ function testChainRename(): void {
   );
 }
 
-function testConsoleDockState(): void {
-  const s0 = createInitialConsoleDockState(195, null, 1280, 800);
-  check(!s0.detached && s0.dockedHeight === 195, "initial console state is docked with dockedHeight");
+function testConsoleDockAndSync(): void {
+  check(CONSOLE_SYNC_CHANNEL === "eumbra-console-sync", "console sync channel name");
+  const s0 = createInitialConsoleDockState(195, false, false);
+  check(!s0.detached && s0.dockedHeight === 195 && !s0.onTop, "initial console dock state");
   check(
-    s0.floatingRect.width >= MIN_FLOATING_WIDTH && s0.floatingRect.height >= MIN_FLOATING_HEIGHT,
-    "default floating rect respects minimums"
+    clampDockedConsoleHeight(20) === MIN_DOCKED_CONSOLE_HEIGHT &&
+      clampDockedConsoleHeight(999) === MAX_DOCKED_CONSOLE_HEIGHT &&
+      clampDockedConsoleHeight(Number.NaN) === DEFAULT_DOCKED_CONSOLE_HEIGHT,
+    "clampDockedConsoleHeight bounds & NaN safety"
   );
-
-  const s1 = detachConsole(s0, 215, 1280, 800);
+  const s1 = detachConsole(s0, 215);
   check(s1.detached && s1.dockedHeight === 215, "detachConsole records current dockedHeight");
-
-  const moved = moveFloatingRect(s1.floatingRect, -5000, -5000, 1280, 800);
-  check(moved.x === 8 && moved.y === 36, `moveFloatingRect clamps to top-left (8,36) -> (${moved.x},${moved.y})`);
+  const sPinned = setConsoleOnTopPref(s1, true);
+  check(sPinned.onTop === true, "setConsoleOnTopPref toggles onTop");
+  const s2 = dockConsole(sPinned);
+  check(!s2.detached && s2.dockedHeight === 215 && s2.onTop === true, "dockConsole preserves dockedHeight and onTop");
+  check(parseStoredConsoleFlag("1") && parseStoredConsoleFlag("true"), "parseStoredConsoleFlag accepts 1/true");
   check(
-    moved.width === s1.floatingRect.width && moved.height === s1.floatingRect.height,
-    "moveFloatingRect never changes size"
+    !parseStoredConsoleFlag(null) && !parseStoredConsoleFlag("0") && !parseStoredConsoleFlag("yes"),
+    "parseStoredConsoleFlag rejects null/0/garbage"
   );
-  const movedMax = moveFloatingRect(s1.floatingRect, 9000, 9000, 1280, 800);
-  check(
-    movedMax.x === 1280 - 160 && movedMax.y === 800 - 48,
-    `moveFloatingRect keeps 160px of header reachable -> (${movedMax.x},${movedMax.y})`
-  );
-
-  // Window shrink: an oversized rect is clamped back inside the viewport.
-  const shrunk = clampFloatingRect({ x: 1500, y: 900, width: 1400, height: 900 }, 800, 600);
-  check(
-    shrunk.width === 800 - 24 && shrunk.height === 600 - 64 && shrunk.x === 800 - 160 && shrunk.y === 600 - 48,
-    `clampFloatingRect on window shrink -> ${JSON.stringify(shrunk)}`
-  );
-  check(rectsEqual(clampFloatingRect(shrunk, 800, 600), shrunk), "clampFloatingRect is idempotent");
-
-  // Corrupted / partial persisted rects never yield NaN or off-screen geometry.
-  check(parseStoredFloatingRect(null) === null, "parseStoredFloatingRect(null) -> null");
-  check(parseStoredFloatingRect("{not json") === null, "parseStoredFloatingRect(invalid JSON) -> null");
-  check(parseStoredFloatingRect("[1,2,3,4]") === null, "parseStoredFloatingRect(array) -> null");
-  check(parseStoredFloatingRect('"text"') === null, "parseStoredFloatingRect(string) -> null");
-  check(
-    parseStoredFloatingRect('{"x":"abc","y":null,"width":"wide"}') === null,
-    "parseStoredFloatingRect(no numeric fields) -> null"
-  );
-  const partial = parseStoredFloatingRect('{"x":"abc","y":120,"width":500,"height":1e999}');
-  check(
-    partial !== null && partial.x === undefined && partial.y === 120 && partial.width === 500 && partial.height === undefined,
-    `parseStoredFloatingRect keeps only finite numbers -> ${JSON.stringify(partial)}`
-  );
-  const fromCorrupt = createInitialConsoleDockState(150, partial, 1280, 800);
-  const fallback = computeDefaultFloatingRect(1280, 800);
-  check(
-    fromCorrupt.floatingRect.x === fallback.x &&
-      fromCorrupt.floatingRect.y === 120 &&
-      fromCorrupt.floatingRect.width === 500 &&
-      fromCorrupt.floatingRect.height === fallback.height,
-    `createInitialConsoleDockState mixes valid fields with defaults -> ${JSON.stringify(fromCorrupt.floatingRect)}`
-  );
-  check(
-    Object.values(fromCorrupt.floatingRect).every((v) => Number.isFinite(v)),
-    "restored floating rect is all finite"
-  );
-
-  // Click vs. drag threshold.
   check(!exceedsDragThreshold(0, 0) && !exceedsDragThreshold(2, -2), "sub-threshold pointer travel is a click");
-  check(exceedsDragThreshold(3, 0) && exceedsDragThreshold(0, -5), "3px+ pointer travel starts a drag");
+  check(exceedsDragThreshold(3, 0) && exceedsDragThreshold(0, -5), "3px+ pointer travel starts a splitter drag");
 
-  const resizedSe = resizeFloatingRect(s1.floatingRect, "se", -1000, -1000, 1280, 800);
+  // Validate all Pop-out <-> Main BroadcastChannel message schemas
+  const validMsgs: unknown[] = [
+    { type: "console:ready" },
+    { type: "console:exec", command: "select ligand", commandHistory: ["select ligand"] },
+    { type: "console:clear" },
+    { type: "console:dock" },
+    { type: "console:closed" },
+    {
+      type: "console:state",
+      logs: [{ id: 1, kind: "info", text: "Ready" }],
+      commandHistory: ["pwd"],
+      objectNames: ["6PYU"],
+      selectionNames: ["sele"],
+      aliasNames: ["cbc"],
+    },
+    { type: "console:log", entry: { id: 2, kind: "ok", text: "C:/work" } },
+    { type: "console:close" },
+  ];
+  for (const m of validMsgs) {
+    check(isConsoleSyncMessage(m), `isConsoleSyncMessage accepts ${JSON.stringify(m)}`);
+  }
+  for (const bad of [
+    null,
+    "console:ready",
+    [],
+    { type: "console:unknown" },
+    { type: "console:exec", command: 123 },
+    { type: "console:log", entry: { id: "x", kind: "ok", text: "hi" } },
+    { type: "console:log", entry: { id: 1, kind: "bogus", text: "hi" } },
+    { type: "console:state", logs: [], commandHistory: "bad", objectNames: [], selectionNames: [], aliasNames: [] },
+  ]) {
+    check(!isConsoleSyncMessage(bad), `isConsoleSyncMessage rejects ${JSON.stringify(bad)}`);
+  }
+
+  // Mirror reducer: snapshot -> incremental log append -> dedup -> clear -> close
+  let mirror = createInitialConsoleMirrorState();
+  mirror = reduceConsoleMirrorState(mirror, {
+    type: "console:state",
+    logs: [{ id: 1, kind: "info", text: "boot" }],
+    commandHistory: ["fetch 6PYU"],
+    objectNames: ["6PYU"],
+    selectionNames: ["sele"],
+    aliasNames: ["lig"],
+  });
   check(
-    resizedSe.width === MIN_FLOATING_WIDTH && resizedSe.height === MIN_FLOATING_HEIGHT,
-    "resizeFloatingRect('se') enforces min width & height"
+    mirror.logs.length === 1 &&
+      mirror.objectNames[0] === "6PYU" &&
+      mirror.selectionNames[0] === "sele" &&
+      mirror.commandHistory[0] === "fetch 6PYU",
+    "console:state initializes pop-out mirror"
+  );
+  mirror = reduceConsoleMirrorState(mirror, {
+    type: "console:log",
+    entry: { id: 2, kind: "ok", text: "Saved 6PYU_lig.pdb" },
+  });
+  mirror = reduceConsoleMirrorState(mirror, {
+    type: "console:log",
+    entry: { id: 2, kind: "ok", text: "Saved 6PYU_lig.pdb" },
+  });
+  check(mirror.logs.length === 2, "console:log appends incrementally and deduplicates by id");
+
+  let manyLogs = mirror.logs;
+  for (let i = 3; i <= CONSOLE_LOG_LIMIT + 15; i += 1) {
+    manyLogs = appendConsoleLogEntry(manyLogs, { id: i, kind: "info", text: `line ${i}` });
+  }
+  check(
+    manyLogs.length === CONSOLE_LOG_LIMIT && manyLogs[0].id === 16,
+    `appendConsoleLogEntry caps log buffer at ${CONSOLE_LOG_LIMIT}`
   );
 
-  const resizedW = resizeFloatingRect({ x: 300, y: 200, width: 500, height: 240 }, "w", -80, 0, 1280, 800);
-  check(resizedW.x === 220 && resizedW.width === 580, "resizeFloatingRect('w') keeps right edge anchored");
-
-  const resizedSw = resizeFloatingRect({ x: 300, y: 200, width: 500, height: 240 }, "sw", 40, 60, 1280, 800);
-  check(
-    resizedSw.x === 340 && resizedSw.width === 460 && resizedSw.height === 300,
-    "resizeFloatingRect('sw') adjusts left edge, width, and height cleanly"
-  );
-
-  // East/south growth stops at the window edge so the dragged handle stays reachable.
-  const nearEdge = { x: 900, y: 500, width: 360, height: 200 };
-  const grownSe = resizeFloatingRect(nearEdge, "se", 5000, 5000, 1280, 800);
-  check(
-    grownSe.x + grownSe.width <= 1280 - 8 && grownSe.y + grownSe.height <= 800 - 8,
-    `resizeFloatingRect('se') stays inside the window -> ${JSON.stringify(grownSe)}`
-  );
-  check(grownSe.width === 1280 - 8 - 900 && grownSe.height === 800 - 8 - 500, "resize 'se' grows exactly to the edge margin");
-  const alreadyWide = { x: 1000, y: 100, width: 600, height: 200 };
-  const keptWide = resizeFloatingRect(alreadyWide, "e", 10, 0, 1280, 800);
-  check(keptWide.width === 600, "resize 'e' never shrinks a rect that already overhangs the window");
-
-  const s2 = dockConsole({ ...s1, floatingRect: resizedSw });
-  check(!s2.detached && s2.dockedHeight === 215, "dockConsole restores previous dockedHeight");
-  check(s2.floatingRect.width === 460 && s2.floatingRect.height === 300, "dockConsole preserves floatingRect");
-
-  // Persisted detached flag.
-  check(parseStoredDetached("1") && parseStoredDetached("true"), "parseStoredDetached accepts 1/true");
-  check(
-    !parseStoredDetached(null) && !parseStoredDetached("0") && !parseStoredDetached("yes"),
-    "parseStoredDetached rejects null/0/garbage"
-  );
-  const restoredFloating = createInitialConsoleDockState(150, null, 1280, 800, true);
-  check(restoredFloating.detached, "createInitialConsoleDockState restores detached=true");
-  check(!createInitialConsoleDockState(150, null, 1280, 800).detached, "detached defaults to false");
+  mirror = reduceConsoleMirrorState(mirror, { type: "console:clear" });
+  check(mirror.logs.length === 0, "console:clear empties pop-out logs");
+  mirror = reduceConsoleMirrorState(mirror, { type: "console:close" });
+  check(mirror.shouldClose === true, "console:close marks pop-out for shutdown");
 }
 
 function testSuperposeObjectsSplitter(): void {
@@ -1449,9 +1567,18 @@ function testVmdAxesFlickAndGpuCommand(): void {
   );
   check(rotAxes[0].id === "x" && rotAxes[0].vec[2] < -0.99, "90-deg Y rotation pushes +x behind origin");
 
-  // 3) VMD flick-to-spin velocity detection & stepping
+  // 3) Proportional damped flick-to-spin velocity detection & exponential friction (~2-4s stop)
   const q0: Quat4 = [0, 0, 0, 1];
+  const qGentle = axisAngleToQuat([0, 1, 0], 0.16); // 0.16 rad in 80ms = 2.0 rad/s
   const qFast = axisAngleToQuat([0, 1, 0], 0.32); // 0.32 rad in 80ms = 4.0 rad/s
+  const gentleSpin = computeFlickSpinVelocity(
+    [
+      { t: 1000, q: q0 },
+      { t: 1040, q: axisAngleToQuat([0, 1, 0], 0.08) },
+      { t: 1080, q: qGentle },
+    ],
+    1095
+  );
   const fastSpin = computeFlickSpinVelocity(
     [
       { t: 1000, q: q0 },
@@ -1461,17 +1588,19 @@ function testVmdAxesFlickAndGpuCommand(): void {
     1095
   );
   check(
-    fastSpin !== null &&
+    gentleSpin !== null &&
+      fastSpin !== null &&
       Math.abs(fastSpin.axis[1] - 1) < 1e-4 &&
-      Math.abs(fastSpin.speedRadPerSec - 4.0) < 0.05,
-    `fast flick yields Y-axis ~4.0 rad/s -> ${JSON.stringify(fastSpin)}`
+      Math.abs(fastSpin.speedRadPerSec - 4.0) < 0.05 &&
+      Math.abs(fastSpin.speedRadPerSec / gentleSpin.speedRadPerSec - 2.0) < 0.05,
+    `flick initial angular velocity scales proportionally to pointer flick speed -> gentle=${gentleSpin?.speedRadPerSec}, fast=${fastSpin?.speedRadPerSec}`
   );
 
   // Slow drag stays below threshold -> no spin
   const slowSpin = computeFlickSpinVelocity(
     [
       { t: 1000, q: q0 },
-      { t: 1100, q: axisAngleToQuat([0, 1, 0], 0.05) }, // 0.5 rad/s < 1.15
+      { t: 1100, q: axisAngleToQuat([0, 1, 0], 0.05) }, // 0.5 rad/s < 0.9
     ],
     1110
   );
@@ -1491,11 +1620,64 @@ function testVmdAxesFlickAndGpuCommand(): void {
   const wildSpin = computeFlickSpinVelocity(
     [
       { t: 1000, q: q0 },
-      { t: 1020, q: axisAngleToQuat([1, 0, 0], 0.8) }, // 40 rad/s
+      { t: 1020, q: axisAngleToQuat([1, 0, 0], 1.2) }, // 60 rad/s
     ],
     1025
   );
-  check(wildSpin !== null && wildSpin.speedRadPerSec <= 5.5 + 1e-6, "wild flick speed is clamped");
+  check(
+    wildSpin !== null &&
+      Math.abs(wildSpin.speedRadPerSec - DEFAULT_FLICK_MAX_SPEED_RAD_S) < 1e-6,
+    `wild flick speed is clamped at ${DEFAULT_FLICK_MAX_SPEED_RAD_S} rad/s`
+  );
+
+  // Exponential damping stops naturally over ~2-4 seconds across flick speeds and is frame-rate independent
+  for (const w0 of [1.0, 3.5, 8.0, DEFAULT_FLICK_MAX_SPEED_RAD_S]) {
+    const tStop = estimateDampedSpinDurationSec(w0);
+    check(tStop >= 2.0 && tStop <= 4.1, `damped spin stop duration for w0=${w0} is ~2-4s (got ${tStop.toFixed(2)}s)`);
+  }
+
+  let simView60: View8 = [1, 2, 3, -40, 0, 0, 0, 1];
+  let simSpeed60 = 4.0;
+  let elapsed60 = 0;
+  let prevSpeed = simSpeed60;
+  let monotonicDecay = true;
+  while (elapsed60 < 10) {
+    const step = stepDampedSpin(simView60, [0, 1, 0], simSpeed60, 1 / 60);
+    elapsed60 += 1 / 60;
+    simView60 = step.view;
+    if (step.nextSpeedRadPerSec >= prevSpeed) monotonicDecay = false;
+    prevSpeed = step.nextSpeedRadPerSec;
+    simSpeed60 = step.nextSpeedRadPerSec;
+    if (step.stopped) break;
+  }
+  check(monotonicDecay, "stepDampedSpin decelerates monotonically every frame");
+  check(
+    simSpeed60 === 0 && elapsed60 >= 2.0 && elapsed60 <= 4.1,
+    `60fps damped spin stops naturally in ~2-4s (stopped at ${elapsed60.toFixed(2)}s)`
+  );
+
+  // Frame-rate independence: 4x substeps over 1.0s match 60fps over 1.0s
+  let viewA: View8 = [0, 0, 0, -50, 0, 0, 0, 1];
+  let spA = 5.0;
+  for (let i = 0; i < 60; i += 1) {
+    const r = stepDampedSpin(viewA, [0, 0, 1], spA, 1 / 60);
+    viewA = r.view;
+    spA = r.nextSpeedRadPerSec;
+  }
+  let viewB: View8 = [0, 0, 0, -50, 0, 0, 0, 1];
+  let spB = 5.0;
+  for (let i = 0; i < 240; i += 1) {
+    const r = stepDampedSpin(viewB, [0, 0, 1], spB, 1 / 240);
+    viewB = r.view;
+    spB = r.nextSpeedRadPerSec;
+  }
+  const quatDot = Math.abs(
+    viewA[4] * viewB[4] + viewA[5] * viewB[5] + viewA[6] * viewB[6] + viewA[7] * viewB[7]
+  );
+  check(
+    Math.abs(spA - spB) < 1e-9 && Math.abs(1 - quatDot) < 1e-7,
+    "stepDampedSpin is frame-rate independent (60 Hz vs 240 Hz)"
+  );
 
   // stepSpinView advances quaternion cleanly and preserves unit norm & translation
   const v0: View8 = [1, 2, 3, -40, 0, 0, 0, 1];
@@ -1682,7 +1864,7 @@ export function runV031SelfTest(): string {
     ["rcsb-formats", testRcsbStructureFormats],
     ["phase1-metrics-helpers", testPhase1MetricsHelpers],
     ["chain-rename", testChainRename],
-    ["console-dock", testConsoleDockState],
+    ["console-dock-sync", testConsoleDockAndSync],
     ["superpose-objects-splitter", testSuperposeObjectsSplitter],
     ["vmd-axes-flick-gpu", testVmdAxesFlickAndGpuCommand],
     ["pick-highlight-helpers", testPickHighlightHelpers],

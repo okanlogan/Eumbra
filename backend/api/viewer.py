@@ -115,6 +115,30 @@ def _serialize_loaded_for_viewer(path: Path) -> dict:
     }
 
 
+def _builtin_chain_transform(mod_st, nat_st, m_ch: str, n_ch: str):
+    """(t, U) mapping model chain ``m_ch`` onto native chain ``n_ch`` by Kabsch on aligned Cα pairs."""
+    import numpy as np
+
+    from ..core.structure_io import to_biopython
+    from ..core.superpose import kabsch
+    from ..engines.rmsd import _aligned_ca_pairs
+
+    try:
+        bm = to_biopython(mod_st, "m")[0]
+        bn = to_biopython(nat_st, "n")[0]
+        if m_ch not in bm or n_ch not in bn:
+            return None
+        cm, cn = _aligned_ca_pairs(bm[m_ch], bn[n_ch])
+        if len(cm) < 3:
+            return None
+        P = np.asarray([a.get_coord() for a in cm], dtype=np.float64)
+        Q = np.asarray([b.get_coord() for b in cn], dtype=np.float64)
+        R, t = kabsch(P, Q)
+        return (t, R)
+    except Exception:
+        return None
+
+
 @router.post("/superpose")
 def superpose_pair(req: SuperposeRequest):
     job = JOB_MANAGER.get_job(req.job_id)
@@ -174,8 +198,20 @@ def superpose_pair(req: SuperposeRequest):
                 if pair_res.complex_tm is not None
                 else "Complex TM"
             )
+            if transform is None:
+                # TM-score was skipped / USalign unavailable: superpose RMSD-optimally instead.
+                if cache.complex_rmsd_transform is None:
+                    rep = compute_optimal_rmsd(mod_st, nat_st, fit=True, objective="rmsd")
+                    cache.complex_rmsd_transform = (rep.t, rep.R)
+                transform = cache.complex_rmsd_transform
+                alignment_info = "Complex RMSD-optimal (TM-score unavailable)"
         elif m_ch and n_ch:
             transform = cache.chain_transforms.get((m_ch, n_ch))
+            if transform is None and pair_res.complex_tm is None:
+                # No USalign result for this pair: built-in sequence-aligned Cα Kabsch fit.
+                transform = _builtin_chain_transform(mod_st, nat_st, m_ch, n_ch)
+                if transform is not None:
+                    cache.chain_transforms[(m_ch, n_ch)] = transform
             tm_info = next(
                 (c for c in pair_res.chains if c.model_chain == m_ch and c.native_chain == n_ch),
                 None,

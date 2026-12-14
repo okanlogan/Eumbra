@@ -244,9 +244,13 @@ def sniff_format(text: str, filename: str = "") -> Literal["pdb", "cif", "xml", 
 
     for line in text.splitlines():
         stripped = line.strip()
-        if not stripped:
+        if not stripped or (checked == 0 and stripped.startswith("#")):
             continue
         checked += 1
+        # An mmCIF file starts with its data block header. Decide here: ligand-rich mmCIF has
+        # many "HETATM ..." rows in the first lines, which must not be counted as PDB records.
+        if checked == 1 and _RE_CIF_DATA.match(stripped):
+            return "cif"
 
         if stripped.startswith("<?xml") or "<PDBx:datablock" in stripped or "<datablock" in stripped or "<PDBx:atom_site" in stripped or "<atom_site" in stripped:
             xml_hits += 1
@@ -468,15 +472,20 @@ def _decompress_bytes_if_needed(raw_bytes: bytes, filename: str) -> tuple[bytes,
     return out, True
 
 
-def _load_from_raw_bytes(
-    raw_bytes: bytes, filename: str, source_path: Path
-) -> LoadedStructure:
-    """Sniff, sanitize, merge biological assemblies, and build analysis copy from bytes."""
+def parse_coordinate_bytes(
+    raw_bytes: bytes, filename: str, *, keep_all_models: bool = False
+) -> tuple[gemmi.Structure, list[str], Literal["pdb", "cif"], str]:
+    """Sniff and parse PDB / mmCIF / BinaryCIF / PDBML bytes into a gemmi Structure.
+
+    Returns ``(structure, warnings, detected_format, clean_text)``. Unlike :func:`load_structure`
+    this does not require polymer atoms (ligand-only files are fine) and, with
+    ``keep_all_models=True``, keeps every MODEL of PDB input (NMR ensembles, trajectories).
+    Split chain blocks are merged; multi-model biological assemblies are *not* merged here.
+    """
     warnings: list[str] = []
 
     inner, _ = strip_gz_suffix(filename)
     ext = Path(inner).suffix.lower()
-    is_assembly = is_biological_assembly_filename(filename)
 
     if raw_bytes[:5] == b"%PDF-" or ext == ".pdf":
         raise StructureError(
@@ -514,7 +523,7 @@ def _load_from_raw_bytes(
 
             if fmt == "pdb":
                 clean_text, san_warnings = sanitize_pdb_text(
-                    text, filename, keep_all_models=is_assembly
+                    text, filename, keep_all_models=keep_all_models
                 )
                 warnings.extend(san_warnings)
                 try:
@@ -534,6 +543,23 @@ def _load_from_raw_bytes(
 
     if not st.name or not st.name.strip():
         st.name = safe_block_name(structure_stem(filename))
+
+    # Merge split polymer + HETATM/solvent blocks that share the same chain ID within each model
+    # (e.g. mmCIF/PDB files like 6PYU where auth_asym_id repeats A, B, A, B).
+    st.merge_chain_parts()
+    return st, warnings, detected_format, clean_text
+
+
+def _load_from_raw_bytes(
+    raw_bytes: bytes, filename: str, source_path: Path
+) -> LoadedStructure:
+    """Sniff, sanitize, merge biological assemblies, and build analysis copy from bytes."""
+    inner, _ = strip_gz_suffix(filename)
+    ext = Path(inner).suffix.lower()
+    is_assembly = is_biological_assembly_filename(filename)
+    st, warnings, detected_format, clean_text = parse_coordinate_bytes(
+        raw_bytes, filename, keep_all_models=is_assembly
+    )
 
     if len(st) > 1:
         if is_assembly:
@@ -577,11 +603,17 @@ def load_structure(path: Path) -> LoadedStructure:
     return _load_from_raw_bytes(raw_bytes, path.name, path)
 
 
-def _normalize_chains_for_pdb(st: gemmi.Structure) -> tuple[gemmi.Structure, dict[str, str], dict[str, str], list[str]]:
-    """Clone a gemmi Structure and ensure chain IDs and atom count warnings for legacy PDB."""
+def _normalize_chains_for_pdb(
+    st: gemmi.Structure, *, keep_all_models: bool = False
+) -> tuple[gemmi.Structure, dict[str, str], dict[str, str], list[str]]:
+    """Clone a gemmi Structure and ensure chain IDs and atom count warnings for legacy PDB.
+
+    By default only the first model is kept (analysis / editor export). With
+    ``keep_all_models=True`` every model is kept and renamed with one consistent chain map.
+    """
     warnings: list[str] = []
     out = st.clone()
-    if len(out) > 1:
+    if len(out) > 1 and not keep_all_models:
         del out[1:]
     model = out[0]
 
@@ -591,7 +623,8 @@ def _normalize_chains_for_pdb(st: gemmi.Structure) -> tuple[gemmi.Structure, dic
             f"Structure has {total_atoms} atoms (>99,999 legacy PDB limit); serial numbers will wrap."
         )
 
-    orig_names = [ch.name for ch in model]
+    all_chains = [ch for m in out for ch in m]
+    orig_names = list(dict.fromkeys(ch.name for ch in all_chains))
     needs_rename = any(len(name.strip()) != 1 for name in orig_names)
 
     chain_map_to_orig: dict[str, str] = {}
@@ -600,16 +633,15 @@ def _normalize_chains_for_pdb(st: gemmi.Structure) -> tuple[gemmi.Structure, dic
     if needs_rename:
         used: set[str] = set()
         # Preserve already-valid 1-char unique chain IDs first
-        for ch in model:
-            if len(ch.name.strip()) == 1 and ch.name not in used:
-                used.add(ch.name)
-                chain_map_to_orig[ch.name] = ch.name
-                orig_to_pdb_chain[ch.name] = ch.name
+        for name in orig_names:
+            if len(name.strip()) == 1 and name not in used:
+                used.add(name)
+                chain_map_to_orig[name] = name
+                orig_to_pdb_chain[name] = name
 
         pool_iter = (c for c in _CHAIN_POOL if c not in used)
         renamed_notes: list[str] = []
-        for ch in model:
-            orig = ch.name
+        for orig in orig_names:
             if orig in orig_to_pdb_chain:
                 continue
             try:
@@ -617,10 +649,11 @@ def _normalize_chains_for_pdb(st: gemmi.Structure) -> tuple[gemmi.Structure, dic
             except StopIteration as exc:
                 raise StructureError("Too many chains (>62) to represent in legacy PDB format") from exc
             used.add(new_id)
-            ch.name = new_id
             chain_map_to_orig[new_id] = orig
             orig_to_pdb_chain[orig] = new_id
             renamed_notes.append(f"{orig}->{new_id}")
+        for ch in all_chains:
+            ch.name = orig_to_pdb_chain[ch.name]
 
         warnings.append(
             "Multi-character chain IDs renamed for legacy PDB compatibility: "

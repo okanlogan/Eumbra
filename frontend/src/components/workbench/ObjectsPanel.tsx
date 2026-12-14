@@ -1,4 +1,5 @@
 import { Eye, EyeOff, Trash2 } from "lucide-react";
+import { deduplicateChains } from "../../lib/chainSelection";
 import { PYMOL_COLOR_GROUPS, getPymolChainColor } from "../../lib/pymolColors";
 import type {
   ColorMethod,
@@ -115,6 +116,8 @@ export default function ObjectsPanel({
 
         {objects.map((obj) => {
           const s = obj.session;
+          const uniqueChains = deduplicateChains(s.chains);
+          const uniqueChainIds = uniqueChains.map((c) => c.name);
           const isActive = s.session_id === activeSessionId;
 
           const otherEditable = objects.filter(
@@ -142,7 +145,7 @@ export default function ObjectsPanel({
             },
             {
               label: "Delete Chain...",
-              disabled: !s.editable || s.chains.length < 2,
+              disabled: !s.editable || uniqueChains.length < 2,
               onClick: () => onAction(s.session_id, "delete_chain"),
             },
             {
@@ -215,6 +218,7 @@ export default function ObjectsPanel({
             },
             { label: "By B-Factor", onClick: () => onColorAll(s.session_id, "bfactor") },
             { label: "By pLDDT", onClick: () => onColorAll(s.session_id, "plddt") },
+            { label: "By B-Factor (Thermal)", onClick: () => onColorAll(s.session_id, "bfactor_thermal") },
             { label: "Rainbow (N->C)", onClick: () => onColorAll(s.session_id, "rainbow") },
             { divider: true },
             { header: "Standard Palette" },
@@ -293,7 +297,11 @@ export default function ObjectsPanel({
               </div>
               <div className="pl-5 text-[10px] leading-tight text-[#7c6d62]">
                 {s.editable
-                  ? `${s.chains.length} ch • ${s.counts.residues} res • ${s.counts.atoms} atoms`
+                  ? `${uniqueChains.length} ch${
+                      uniqueChainIds.length > 0 && uniqueChainIds.length <= 8
+                        ? `: ${uniqueChainIds.join(", ")}`
+                        : ""
+                    } • ${s.counts.residues} res • ${s.counts.atoms} atoms`
                   : `${s.format.toUpperCase()} view-only structure`}
               </div>
             </div>

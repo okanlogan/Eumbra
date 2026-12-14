@@ -15,8 +15,6 @@ export interface ToolStatus {
 
 export interface AppConfig {
   tool_paths: Record<string, string>;
-  use_pymol_rmsd: boolean;
-  use_vmd_sasa: boolean;
   worker_count: number;
 }
 
@@ -104,19 +102,68 @@ export interface SubunitTopology {
 
 export type SequenceMode = "residues" | "chains";
 
+export type BenchmarkMetric = "tm" | "rmsd" | "lddt" | "sasa";
+
+export interface MetricStats {
+  n: number;
+  mean: number;
+  median: number;
+  std: number;
+  min: number;
+  max: number;
+}
+
+export interface BatchSummary {
+  pairs: number;
+  succeeded: number;
+  failed: number;
+  with_warnings: number;
+  complex_tm: MetricStats | null;
+  complex_rmsd: MetricStats | null;
+  complex_lddt: MetricStats | null;
+  interface_dsasa: MetricStats | null;
+  by_category: Record<
+    string,
+    { pairs: number; ok: number; complex_tm: MetricStats | null; complex_rmsd: MetricStats | null; complex_lddt: MetricStats | null }
+  >;
+}
+
 export interface BatchJob {
   job_id: string;
   source_label: string;
-  status: "queued" | "running" | "completed" | "failed";
+  status: "queued" | "running" | "completed" | "failed" | "cancelled";
   total: number;
   completed: number;
   current_item: string;
   unpaired: string[];
   ignored: string[];
   results: PairResult[];
+  summary?: BatchSummary;
+  metrics?: BenchmarkMetric[];
   error: string | null;
   created_at: number;
+  started_at?: number | null;
   finished_at: number | null;
+  elapsed_sec?: number;
+  eta_sec?: number | null;
+}
+
+export interface BatchPreviewPair {
+  pair_id: string;
+  category: string;
+  pdb_id: string;
+  native: string;
+  model: string;
+  native_path: string;
+  model_path: string;
+}
+
+export interface BatchPreview {
+  preview_id: string;
+  source_label: string;
+  pairs: BatchPreviewPair[];
+  unpaired: string[];
+  ignored: string[];
 }
 
 export interface SuperposeResponse {
@@ -149,12 +196,44 @@ export interface SuperposeResponse {
   model_session?: EditorSessionSummary;
 }
 
+export type ConvertTargetFormat =
+  | "pdb"
+  | "cif"
+  | "mmcif"
+  | "bcif"
+  | "xml"
+  | "mol2"
+  | "sdf"
+  | "mol"
+  | "pdbqt"
+  | "pqr"
+  | "gro"
+  | "xyz";
+
 export interface ConvertFileResult {
   source: string;
   output: string;
+  outputs?: string[];
   status: "ok" | "error";
   warnings: string[];
   error: string | null;
+  atoms?: number;
+  records?: number;
+  source_format?: string;
+  target_format?: string;
+}
+
+export interface ConvertBatchResponse {
+  total: number;
+  succeeded: number;
+  failed: number;
+  with_warnings?: number;
+  atoms_written?: number;
+  target_format?: string;
+  compressed?: boolean;
+  output_dir: string;
+  common_warnings?: { warning: string; count: number }[];
+  results: ConvertFileResult[];
 }
 
 /* ---------------- Phase 2: Interactive 3D Workbench & Editor ---------------- */
@@ -163,6 +242,8 @@ export interface ResidueKey {
   chain: string;
   seq: number;
   icode: string;
+  resn?: string;
+  atoms?: string[];
 }
 
 export interface EditorResidue {
@@ -202,6 +283,18 @@ export interface EditorSessionSummary {
   can_redo: boolean;
   history: string[];
   warnings: string[];
+  /** B-factor column classification (pLDDT confidence vs experimental thermal displacement). */
+  bfactor?: BfactorInfo;
+}
+
+export interface BfactorInfo {
+  kind: "plddt" | "experimental" | "none";
+  min: number | null;
+  max: number | null;
+  mean: number | null;
+  p05?: number | null;
+  p95?: number | null;
+  method: string;
 }
 
 export type RepMethod = "cartoon" | "stick" | "ball_stick" | "line" | "sphere" | "surface";
@@ -211,6 +304,7 @@ export type VisualPreset =
   | "surface"
   | "atoms_vdw"
   | "licorice"
+  | "ligand"
   | "publication";
 export type ColorMethod =
   | "chain"
@@ -218,6 +312,7 @@ export type ColorMethod =
   | "ss"
   | "ss_vmd"
   | "bfactor"
+  | "bfactor_thermal"
   | "plddt"
   | "rainbow"
   | "solid";

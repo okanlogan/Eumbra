@@ -10,7 +10,7 @@ import {
   easeOutCubic,
   interpolateView,
   projectOrientationAxes,
-  stepSpinView,
+  stepDampedSpin,
   type Quat4,
   type QuatSample,
   type View8,
@@ -35,6 +35,7 @@ import {
 } from "../../lib/pymolColors";
 import {
   extractResidueKeysFromAtoms,
+  extractSaveResidueFiltersFromAtoms,
   occludedChainsFor,
   parseSelectionExpr,
   residuesToSpec,
@@ -76,6 +77,7 @@ export interface WorkbenchViewerHandle {
   resize: () => void;
   getGpuInfo: () => GpuDiagnosticInfo | null;
   resolveSelection: (expr: string, sessionId?: string) => ResidueKey[];
+  resolveSelectionForSave: (expr: string, sessionId?: string) => ResidueKey[];
   countSelection: (expr: string, sessionId?: string) => { atoms: number; residues: number };
   firstAtomPoint: (
     expr: string,
@@ -173,7 +175,9 @@ function buildLayerColorProps(
     case "element":
       return {
         colorfunc: makePymolElementColorFunc(
-          isHetLayer ? "#f5deb3" : layer.solidColor || obj.baseColor || "#26e626"
+          isHetLayer
+            ? layer.solidColor || "#f5deb3"
+            : layer.solidColor || obj.baseColor || "#26e626"
         ),
       };
     case "ss":
@@ -184,6 +188,13 @@ function buildLayerColorProps(
       return { colorscheme: { prop: "b", gradient: "roygb", min: 0, max: 100 } };
     case "plddt":
       return { colorfunc: plddtColor };
+    case "bfactor_thermal": {
+      // Data-driven range (experimental B-factors are not 0-100): blue = rigid, red = mobile.
+      const bf = obj.session.bfactor;
+      const lo = bf?.p05 ?? bf?.min ?? 0;
+      const hi = bf?.p95 ?? bf?.max ?? 100;
+      return { colorscheme: { prop: "b", gradient: "rwb", min: hi > lo ? hi : lo + 1, max: lo } };
+    }
     case "rainbow":
       return { colorfunc: makePymolRainbowColorFunc(obj.session.chains) };
     case "solid":
@@ -518,12 +529,13 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
       }
     };
 
-    const startSpin = (axis: [number, number, number], speedRadPerSec: number) => {
+    const startSpin = (axis: [number, number, number], initialSpeedRadPerSec: number) => {
       stopSpin();
       stopRock();
       cancelCameraAnim();
-      if (!viewerRef.current) return;
+      if (!viewerRef.current || initialSpeedRadPerSec <= 0) return;
       spinActiveRef.current = true;
+      let currentSpeed = initialSpeedRadPerSec;
       let lastTs = performance.now();
       const tick = (now: number) => {
         if (!spinActiveRef.current || !viewerRef.current) {
@@ -535,8 +547,13 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         if (dt > 0) {
           try {
             const cur = readNormalizedView(viewerRef.current);
-            const next = stepSpinView(cur, axis, speedRadPerSec, dt);
-            viewerRef.current.setView(next);
+            const step = stepDampedSpin(cur, axis, currentSpeed, dt);
+            currentSpeed = step.nextSpeedRadPerSec;
+            viewerRef.current.setView(step.view);
+            if (step.stopped) {
+              stopSpin();
+              return;
+            }
           } catch {
             stopSpin();
             return;
@@ -1534,6 +1551,15 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         const spec = parseSelectionExpr(expr, { namedSelections: selections });
         const atoms = entry.glModel.selectedAtoms(spec);
         return extractResidueKeysFromAtoms(atoms);
+      },
+      resolveSelectionForSave(expr: string, sessionId?: string): ResidueKey[] {
+        const targetId = sessionId || activeSessionId;
+        const entry = glModelsRef.current.get(targetId);
+        if (!entry) return [];
+        const spec = parseSelectionExpr(expr, { namedSelections: selections });
+        const matched = entry.glModel.selectedAtoms(spec) || [];
+        const allAtoms = entry.glModel.selectedAtoms({}) || [];
+        return extractSaveResidueFiltersFromAtoms(matched, allAtoms);
       },
       countSelection(expr: string, sessionId?: string): { atoms: number; residues: number } {
         const spec = parseSelectionExpr(expr || "all", { namedSelections: selections });

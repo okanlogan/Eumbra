@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Plotly from "plotly.js-dist-min";
 import { jsPDF } from "jspdf";
 import { Download, FileImage } from "lucide-react";
@@ -11,8 +11,12 @@ interface ChartsPanelProps {
 }
 
 export default function ChartsPanel({ results }: ChartsPanelProps) {
-  const okResults = results.filter((r) => r.status === "ok");
-  const [boxMetric, setBoxMetric] = useState<"complex_tm" | "complex_rmsd">("complex_tm");
+  // Memoised so the Plotly effects only re-run when the results change (not on every render).
+  const okResults = useMemo(() => results.filter((r) => r.status === "ok"), [results]);
+  const hasTm = useMemo(() => okResults.some((r) => r.complex_tm !== null), [okResults]);
+  const [boxMetricChoice, setBoxMetric] = useState<"complex_tm" | "complex_rmsd">("complex_tm");
+  // Without TM-scores (USalign missing / not selected) show the RMSD distribution instead of an empty plot.
+  const boxMetric = hasTm ? boxMetricChoice : "complex_rmsd";
   const [exportMsg, setExportMsg] = useState("");
   const boxRef = useRef<HTMLDivElement | null>(null);
   const barRef = useRef<HTMLDivElement | null>(null);
@@ -68,7 +72,8 @@ export default function ChartsPanel({ results }: ChartsPanelProps) {
     if (!barRef.current || okResults.length === 0) return;
     const categories = Array.from(new Set(okResults.map((r) => r.category)));
 
-    const mean = (arr: number[]) => (arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0);
+    // null (no bar) instead of 0 when a category has no TM-scores, so missing data never reads as TM = 0.
+    const mean = (arr: number[]) => (arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : null);
 
     const perChainMeans = categories.map((cat) =>
       mean(
@@ -260,6 +265,8 @@ export default function ChartsPanel({ results }: ChartsPanelProps) {
             <button
               type="button"
               onClick={() => setBoxMetric("complex_tm")}
+              disabled={!hasTm}
+              title={hasTm ? undefined : "No TM-scores in this run (USalign unavailable or TM-score not selected)"}
               className={`rounded px-2.5 py-1 font-medium ${
                 boxMetric === "complex_tm" ? "bg-[#8c5a32] text-[#f2eae4]" : "text-[#b0a195]"
               }`}

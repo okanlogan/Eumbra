@@ -13,8 +13,6 @@ router = APIRouter(prefix="/tools", tags=["tools"])
 
 class ToolsConfigUpdate(BaseModel):
     tool_paths: dict[str, str] | None = None
-    use_pymol_rmsd: bool | None = None
-    use_vmd_sasa: bool | None = None
     worker_count: int | None = None
 
 
@@ -31,8 +29,6 @@ def get_tools():
 def save_tools_config(payload: ToolsConfigUpdate):
     cfg = update_config(
         tool_paths=payload.tool_paths,
-        use_pymol_rmsd=payload.use_pymol_rmsd,
-        use_vmd_sasa=payload.use_vmd_sasa,
         worker_count=payload.worker_count,
     )
     return {

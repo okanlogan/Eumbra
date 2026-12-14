@@ -1,27 +1,23 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronDown, PanelBottom, PictureInPicture2, Terminal, Trash2 } from "lucide-react";
+import {
+  ChevronDown,
+  ExternalLink,
+  PanelBottom,
+  Terminal,
+  Trash2,
+} from "lucide-react";
 import { completeConsoleInput } from "../../lib/autocomplete";
 import { splitConsoleScriptLines } from "../../lib/commands";
-import {
-  computeDefaultFloatingRect,
-  exceedsDragThreshold,
-  moveFloatingRect,
-  rectsEqual,
-  resizeFloatingRect,
-  type FloatingConsoleRect,
-  type FloatingResizeDir,
-} from "../../lib/consoleDock";
+import type { ConsoleEntry } from "../../lib/consoleSync";
 
-export interface ConsoleEntry {
-  id: number;
-  kind: "cmd" | "info" | "ok" | "warn" | "err";
-  text: string;
-}
+export type { ConsoleEntry };
 
 interface CommandConsoleProps {
   height?: number | string;
-  detached?: boolean;
-  floatingRect?: FloatingConsoleRect;
+  /** True when rendered standalone inside the native / browser `/?popout=console` window. */
+  popout?: boolean;
+  onTop?: boolean;
+  onToggleOnTop?: () => void;
   logs: ConsoleEntry[];
   objectNames: string[];
   selectionNames: string[];
@@ -31,25 +27,16 @@ interface CommandConsoleProps {
   onHint: (text: string) => void;
   onExecute: (cmdLine: string) => void | Promise<void>;
   onClear: () => void;
-  onCollapse: () => void;
+  onCollapse?: () => void;
   onDetach?: () => void;
   onDock?: () => void;
-  onFloatingRectChange?: (rect: FloatingConsoleRect) => void;
-  onInteractiveDragChange?: (active: boolean) => void;
 }
-
-const RESIZE_CURSORS: Record<FloatingResizeDir, string> = {
-  e: "ew-resize",
-  w: "ew-resize",
-  s: "ns-resize",
-  se: "nwse-resize",
-  sw: "nesw-resize",
-};
 
 export default function CommandConsole({
   height = 150,
-  detached = false,
-  floatingRect,
+  popout = false,
+  onTop = false,
+  onToggleOnTop,
   logs,
   objectNames,
   selectionNames,
@@ -62,14 +49,11 @@ export default function CommandConsole({
   onCollapse,
   onDetach,
   onDock,
-  onFloatingRectChange,
-  onInteractiveDragChange,
 }: CommandConsoleProps) {
   const [input, setInput] = useState("");
   const [localHistory, setLocalHistory] = useState<string[]>([]);
   const cmdHistory = commandHistory ?? localHistory;
   const [histIdx, setHistIdx] = useState(-1);
-  const rootRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const execQueueRef = useRef<Promise<void>>(Promise.resolve());
@@ -78,23 +62,23 @@ export default function CommandConsole({
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [logs, detached]);
+  }, [logs]);
 
-  const resolvedRect: FloatingConsoleRect =
-    floatingRect ??
-    computeDefaultFloatingRect(
-      typeof window !== "undefined" ? window.innerWidth : 1280,
-      typeof window !== "undefined" ? window.innerHeight : 800
-    );
+  useEffect(() => {
+    if (popout) {
+      requestAnimationFrame(() => inputRef.current?.focus());
+    }
+  }, [popout]);
 
-  const pushHistory = (entries: string[]) => {
-    if (entries.length === 0) return;
+  const pushHistory = (entries: string[]): string[] => {
+    if (entries.length === 0) return cmdHistory;
     const nextHist = [...[...entries].reverse(), ...cmdHistory].slice(0, 50);
     if (onCommandHistoryChange) {
       onCommandHistoryChange(nextHist);
     } else {
       setLocalHistory(nextHist);
     }
+    return nextHist;
   };
 
   const enqueueCommands = (cmds: string[]) => {
@@ -168,220 +152,106 @@ export default function CommandConsole({
     }
   };
 
-  // Cancels a floating drag that is still in progress (dock, detach toggle or unmount).
-  const dragCleanupRef = useRef<(() => void) | null>(null);
-  const onInteractiveDragChangeRef = useRef(onInteractiveDragChange);
-  onInteractiveDragChangeRef.current = onInteractiveDragChange;
-  const onFloatingRectChangeRef = useRef(onFloatingRectChange);
-  onFloatingRectChangeRef.current = onFloatingRectChange;
-
-  useEffect(() => () => dragCleanupRef.current?.(), [detached]);
-
-  const beginFloatingDrag = (
-    e: React.PointerEvent<HTMLDivElement>,
-    cursor: string,
-    compute: (origin: FloatingConsoleRect, dx: number, dy: number) => FloatingConsoleRect
-  ) => {
-    dragCleanupRef.current?.();
-    const origin = { ...resolvedRect };
-    const startX = e.clientX;
-    const startY = e.clientY;
-    let latest = origin;
-    let rafId: number | null = null;
-    let started = false;
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // ignore if capture unsupported
-    }
-
-    let appliedWidth = origin.width;
-    let appliedHeight = origin.height;
-    const applyRectDom = (r: FloatingConsoleRect) => {
-      const node = rootRef.current;
-      if (!node) return;
-      node.style.transform = `translate3d(${r.x}px, ${r.y}px, 0)`;
-      if (r.width !== appliedWidth) {
-        node.style.width = `${r.width}px`;
-        appliedWidth = r.width;
-      }
-      if (r.height !== appliedHeight) {
-        node.style.height = `${r.height}px`;
-        appliedHeight = r.height;
-      }
-    };
-
-    const onMove = (ev: PointerEvent) => {
-      const dx = ev.clientX - startX;
-      const dy = ev.clientY - startY;
-      if (!started) {
-        // A plain click (or double-click to dock) must not re-render the page or persist anything.
-        if (!exceedsDragThreshold(dx, dy)) return;
-        started = true;
-        document.body.style.userSelect = "none";
-        document.body.style.cursor = cursor;
-        onInteractiveDragChangeRef.current?.(true);
-      }
-      latest = compute(origin, dx, dy);
-      if (rafId !== null) return;
-      rafId = requestAnimationFrame(() => {
-        rafId = null;
-        applyRectDom(latest);
-      });
-    };
-
-    // Escape aborts an active move/resize and snaps back to the starting rect.
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key !== "Escape") return;
-      if (started) {
-        ev.preventDefault();
-        ev.stopPropagation();
-      }
-      finish(false);
-    };
-
-    const finish = (commit: boolean) => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onEnd);
-      window.removeEventListener("pointercancel", onEnd);
-      window.removeEventListener("keydown", onKeyDown, true);
-      dragCleanupRef.current = null;
-      if (rafId !== null) cancelAnimationFrame(rafId);
-      rafId = null;
-      if (!started) return;
-      document.body.style.userSelect = "";
-      document.body.style.cursor = "";
-      onInteractiveDragChangeRef.current?.(false);
-      if (commit && !rectsEqual(latest, origin)) {
-        applyRectDom(latest);
-        onFloatingRectChangeRef.current?.(latest);
-      } else if (!commit) {
-        applyRectDom(origin);
-      }
-    };
-    const onEnd = () => finish(true);
-
-    dragCleanupRef.current = () => finish(false);
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onEnd);
-    window.addEventListener("pointercancel", onEnd);
-    window.addEventListener("keydown", onKeyDown, true);
-  };
-
-  const startFloatingMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!detached || e.button !== 0) return;
-    const target = e.target as HTMLElement | null;
-    if (target?.closest("button")) return;
-    e.preventDefault();
-    beginFloatingDrag(e, "move", (origin, dx, dy) =>
-      moveFloatingRect(origin, dx, dy, window.innerWidth, window.innerHeight)
-    );
-  };
-
-  const startFloatingResize = (e: React.PointerEvent<HTMLDivElement>, dir: FloatingResizeDir) => {
-    if (!detached || e.button !== 0) return;
-    e.preventDefault();
-    e.stopPropagation();
-    beginFloatingDrag(e, RESIZE_CURSORS[dir], (origin, dx, dy) =>
-      resizeFloatingRect(origin, dir, dx, dy, window.innerWidth, window.innerHeight)
-    );
-  };
-
-  const outerClass = detached
-    ? "fixed z-40 flex flex-col overflow-hidden rounded-lg border border-[#c68b59]/55 bg-[#120e0c]/98 font-mono text-[11px] shadow-2xl"
+  const outerClass = popout
+    ? "eumbra-console-surface flex h-screen w-screen flex-col overflow-hidden font-mono text-[11px] text-[#f2eae4]"
     : "flex shrink-0 flex-col border-t border-[#362b24] bg-[#120e0c] font-mono text-[11px]";
 
-  const outerStyle: React.CSSProperties = detached
-    ? {
-        left: 0,
-        top: 0,
-        transform: `translate3d(${resolvedRect.x}px, ${resolvedRect.y}px, 0)`,
-        willChange: "transform",
-        contain: "layout style paint",
-        width: resolvedRect.width,
-        height: resolvedRect.height,
-      }
-    : { height };
+  const outerStyle: React.CSSProperties | undefined = popout ? undefined : { height };
 
   return (
     <div
-      ref={rootRef}
       data-testid="console"
-      data-detached={detached ? "true" : "false"}
+      data-popout={popout ? "true" : "false"}
       style={outerStyle}
       className={outerClass}
     >
       <div
-        onPointerDown={startFloatingMove}
-        onDoubleClick={(e) => {
-          if (!detached) return;
-          const target = e.target as HTMLElement | null;
-          if (target?.closest("button")) return;
-          onDock?.();
-        }}
-        title={detached ? "Drag to move • Double-click header to dock back" : undefined}
-        className={`flex items-center justify-between border-b border-[#362b24] bg-[#161210] px-2.5 py-1 text-[10px] text-[#b0a195] ${
-          detached ? "cursor-move select-none" : ""
+        className={`flex items-center justify-between border-b px-2.5 py-1 text-[10px] text-[#b0a195] select-none ${
+          popout ? "eumbra-console-header" : "border-[#362b24] bg-[#161210]"
         }`}
       >
         <span className="flex items-center gap-1.5 font-semibold uppercase tracking-wider">
           <Terminal className="h-3 w-3 text-[#c68b59]" />
-          Command Console
-          {detached && (
+          {popout ? "Eumbra — Command Console" : "Command Console"}
+          {popout && (
             <span className="rounded bg-[#2b231e] px-1.5 py-0.5 text-[9px] font-medium text-[#d9a06c]">
-              Floating
+              Pop-Out
             </span>
           )}
         </span>
+
         <div className="flex items-center gap-2">
-          <button type="button" onClick={onClear} className="hover:text-[#f2eae4]" title="Clear log">
+          <button
+            type="button"
+            data-testid="console-clear-btn"
+            onClick={onClear}
+            className="flex items-center gap-1 hover:text-[#f2eae4]"
+            title="Clear console log"
+          >
             <Trash2 className="h-3 w-3" />
+            {popout && <span>Clear</span>}
           </button>
-          {!detached && onDetach && (
+
+          {popout && onToggleOnTop && (
+            <button
+              type="button"
+              data-testid="console-pin-on-top-btn"
+              aria-pressed={onTop}
+              onClick={onToggleOnTop}
+              title="Always on Top"
+              aria-label="Always on Top"
+              className={`flex h-5 w-6 items-center justify-center rounded border text-[11px] leading-none transition-colors ${
+                onTop
+                  ? "border-[#c68b59] bg-[#8c5a32]/45 opacity-100"
+                  : "border-transparent bg-transparent opacity-50 grayscale hover:border-[#c68b59]/60 hover:opacity-90 hover:grayscale-0"
+              }`}
+            >
+              <span aria-hidden="true">📌</span>
+            </button>
+          )}
+
+          {!popout && onDetach && (
             <button
               type="button"
               data-testid="console-detach-btn"
-              onClick={() => {
-                onDetach();
-                requestAnimationFrame(() => inputRef.current?.focus());
-              }}
-              className="hover:text-[#f2eae4]"
-              title="Detach console into floating window"
+              onClick={onDetach}
+              className="flex items-center gap-1 hover:text-[#f2eae4]"
+              title="Pop out console into a separate OS window"
             >
-              <PictureInPicture2 className="h-3.5 w-3.5" />
+              <ExternalLink className="h-3.5 w-3.5" />
             </button>
           )}
-          {detached && onDock && (
+
+          {popout && onDock && (
             <button
               type="button"
               data-testid="console-dock-btn"
-              onClick={() => {
-                onDock();
-                requestAnimationFrame(() => inputRef.current?.focus());
-              }}
-              className="hover:text-[#f2eae4]"
-              title="Dock console back to bottom (or double-click header)"
+              onClick={onDock}
+              className="flex items-center gap-1 rounded border border-[#362b24] bg-[#201a16] px-1.5 py-0.5 text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+              title="Dock console back into the main Eumbra window"
             >
-              <PanelBottom className="h-3.5 w-3.5" />
+              <PanelBottom className="h-3 w-3 text-[#d9a06c]" />
+              <span>Dock</span>
             </button>
           )}
-          <button
-            type="button"
-            onClick={onCollapse}
-            className="hover:text-[#f2eae4]"
-            title="Collapse console"
-          >
-            <ChevronDown className="h-3.5 w-3.5" />
-          </button>
+
+          {!popout && onCollapse && (
+            <button
+              type="button"
+              onClick={onCollapse}
+              className="hover:text-[#f2eae4]"
+              title="Collapse console"
+            >
+              <ChevronDown className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
       </div>
 
       <div
         ref={scrollRef}
         style={{ contain: "layout paint" }}
-        // When floating, the right/left 6px strips are resize handles: inset the scroller so its
-        // scrollbar stays fully grabbable instead of sitting under the east handle.
-        className={`flex-1 overflow-y-auto px-2.5 py-1 space-y-0.5 ${detached ? "mx-1.5" : ""}`}
+        className="flex-1 overflow-y-auto px-2.5 py-1 space-y-0.5"
       >
         {logs.map((entry) => {
           const cls =
@@ -402,7 +272,12 @@ export default function CommandConsole({
         })}
       </div>
 
-      <form onSubmit={handleSubmit} className="flex items-center border-t border-[#362b24] bg-[#0e0b0a] px-2.5">
+      <form
+        onSubmit={handleSubmit}
+        className={`flex items-center border-t px-2.5 ${
+          popout ? "eumbra-console-input" : "border-[#362b24] bg-[#0e0b0a]"
+        }`}
+      >
         <span className="mr-2 font-bold text-[#c68b59] select-none">Eumbra &gt;</span>
         <input
           ref={inputRef}
@@ -413,44 +288,10 @@ export default function CommandConsole({
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
-          placeholder="fetch 4L0P | preset secstruct | rms_chains | multi-line paste | Tab to autocomplete"
-          className="flex-1 bg-transparent py-1 text-[11px] text-[#f2eae4] placeholder:text-[#7c6d62] focus:outline-none"
+          placeholder="fetch 6PYU | select ligand | save lig.pdb, sele | preset ligand | pwd | Tab to autocomplete"
+          className="flex-1 bg-transparent py-1.5 text-[11px] text-[#f2eae4] placeholder:text-[#7c6d62] focus:outline-none"
         />
       </form>
-
-      {detached && (
-        <>
-          <div
-            onPointerDown={(e) => startFloatingResize(e, "w")}
-            className="absolute inset-y-6 left-0 w-1.5 cursor-ew-resize"
-            title="Resize left edge"
-          />
-          <div
-            onPointerDown={(e) => startFloatingResize(e, "e")}
-            className="absolute inset-y-6 right-0 w-1.5 cursor-ew-resize"
-            title="Resize right edge"
-          />
-          <div
-            onPointerDown={(e) => startFloatingResize(e, "s")}
-            className="absolute inset-x-3 bottom-0 h-1.5 cursor-ns-resize"
-            title="Resize bottom edge"
-          />
-          <div
-            onPointerDown={(e) => startFloatingResize(e, "sw")}
-            className="absolute bottom-0 left-0 h-3 w-3 cursor-nesw-resize"
-            title="Resize corner"
-          />
-          <div
-            onPointerDown={(e) => startFloatingResize(e, "se")}
-            className="absolute bottom-0 right-0 flex h-3.5 w-3.5 cursor-nwse-resize items-end justify-end p-0.5 text-[#7c6d62] hover:text-[#c68b59]"
-            title="Drag to resize"
-          >
-            <svg viewBox="0 0 10 10" className="h-2.5 w-2.5" aria-hidden="true">
-              <path d="M9 1L1 9M9 5L5 9" stroke="currentColor" strokeWidth="1.25" />
-            </svg>
-          </div>
-        </>
-      )}
     </div>
   );
 }

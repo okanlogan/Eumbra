@@ -72,9 +72,34 @@ const NATIVE_WORKBENCH_GLOBS = [
   .map((ext) => `*${ext}`)
   .join(";");
 
+/** Inputs accepted by the universal Batch Format Converter (each also as `.gz`). */
+export const CONVERTER_INPUT_EXTENSIONS = [
+  ...RCSB_ANALYSIS_BASE_EXTENSIONS,
+  ".mol2",
+  ".sdf",
+  ".mol",
+  ".pdbqt",
+  ".pqr",
+  ".gro",
+  ".xyz",
+] as const;
+
+const NATIVE_CONVERTER_GLOBS = [
+  ...CONVERTER_INPUT_EXTENSIONS,
+  ...CONVERTER_INPUT_EXTENSIONS.map((ext) => `${ext}.gz`),
+  ".gz",
+]
+  .map((ext) => `*${ext}`)
+  .join(";");
+
 /** Filter strings compatible with pywebview `parse_file_type` across WinForms / Cocoa / GTK / Qt. */
 export const NATIVE_ANALYSIS_FILTERS = [
   `Structure Files (${NATIVE_ANALYSIS_GLOBS})`,
+  "All Files (*.*)",
+];
+
+export const NATIVE_CONVERTER_FILTERS = [
+  `Structure, Ligand & MD Files (${NATIVE_CONVERTER_GLOBS})`,
   "All Files (*.*)",
 ];
 

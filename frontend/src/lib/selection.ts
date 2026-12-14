@@ -237,15 +237,17 @@ export function parseSelectionExpr(
 
     const low = tok.toLowerCase();
 
+const WATER_RESNS = ["HOH", "WAT", "DOD", "H2O", "SOL", "TIP", "TIP3", "SPC"];
+
     if (low === "all" || tok === "*") return {};
     if (low === "protein" || low === "polymer") {
       return { hetflag: false };
     }
     if (low === "water" || low === "waters" || low === "solvent") {
-      return { resn: ["HOH", "WAT", "DOD"] };
+      return { resn: WATER_RESNS };
     }
     if (low === "hetatm" || low === "organic" || low === "ligand" || low === "ligands") {
-      return { hetflag: true, not: { resn: ["HOH", "WAT", "DOD", "MSE"] } };
+      return { hetflag: true, not: { resn: [...WATER_RESNS, "MSE"] } };
     }
     if (low === "hydrogen" || low === "hydrogens" || low === "h.") {
       return { elem: "H" };
@@ -318,7 +320,7 @@ export function parseSelectionExpr(
     }
 
     throw new SelectionParseError(
-      `Unknown selection term '${tok}'. Valid selectors: all, protein, hetatm, water, backbone, sidechain, chain <ID>, resi <range>, resn <name>, name <atom>, elem <sym>, within <d> of <sel>.`
+      `Unknown selection term '${tok}'. Valid selectors: all, protein, ligand, organic, hetatm, water, backbone, sidechain, chain <ID>, resi <range>, resn <name>, name <atom>, elem <sym>, within <d> of <sel>.`
     );
   };
 
@@ -488,11 +490,78 @@ export function extractResidueKeysFromAtoms(atoms: any[]): ResidueKey[] {
     const chain = String(a.chain ?? "");
     const seq = Number(a.resi);
     if (!Number.isFinite(seq)) continue;
-    const key = `${chain}:${seq}`;
+    const icode = String(a.icode ?? "").trim();
+    const key = `${chain}:${seq}:${icode}`;
     if (!seen.has(key)) {
       seen.add(key);
-      out.push({ chain, seq, icode: "" });
+      out.push({ chain, seq, icode });
     }
+  }
+  return out;
+}
+
+/**
+ * Build residue/atom export filters from 3Dmol matched atoms vs. all atoms of the model.
+ * Full-residue matches omit `atoms`; partial-residue matches (e.g. `backbone`, `name CA`) carry `atoms`.
+ */
+export function extractSaveResidueFiltersFromAtoms(
+  matchedAtoms: any[],
+  allModelAtoms?: any[]
+): ResidueKey[] {
+  const totalByRes = new Map<string, Set<string>>();
+  if (allModelAtoms) {
+    for (const a of allModelAtoms) {
+      const chain = String(a?.chain ?? "");
+      const seq = Number(a?.resi);
+      if (!Number.isFinite(seq)) continue;
+      const icode = String(a?.icode ?? "").trim();
+      const resn = String(a?.resn ?? "").trim().toUpperCase();
+      const atomName = String(a?.atom ?? "").trim().toUpperCase();
+      if (!atomName) continue;
+      const key = `${chain}:${seq}:${icode}:${resn}`;
+      let set = totalByRes.get(key);
+      if (!set) {
+        set = new Set<string>();
+        totalByRes.set(key, set);
+      }
+      set.add(atomName);
+    }
+  }
+
+  const matchedByRes = new Map<
+    string,
+    { chain: string; seq: number; icode: string; resn: string; atoms: Set<string> }
+  >();
+  for (const a of matchedAtoms) {
+    const chain = String(a?.chain ?? "");
+    const seq = Number(a?.resi);
+    if (!Number.isFinite(seq)) continue;
+    const icode = String(a?.icode ?? "").trim();
+    const resn = String(a?.resn ?? "").trim().toUpperCase();
+    const atomName = String(a?.atom ?? "").trim().toUpperCase();
+    const key = `${chain}:${seq}:${icode}:${resn}`;
+    let entry = matchedByRes.get(key);
+    if (!entry) {
+      entry = { chain, seq, icode, resn, atoms: new Set<string>() };
+      matchedByRes.set(key, entry);
+    }
+    if (atomName) entry.atoms.add(atomName);
+  }
+
+  const out: ResidueKey[] = [];
+  for (const [key, entry] of matchedByRes.entries()) {
+    const fullSet = totalByRes.get(key);
+    const isPartial =
+      fullSet !== undefined &&
+      entry.atoms.size > 0 &&
+      entry.atoms.size < fullSet.size;
+    out.push({
+      chain: entry.chain,
+      seq: entry.seq,
+      icode: entry.icode,
+      ...(entry.resn ? { resn: entry.resn } : {}),
+      ...(isPartial ? { atoms: Array.from(entry.atoms) } : {}),
+    });
   }
   return out;
 }

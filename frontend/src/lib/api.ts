@@ -1,8 +1,11 @@
 import type {
   AppConfig,
   BatchJob,
+  BatchPreview,
+  BenchmarkMetric,
   ContactMapResponse,
-  ConvertFileResult,
+  ConvertBatchResponse,
+  ConvertTargetFormat,
   EditorSessionBrief,
   EditorSessionSummary,
   EumbraSessionPayload,
@@ -42,6 +45,10 @@ export async function fetchHealth(): Promise<{
   return requestJson("/api/health");
 }
 
+export async function fetchCwd(): Promise<{ cwd: string }> {
+  return requestJson("/api/cwd");
+}
+
 export async function fetchTools(): Promise<{ tools: ToolStatus[]; config: AppConfig }> {
   return requestJson("/api/tools");
 }
@@ -76,17 +83,34 @@ export async function uploadFiles(
   return requestJson("/api/upload", { method: "POST", body: fd });
 }
 
-export async function startBatch(payload: {
+export interface BatchSourcePayload {
   source_type: "sample" | "archive" | "zip" | "folder" | "files" | "upload";
   path?: string;
   paths?: string[];
   upload_id?: string;
-}): Promise<{ job_id: string; status: string; total: number; unpaired: string[]; ignored: string[] }> {
+}
+
+export async function startBatch(
+  payload: Partial<BatchSourcePayload> & { preview_id?: string; metrics?: BenchmarkMetric[] }
+): Promise<{ job_id: string; status: string; total: number; unpaired: string[]; ignored: string[] }> {
   return requestJson("/api/batch", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
+}
+
+/** Match Native/Model pairs without running the analysis (benchmark step 1). */
+export async function previewBatch(payload: BatchSourcePayload): Promise<BatchPreview> {
+  return requestJson("/api/batch/preview", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function cancelJob(jobId: string): Promise<{ job_id: string; status: string; cancel_requested: boolean }> {
+  return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" });
 }
 
 export async function fetchJob(jobId: string): Promise<BatchJob> {
@@ -186,16 +210,11 @@ export async function fetchRemoteStructure(
 
 export async function convertFiles(payload: {
   paths: string[];
-  target_format: "pdb" | "cif";
+  target_format: ConvertTargetFormat;
   decompress_only: boolean;
+  compress_output?: boolean;
   output_dir: string;
-}): Promise<{
-  total: number;
-  succeeded: number;
-  failed: number;
-  output_dir: string;
-  results: ConvertFileResult[];
-}> {
+}): Promise<ConvertBatchResponse> {
   return requestJson("/api/convert", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -465,13 +484,36 @@ export async function editorRedo(sid: string): Promise<EditorSessionSummary> {
 export async function editorSave(
   sid: string,
   path: string,
-  format?: "pdb" | "cif"
+  format?: "pdb" | "cif",
+  residues?: ResidueKey[]
 ): Promise<{ status: string; path: string; format: string; warnings: string[] }> {
   return requestJson(`/api/editor/${encodeURIComponent(sid)}/save`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ path, format }),
+    body: JSON.stringify({ path, format, ...(residues !== undefined ? { residues } : {}) }),
   });
+}
+
+export async function editorExportSelectionBlob(
+  sid: string,
+  payload: { filename?: string; format?: "pdb" | "cif"; residues?: ResidueKey[] }
+): Promise<Blob> {
+  const resp = await fetch(`/api/editor/${encodeURIComponent(sid)}/export`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) {
+    let detail = `Export failed: HTTP ${resp.status}`;
+    try {
+      const err = await resp.json();
+      if (err?.detail) detail = String(err.detail);
+    } catch {
+      // ignore json parse error
+    }
+    throw new Error(detail);
+  }
+  return await resp.blob();
 }
 
 export async function editorDownloadBlob(sid: string, format?: "pdb" | "cif"): Promise<Blob> {

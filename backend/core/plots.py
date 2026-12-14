@@ -604,7 +604,7 @@ def compute_contact_map(
     work.setup_entities()
     model = work[0]
 
-    avail_chains = [ch.name for ch in model]
+    avail_chains = list(dict.fromkeys(ch.name for ch in model))
 
     def _collect_chain_res(ch_filter: str) -> tuple[list[dict[str, Any]], np.ndarray]:
         meta: list[dict[str, Any]] = []
@@ -936,7 +936,8 @@ def _compute_residue_profiles_uncached(
         ]
         if not res_iter:
             continue
-        chains.append(ch.name)
+        if ch.name not in chains:
+            chains.append(ch.name)
         start_idx = len(residues_out) + 1
         for res in res_iter:
             ic = _res_icode(res)

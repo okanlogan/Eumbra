@@ -1,6 +1,7 @@
 import { HashRouter, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import Layout from "./components/Layout";
 import BatchAnalysisPage from "./pages/BatchAnalysisPage";
+import ConsolePopoutPage from "./pages/ConsolePopoutPage";
 import ConverterPage from "./pages/ConverterPage";
 import PlaceholderPage from "./pages/PlaceholderPage";
 import PlotsWindowPage from "./pages/PlotsWindowPage";
@@ -12,10 +13,19 @@ function ViewerRedirect() {
 }
 
 export default function App() {
+  const isConsolePopout =
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("popout") === "console";
+
+  if (isConsolePopout) {
+    return <ConsolePopoutPage />;
+  }
+
   return (
     <HashRouter>
       <Routes>
         <Route path="plots" element={<PlotsWindowPage />} />
+        <Route path="console" element={<ConsolePopoutPage />} />
         <Route element={<Layout />}>
           <Route index element={null} />
           <Route path="batch" element={<BatchAnalysisPage />} />

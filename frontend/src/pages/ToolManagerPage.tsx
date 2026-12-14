@@ -19,7 +19,7 @@ import type { AppConfig, ToolStatus } from "../types/api";
 
 export default function ToolManagerPage() {
   const [tools, setTools] = useState<ToolStatus[]>([]);
-  const [config, setConfig] = useState<AppConfig | null>(null);
+  const [, setConfig] = useState<AppConfig | null>(null);
   const [loading, setLoading] = useState(true);
   const [installingId, setInstallingId] = useState<string | null>(null);
   const [message, setMessage] = useState("");
@@ -68,16 +68,6 @@ export default function ToolManagerPage() {
     }
   };
 
-  const handleToggle = async (field: "use_pymol_rmsd" | "use_vmd_sasa", val: boolean) => {
-    try {
-      const res = await saveToolsConfig({ [field]: val });
-      setTools(res.tools);
-      setConfig(res.config);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Failed to save toggle");
-    }
-  };
-
   const handleRedetect = async () => {
     setMessage("");
     const res = await redetectTools();
@@ -101,9 +91,6 @@ export default function ToolManagerPage() {
     }
   };
 
-  const pymolFound = Boolean(tools.find((t) => t.id === "pymol")?.found);
-  const vmdFound = Boolean(tools.find((t) => t.id === "vmd")?.found);
-
   return (
     <div className="mx-auto max-w-6xl space-y-6 p-6">
       <header className="flex flex-wrap items-center justify-between gap-4">
@@ -126,47 +113,32 @@ export default function ToolManagerPage() {
         </button>
       </header>
 
-      {/* Engine Settings Toggles */}
-      {config && (
-        <section className="rounded-xl border border-[#362b24] bg-[#161210] p-4">
-          <h2 className="mb-3 text-xs font-semibold uppercase tracking-wider text-[#b0a195]">
-            Optional Local Engine Overrides
-          </h2>
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 text-xs">
-            <label className="flex items-center justify-between rounded-lg border border-[#362b24] bg-[#201a16] px-4 py-3">
-              <div>
-                <div className="font-semibold text-[#f2eae4]">Use local PyMOL for RMSD (pymol -ckq)</div>
-                <div className="text-[#b0a195]">
-                  {pymolFound ? "PyMOL detected and ready" : "Disabled — PyMOL not detected (Biopython active)"}
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                disabled={!pymolFound}
-                checked={config.use_pymol_rmsd}
-                onChange={(e) => handleToggle("use_pymol_rmsd", e.target.checked)}
-                className="h-4 w-4 accent-[#c68b59] disabled:opacity-40"
-              />
-            </label>
-
-            <label className="flex items-center justify-between rounded-lg border border-[#362b24] bg-[#201a16] px-4 py-3">
-              <div>
-                <div className="font-semibold text-[#f2eae4]">Use local VMD for SASA (vmd -dispdev text)</div>
-                <div className="text-[#b0a195]">
-                  {vmdFound ? "VMD detected and ready" : "Disabled — VMD not detected (Biopython ShrakeRupley active)"}
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                disabled={!vmdFound}
-                checked={config.use_vmd_sasa}
-                onChange={(e) => handleToggle("use_vmd_sasa", e.target.checked)}
-                className="h-4 w-4 accent-[#c68b59] disabled:opacity-40"
-              />
-            </label>
+      {/* Built-in calculation engines (no external binaries required) */}
+      <section
+        data-testid="builtin-engines"
+        className="rounded-xl border border-[#362b24] bg-[#161210] p-4"
+      >
+        <h2 className="mb-3 text-xs font-semibold uppercase tracking-wider text-[#b0a195]">
+          Built-in Calculation Engines
+        </h2>
+        <div className="grid grid-cols-1 gap-4 text-xs md:grid-cols-2">
+          <div className="rounded-lg border border-[#362b24] bg-[#201a16] px-4 py-3">
+            <div className="font-semibold text-[#f2eae4]">RMSD — Eumbra float64 Kabsch</div>
+            <div className="text-[#b0a195]">
+              Sequence-aligned Cα superposition in double precision. Always active; no PyMOL needed.
+            </div>
           </div>
-        </section>
-      )}
+          <div className="rounded-lg border border-[#362b24] bg-[#201a16] px-4 py-3">
+            <div className="font-semibold text-[#f2eae4]">SASA — built-in Shrake-Rupley</div>
+            <div className="text-[#b0a195]">
+              Per-chain, complex and interface (half-BSA) SASA. Always active; no VMD needed.
+            </div>
+          </div>
+        </div>
+        <p className="mt-3 text-[11px] text-[#8a7b70]">
+          PyMOL and VMD below are optional and only used to run your own scripts (pymol_run, source / vmd_run).
+        </p>
+      </section>
 
       {message && (
         <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-200">
