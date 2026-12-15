@@ -7,6 +7,7 @@ import gzip
 import io
 import json
 from pathlib import Path
+import shutil
 import tarfile
 import time
 import zipfile
@@ -19,7 +20,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.app import create_app
-from backend.config import load_config, update_config
+from backend.config import get_bin_dir, load_config
 from backend.core.analyzer import analyze_structure_pair
 from backend.core.archives import safe_extract_archive
 from backend.core.editor import EditorSessionStore
@@ -537,8 +538,8 @@ def test_concurrent_api_stress_sessions_batch_convert_export(tmp_path: Path, mon
     """Fire simultaneous batch jobs, editor opens, C-alpha deviation, PAE parses, conversions, and exports."""
     usalign_exe, _ = USALIGN_ENGINE.find_executable(load_config())
     monkeypatch.setenv("EUMBRA_DATA_DIR", str(tmp_path / "data"))
-    if usalign_exe is not None:
-        update_config(tool_paths={"usalign": str(usalign_exe)})
+    if usalign_exe is not None and USALIGN_ENGINE.find_executable()[0] is None:
+        shutil.copy2(usalign_exe, get_bin_dir() / usalign_exe.name)
     app = create_app()
     client = TestClient(app)
 

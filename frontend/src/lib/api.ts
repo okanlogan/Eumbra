@@ -41,6 +41,7 @@ export async function fetchHealth(): Promise<{
   app: string;
   version: string;
   sample_available?: boolean;
+  usalign_available?: boolean;
 }> {
   return requestJson("/api/health");
 }

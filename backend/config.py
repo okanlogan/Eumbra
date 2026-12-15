@@ -14,7 +14,6 @@ from typing import Any
 APP_VERSION = "0.3.6"
 
 TOOL_IDS = (
-    "usalign",
     "pymol",
     "vmd",
     "blast",

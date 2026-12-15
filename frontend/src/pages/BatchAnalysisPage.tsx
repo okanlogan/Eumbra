@@ -30,7 +30,6 @@ import {
   fetchCorrectedModel,
   fetchHealth,
   fetchJob,
-  fetchTools,
   previewBatch,
   startBatch,
   uploadFiles,
@@ -63,7 +62,7 @@ type SortKey =
 type StatusFilter = "all" | "ok" | "errors" | "warnings";
 
 const METRIC_OPTIONS: { id: BenchmarkMetric; label: string; hint: string; locked?: boolean }[] = [
-  { id: "tm", label: "TM-score", hint: "USalign complex + per-chain TM (needs the USalign binary)" },
+  { id: "tm", label: "TM-score", hint: "Built-in USalign complex + per-chain TM-score" },
   { id: "rmsd", label: "Kabsch RMSD", hint: "Float64 Cα RMSD; always computed (defines the chain mapping)", locked: true },
   { id: "lddt", label: "Cα-lDDT", hint: "Superposition-free local distance difference test" },
   { id: "sasa", label: "Interface ΔSASA", hint: "Shrake-Rupley complex, per-chain and buried interface area" },
@@ -263,12 +262,10 @@ export default function BatchAnalysisPage() {
   useEffect(() => {
     let active = true;
     fetchHealth()
-      .then((h) => active && setSampleAvailable(Boolean(h.sample_available)))
-      .catch(() => {});
-    fetchTools()
-      .then((t) => {
+      .then((h) => {
         if (!active) return;
-        const found = Boolean(t.tools.find((x) => x.id === "usalign")?.found);
+        setSampleAvailable(Boolean(h.sample_available));
+        const found = h.usalign_available !== false;
         setUsalignFound(found);
         if (!found) setMetrics((prev) => new Set([...prev].filter((m) => m !== "tm")));
       })
@@ -876,7 +873,7 @@ export default function BatchAnalysisPage() {
                   <span>
                     <span className="block font-semibold text-[#f2eae4]">{m.label}</span>
                     <span className="block text-[11px] text-[#8a7b70]">
-                      {m.id === "tm" && usalignFound === false ? "USalign not found — install it in Tool Manager" : m.hint}
+                      {m.id === "tm" && usalignFound === false ? "Bundled USalign binary unavailable" : m.hint}
                     </span>
                   </span>
                 </label>

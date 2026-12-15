@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .api import analysis, batch, convert, editor, export, fetch, help_docs, scripts, sessions, tools, viewer
 from .config import APP_VERSION, get_frontend_dist_dir, get_sample_zip_path
+from .engines.usalign import USALIGN_ENGINE
 
 
 def create_app() -> FastAPI:
@@ -33,11 +34,13 @@ def create_app() -> FastAPI:
 
     @api_router.get("/health")
     def health_check():
+        usalign_exe, _ = USALIGN_ENGINE.find_executable()
         return {
             "status": "ok",
             "app": "Eumbra",
             "version": APP_VERSION,
             "sample_available": get_sample_zip_path().exists(),
+            "usalign_available": usalign_exe is not None,
         }
 
     @api_router.get("/cwd")

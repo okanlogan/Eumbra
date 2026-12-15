@@ -34,7 +34,7 @@ import numpy as np  # noqa: E402
 import openpyxl  # noqa: E402
 
 from backend.app import create_app  # noqa: E402
-from backend.config import APP_VERSION, load_config, update_config  # noqa: E402
+from backend.config import APP_VERSION, get_bin_dir, load_config  # noqa: E402
 from backend.core.editor import SESSIONS  # noqa: E402
 from backend.core.jobs import JOB_MANAGER  # noqa: E402
 from backend.core.pdf_manual import generate_command_reference_pdf  # noqa: E402
@@ -286,8 +286,8 @@ def main() -> int:
     runtime_root = Path(tempfile.mkdtemp(prefix="eumbra_stress_runtime_"))
     prev_data_dir = os.environ.get("EUMBRA_DATA_DIR")
     os.environ["EUMBRA_DATA_DIR"] = str(runtime_root)
-    if usalign_exe is not None:
-        update_config(tool_paths={"usalign": str(usalign_exe)})
+    if usalign_exe is not None and USALIGN_ENGINE.find_executable()[0] is None:
+        shutil.copy2(usalign_exe, get_bin_dir() / usalign_exe.name)
 
     phase_results: list[dict[str, object]] = []
     extra_metrics: dict[str, str] = {}

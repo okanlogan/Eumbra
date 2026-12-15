@@ -18,7 +18,7 @@ import httpx
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
-from ..config import AppConfig, get_bin_dir, load_config
+from ..config import AppConfig, get_bin_dir, get_bundled_bin_dir, load_config
 from ..core.structure_io import (
     LoadedStructure,
     StructureError,
@@ -27,7 +27,7 @@ from ..core.structure_io import (
     coords_fit_pdb,
     pdb_text_is_lossless,
 )
-from .base import Engine, register_engine, subprocess_hidden_kwargs
+from .base import Engine, ToolStatus, subprocess_hidden_kwargs
 
 _RE_TM_REF = re.compile(
     r"TM-score=\s*([0-9]+(?:\.[0-9]+)?)\s*\(normalized by length of Structure_2",
@@ -185,7 +185,45 @@ class USalignEngine(Engine):
     common_dirs_win = (r"C:\Program Files\USalign\USalign.exe",)
     common_dirs_posix = ("/usr/local/bin/USalign", "/usr/bin/USalign")
     version_args = ("-v",)
-    installable = True
+    installable = False
+
+    def find_executable(self, cfg: AppConfig | None = None) -> tuple[Path | None, str]:
+        """Locate built-in USalign binary: bundled bin/ -> writable bin/ -> PATH -> system dirs."""
+        import glob
+        import os
+
+        bundled_dir = get_bundled_bin_dir()
+        if bundled_dir.exists():
+            for name in self._candidate_names():
+                cand = bundled_dir / name
+                if cand.is_file():
+                    return cand, "bundled"
+
+        writable_dir = get_bin_dir()
+        if writable_dir.exists() and writable_dir != bundled_dir:
+            for name in self._candidate_names():
+                cand = writable_dir / name
+                if cand.is_file():
+                    return cand, "bin"
+
+        for name in self._candidate_names():
+            found = shutil.which(name)
+            if found:
+                return Path(found), "path"
+
+        for pattern in self._common_dirs():
+            expanded = os.path.expandvars(os.path.expanduser(pattern))
+            for match in glob.glob(expanded):
+                mp = Path(match)
+                if mp.is_file():
+                    return mp, "system"
+                if mp.is_dir():
+                    for name in self._candidate_names():
+                        cand = mp / name
+                        if cand.is_file():
+                            return cand, "system"
+
+        return None, ""
 
     def probe_version(self, exe_path: Path) -> str:
         try:
@@ -336,7 +374,7 @@ class USalignEngine(Engine):
         cfg = cfg or load_config()
         exe, _ = self.find_executable(cfg)
         if exe is None:
-            raise RuntimeError("USalign binary not found. Install or configure it in Tool Manager.")
+            raise RuntimeError("Bundled USalign binary not found (expected in bin/).")
 
         # TM-scores / chain mapping are translation-invariant: re-centre far-from-origin inputs so the
         # PDB files USalign reads keep full 0.001 A precision; preserve shifts so cached transforms map
@@ -533,7 +571,7 @@ class USalignEngine(Engine):
         cfg = cfg or load_config()
         exe, _ = self.find_executable(cfg)
         if exe is None:
-            raise RuntimeError("USalign binary not found. Install it in Tool Manager first.")
+            raise RuntimeError("Bundled USalign binary not found (expected in bin/).")
 
         pdb_dir = work_dir / "viewer_sup"
         pdb_dir.mkdir(parents=True, exist_ok=True)
@@ -578,4 +616,5 @@ class USalignEngine(Engine):
         }
 
 
-USALIGN_ENGINE = register_engine(USalignEngine())
+# Built-in core engine (bundled with Eumbra; intentionally excluded from Tool Manager plugin registry).
+USALIGN_ENGINE = USalignEngine()

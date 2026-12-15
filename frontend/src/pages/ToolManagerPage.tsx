@@ -29,7 +29,7 @@ export default function ToolManagerPage() {
     setLoading(true);
     try {
       const data = await fetchTools();
-      setTools(data.tools);
+      setTools(data.tools.filter((t) => t.id !== "usalign"));
       setConfig(data.config);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to load tools");
@@ -60,7 +60,7 @@ export default function ToolManagerPage() {
     setMessage("");
     try {
       const res = await saveToolsConfig({ tool_paths: { [toolId]: path } });
-      setTools(res.tools);
+      setTools(res.tools.filter((t) => t.id !== "usalign"));
       setConfig(res.config);
       setMessage(`Updated path for ${toolId}.`);
     } catch (err) {
@@ -71,7 +71,7 @@ export default function ToolManagerPage() {
   const handleRedetect = async () => {
     setMessage("");
     const res = await redetectTools();
-    setTools(res.tools);
+    setTools(res.tools.filter((t) => t.id !== "usalign"));
     setConfig(res.config);
     setMessage("Re-scanned system paths and bin/ folder.");
   };
@@ -100,7 +100,7 @@ export default function ToolManagerPage() {
             Modular Plugin &amp; Tool Manager
           </h1>
           <p className="text-xs text-[#b0a195]">
-            Auto-detects installed binaries, stores custom paths in config.json, and installs lightweight tools into bin/.
+            Auto-detects optional external binaries and stores custom executable paths in config.json.
           </p>
         </div>
         <button

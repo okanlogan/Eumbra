@@ -17,7 +17,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.app import create_app
-from backend.config import load_config, update_config
+from backend.config import get_bin_dir, load_config
 from backend.core import archives
 from backend.engines.usalign import USALIGN_ENGINE
 from backend.core.archives import (
@@ -98,10 +98,14 @@ def _write_tar_archive(
 
 def _setup_isolated_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> bool:
     """Point EUMBRA_DATA_DIR at tmp_path/data while preserving any detected USalign binary."""
+    import shutil
+
     usalign_exe, _ = USALIGN_ENGINE.find_executable(load_config())
     monkeypatch.setenv("EUMBRA_DATA_DIR", str(tmp_path / "data"))
     if usalign_exe is not None:
-        update_config(tool_paths={"usalign": str(usalign_exe)})
+        if USALIGN_ENGINE.find_executable()[0] is None:
+            dst = get_bin_dir() / usalign_exe.name
+            shutil.copy2(usalign_exe, dst)
         return True
     return False
 
@@ -394,7 +398,8 @@ def test_isolated_data_dir_preserves_outer_usalign_and_missing_usalign_fallback(
     inner_tmp = tmp_path / "inner_case"
     inner_tmp.mkdir()
     assert _setup_isolated_data_dir(inner_tmp, monkeypatch) is True
-    assert load_config().tool_paths["usalign"] != ""
+    assert "usalign" not in load_config().tool_paths
+    assert USALIGN_ENGINE.find_executable()[0] is not None
 
     # When USalign is completely unavailable, archive extraction and pairing still succeed
     monkeypatch.setattr(USALIGN_ENGINE, "find_executable", lambda _cfg=None: (None, ""))
