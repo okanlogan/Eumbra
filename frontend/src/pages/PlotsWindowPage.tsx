@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useReducer, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import PlotsModal from "../components/workbench/PlotsModal";
 import { fetchEditorSessions } from "../lib/api";
+import { choosePlotSession, nextContactCutoff } from "../lib/plotsStability";
 import { nativeCloseCurrentWindow } from "../lib/native";
 import { postWorkbenchSync, subscribeWorkbenchSync } from "../lib/workbenchSync";
 import type { EditorSessionBrief, PlotTabKind, ResidueKey } from "../types/api";
@@ -19,75 +20,46 @@ export default function PlotsWindowPage() {
   const [sessionId, setSessionId] = useState<string>(() => searchParams.get("sid") || "");
   const [sessionVersion, setSessionVersion] = useState<number>(1);
   const [activeTab, setActiveTab] = useState<PlotTabKind>(() => parseTab(searchParams.get("tab")));
-  const [cutoff, setCutoff] = useState<number | undefined>(() => {
-    const raw = searchParams.get("cutoff");
-    if (!raw) return undefined;
-    const n = Number(raw);
-    return Number.isFinite(n) ? n : undefined;
-  });
+  const [cutoff, setCutoff] = useReducer(nextContactCutoff, searchParams,
+    params => nextContactCutoff(8, Number(params.get("cutoff"))));
 
-  // Sync URL parameter changes (including programmatic hash updates from pywebview)
+  // The query string seeds a new window only. Subsequent navigation is
+  // controlled by Workbench broadcasts and the local object picker.
   useEffect(() => {
-    const qSid = searchParams.get("sid");
-    const qTab = searchParams.get("tab");
-    const qCut = searchParams.get("cutoff");
-    if (qSid !== null && qSid !== sessionId) {
-      setSessionId(qSid);
-    }
-    if (qTab !== null) {
-      setActiveTab(parseTab(qTab));
-    }
-    if (qCut !== null) {
-      const n = Number(qCut);
-      if (Number.isFinite(n)) setCutoff(n);
-    }
-  }, [searchParams, sessionId]);
-
-  const refreshSessions = useCallback(async (preferredSid?: string) => {
-    try {
-      const res = await fetchEditorSessions();
-      setSessions(res.sessions);
-      setSessionId((prev) => {
-        const cand = preferredSid || prev;
-        if (cand && res.sessions.some((s) => s.session_id === cand)) return cand;
-        const firstEditable = res.sessions.find((s) => s.editable);
-        return firstEditable?.session_id || res.sessions[0]?.session_id || "";
-      });
-    } catch {
-      // ignore transient startup fetch issues
-    }
-  }, []);
-
-  useEffect(() => {
-    void refreshSessions(searchParams.get("sid") || undefined);
-  }, [refreshSessions]);
-
-  useEffect(() => {
-    return subscribeWorkbenchSync((msg) => {
+    let live = true;
+    let generation = 0;
+    const refresh = (sid?: string) => {
+      const token = ++generation;
+      void fetchEditorSessions().then(({ sessions: list }) => {
+        if (!live || token !== generation) return;
+        setSessions(list);
+        setSessionId(prev => choosePlotSession(list, sid || prev));
+      }).catch(() => { /* A live Workbench can still supply the roster. */ });
+    };
+    const unsubscribe = subscribeWorkbenchSync((msg) => {
       if (msg.type === "open-plot") {
         setActiveTab(msg.tab);
-        if (msg.cutoff !== undefined) setCutoff(msg.cutoff);
+        setCutoff(msg.cutoff);
         if (msg.sid) setSessionId(msg.sid);
-        void refreshSessions(msg.sid);
       } else if (msg.type === "active-session") {
-        setSessionId((prev) => {
-          if (msg.sid && msg.sid !== prev) {
-            return msg.sid;
-          }
-          return prev || msg.sid;
-        });
-        setSessionVersion((v) => v + 1);
-        void refreshSessions(msg.sid);
-      } else if (msg.type === "clear-all") {
-        setSessions([]);
-        setSessionId("");
-        setSessionVersion((v) => v + 1);
+        setSessionId(msg.sid);
+        setSessionVersion(v => v + 1);
+        refresh(msg.sid);
+      } else if (msg.type === "plot-sessions" || msg.type === "clear-all") {
+        generation++;
+        const roster = msg.type === "clear-all" ? [] : msg.sessions;
+        setSessions(roster);
+        setSessionId(choosePlotSession(roster, msg.type === "clear-all" ? "" : msg.sid));
+        setSessionVersion(v => v + 1);
       }
     });
-  }, [refreshSessions]);
-
+    postWorkbenchSync({ type: "request-plot-sessions" });
+    // Standalone browser use or platforms without BroadcastChannel.
+    refresh();
+    return () => { live = false; unsubscribe(); };
+  }, []);
   const currentMeta =
-    sessions.find((s) => s.session_id === sessionId) || sessions[0] || null;
+    sessions.find((s) => s.session_id === sessionId) || null;
 
   useEffect(() => {
     if (currentMeta?.name) {
@@ -144,7 +116,8 @@ export default function PlotsWindowPage() {
       open
       standalone
       activeTab={activeTab}
-      initialCutoff={cutoff}
+      cmCutoff={cutoff}
+      onCutoffChange={setCutoff}
       sessionId={currentMeta?.session_id || sessionId}
       sessionName={currentMeta?.name || ""}
       sessionVersion={sessionVersion}

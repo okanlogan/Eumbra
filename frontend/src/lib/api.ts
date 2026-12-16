@@ -1,5 +1,7 @@
 import type {
   AppConfig,
+  AtomRef,
+  BatchDelta,
   BatchJob,
   BatchPreview,
   BenchmarkMetric,
@@ -11,6 +13,10 @@ import type {
   EumbraSessionPayload,
   EumbraSessionRestoreResponse,
   ExternalScriptResponse,
+  InteractionKind,
+  InteractionOptions,
+  InteractionPair,
+  InteractionSelection,
   RamachandranResponse,
   RecentSessionEntry,
   ResidueKey,
@@ -21,17 +27,25 @@ import type {
   ToolStatus,
 } from "../types/api";
 
+export class ApiError extends Error {
+  constructor(readonly status: number, detail: string) {
+    super(detail);
+  }
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, init);
   if (!resp.ok) {
     let detail = `HTTP ${resp.status}`;
     try {
-      const err = await resp.json();
+      const body = await resp.text();
+      if (body) detail = body;
+      const err = JSON.parse(body);
       if (err?.detail) detail = String(err.detail);
     } catch {
-      detail = (await resp.text()) || detail;
+      // A plain-text error or unreadable response still has an HTTP status.
     }
-    throw new Error(detail);
+    throw new ApiError(resp.status, detail);
   }
   return (await resp.json()) as T;
 }
@@ -114,8 +128,11 @@ export async function cancelJob(jobId: string): Promise<{ job_id: string; status
   return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" });
 }
 
-export async function fetchJob(jobId: string): Promise<BatchJob> {
-  return requestJson(`/api/jobs/${encodeURIComponent(jobId)}`);
+export function fetchJob(jobId: string): Promise<BatchJob>;
+export function fetchJob(jobId: string, since: number): Promise<BatchDelta>;
+export function fetchJob(jobId: string, since?: number): Promise<BatchJob | BatchDelta> {
+  const query = since === undefined ? "" : "?since=" + since;
+  return requestJson(`/api/jobs/${encodeURIComponent(jobId)}${query}`);
 }
 
 /** Relabel the mobile's chain IDs to its optimal partners in the target (undoable on the backend). */
@@ -668,6 +685,30 @@ export async function editorRmsCur(
 
 export async function fetchRamachandran(sid: string): Promise<RamachandranResponse> {
   return requestJson(`/api/analysis/${encodeURIComponent(sid)}/ramachandran`);
+}
+
+export async function measureGeometry(
+  sid: string,
+  kind: "angle" | "dihedral",
+  atoms: AtomRef[]
+): Promise<{ value: number; points: Array<{ x: number; y: number; z: number; label: string }> }> {
+  return requestJson(`/api/analysis/${encodeURIComponent(sid)}/${kind}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ atoms }),
+  });
+}
+
+export async function analyzeInteractions(
+  sid: string,
+  kind: InteractionKind,
+  body: InteractionOptions & { sel1?: InteractionSelection; sel2?: InteractionSelection }
+): Promise<{ pairs: InteractionPair[] }> {
+  return requestJson(`/api/analysis/${encodeURIComponent(sid)}/${kind}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
 }
 
 export async function fetchContactMap(

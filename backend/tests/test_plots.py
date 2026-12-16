@@ -16,16 +16,131 @@ from backend.app import create_app
 from backend.config import get_sample_zip_path
 from backend.core.plots import (
     _classify_rama_region,
+    _detect_bfactor_mode,
     _eval_rama_grid,
     compute_contact_map,
+    compute_plddt_summary,
     compute_ramachandran,
     compute_residue_profiles,
+    structure_content_fingerprint,
 )
 
 SKIP_NO_SAMPLE = pytest.mark.skipif(
     not get_sample_zip_path().exists(),
     reason="sample_data/Part III.zip not present",
 )
+
+
+def _two_chain_structure():
+    st = gemmi.read_pdb_string(
+        "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00  0.95           C\n"
+        "ATOM      2  CA  GLY B   1       3.000   0.000   0.000  1.00  0.75           C\nEND\n"
+    )
+    st.setup_entities()
+    return st
+
+
+@pytest.mark.parametrize("a,b", [("", ""), ("A", "B"), ("", "B"), ("B", "A")])
+@pytest.mark.parametrize("cutoff", [8.0, 16.0])
+def test_spatial_contacts_match_dense(monkeypatch, a, b, cutoff):
+    st = gemmi.read_pdb_string(
+        "ATOM      1  CA  ALA A   1      -3.000   0.000   0.000  1.00 10.00           C\n"
+        "ATOM      2  CB  ALA A   1       0.000   0.000   0.000  1.00 10.00           C\n"
+        "ATOM      3  CA  GLY A   1A      8.000   0.000   0.000  1.00 10.00           C\n"
+        "ATOM      4  CA  ALA A   2      16.000   0.000   0.000  1.00 10.00           C\n"
+        "ATOM      5  CA  ALA B   3       8.004   0.000   0.000  1.00 10.00           C\n"
+        "ATOM      6  CA  GLY B   4      15.000   0.000   0.000  1.00 10.00           C\n"
+        "ATOM      7  CA  GLY B   5      16.004   0.000   0.000  1.00 10.00           C\nEND\n"
+    )
+    args = dict(chain_a=a, chain_b=b, cutoff=cutoff, atom="CB")
+    dense = compute_contact_map(st, "test", "example", **args)
+    monkeypatch.setattr("backend.core.plots._DENSE_CONTACT_LIMIT", 2)
+    spatial = compute_contact_map(st, "test", "example", **args)
+    assert spatial["sparse"] and not dense["sparse"]
+    for field in ("residues_x", "residues_y", "symmetric", "chain_boundaries", "contact_count"):
+        assert spatial[field] == dense[field]
+    if a != "B":
+        assert spatial["residues_x"][1]["icode"] == "A"
+    # Reference distances are unrounded: 8.004 and 16.004 must stay outside
+    # their respective cutoffs even if the serialized value rounds down.
+    coords = {"A": [0, 8, 16], "B": [8.004, 15, 16.004]}
+    coords[""] = coords["A"] + coords["B"]
+    expected = [
+        [x, y, dense["matrix"][y][x]]
+        for y, y_val in enumerate(coords[b]) for x, x_val in enumerate(coords[a])
+        if (not dense["symmetric"] or x > y) and abs(x_val - y_val) <= max(15, cutoff)
+    ]
+    assert spatial["contacts"] == expected
+
+
+def test_all_vs_named_chain_is_rectangular():
+    st = _two_chain_structure()
+    rect = compute_contact_map(st, "sid", "two", chain_b="B")
+    assert not rect["symmetric"] and rect["chain_a"] == "" and rect["chain_b"] == "B"
+    assert [r["chain"] for r in rect["residues_x"]] == ["A", "B"]
+    assert [r["chain"] for r in rect["residues_y"]] == ["B"]
+    assert rect["matrix"] == [[3.0, 0.0]]
+    assert compute_contact_map(st, "sid", "two", chain_a="B")["symmetric"]
+
+
+@pytest.mark.parametrize("marker", ["chai", "chai1", "Chai-1", "chai_1"])
+def test_chai_token_detection(marker):
+    st = gemmi.Structure()
+    st.raw_remarks = ["REMARK 350 APPLY THE FOLLOWING TO CHAINS: A"]
+    assert _detect_bfactor_mode(st, "chain_A.pdb", "foo_chain_A", [25]) == "bfactor"
+    assert _detect_bfactor_mode(st, f"model_{marker}.cif", "", [25]) == "plddt"
+    st.raw_remarks = [f"REMARK   1 MODEL {marker}"]
+    assert _detect_bfactor_mode(st, "model", "", [25]) == "plddt"
+
+
+def test_experimental_evidence_beats_model_markers_and_invalidates_cache():
+    base = _two_chain_structure()
+    original = structure_content_fingerprint(base)
+    experiment = gemmi.ExperimentInfo()
+    experiment.method = "SOLUTION NMR"
+    refinement = gemmi.RefinementInfo()
+    refinement.r_free = 0.23
+    for key in ("method", "resolution", "r_free", "remark", "info"):
+        st = base.clone()
+        if key == "method":
+            st.meta.experiments = [experiment]
+        elif key == "resolution":
+            st.resolution = 1.8
+        elif key == "r_free":
+            st.meta.refinement = [refinement]
+        elif key == "remark":
+            st.raw_remarks = ["REMARK   3   R VALUE (WORKING SET) : 0.187"]
+        else:
+            st.info["_exptl.method"] = "X-RAY DIFFRACTION"
+        assert _detect_bfactor_mode(st, "chai1", "af_model", [95]) == "bfactor"
+        assert structure_content_fingerprint(st) != original
+
+
+def test_profile_cache_includes_cell_and_secondary_structure_headers():
+    st = _two_chain_structure()
+    keys = {structure_content_fingerprint(st)}
+    st.cell = gemmi.UnitCell(30, 40, 50, 90, 90, 90)
+    keys.add(structure_content_fingerprint(st))
+    st.helices.append(gemmi.Helix())
+    keys.add(structure_content_fingerprint(st))
+    sheet = gemmi.Sheet("S")
+    sheet.strands.append(gemmi.Sheet.Strand())
+    st.sheets.append(sheet)
+    keys.add(structure_content_fingerprint(st))
+    assert len(keys) == 4
+
+
+def test_normalized_confidence_matches_summary_and_preserves_experimental_values():
+    st = _two_chain_structure()
+    summary = compute_plddt_summary(st)
+    profile = compute_residue_profiles(st, "unit", "model")
+    assert profile["bfactor_mode"] == "plddt"
+    assert [r["bfactor"] for r in profile["residues"]] == [95, 75]
+    assert summary["mean_plddt"] == profile["mean_bfactor"] == 85
+    st.resolution = 1.6
+    experimental = compute_residue_profiles(st, "unit", "model")
+    assert experimental["bfactor_mode"] == "bfactor"
+    assert experimental["mean_bfactor"] == 0.85
 
 
 def _extract_pair(tmp_path: Path) -> tuple[Path, Path]:

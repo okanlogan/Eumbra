@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
+import { nextContactCutoff } from "../lib/plotsStability";
 import { useSearchParams } from "react-router-dom";
 import { Activity, BarChart3, FolderOpen, Grid3X3, Palette, Redo2, Save, Undo2 } from "lucide-react";
 import FetchBox from "../components/viewer/FetchBox";
@@ -9,6 +10,10 @@ import ObjectsPanel from "../components/workbench/ObjectsPanel";
 import PaeHeatmapPanel from "../components/workbench/PaeHeatmapPanel";
 import PlotsModal from "../components/workbench/PlotsModal";
 import RepresentationsPanel from "../components/workbench/RepresentationsPanel";
+import InteractionsPanel from "../components/workbench/InteractionsPanel";
+import { useWorkbenchAnalysis } from "../lib/useWorkbenchAnalysis";
+import { hasLigand, isLigandLayer, ligandLayersVisible, ligandPresetLayers, POCKET_SELECTION } from "../lib/ligandLayers";
+import { applyMeasurementSnapshot } from "../lib/measurements";
 import SequenceStrip from "../components/workbench/SequenceStrip";
 import StatusBar from "../components/workbench/StatusBar";
 import WorkbenchViewer, {
@@ -74,6 +79,7 @@ import {
 } from "../lib/consoleDock";
 import { postConsoleSync, subscribeConsoleSync } from "../lib/consoleSync";
 import { superposeObjectsStoredHeight, superposeObjectsVisualHeight } from "../lib/panelLayout";
+import { useStableCallbacks } from "../lib/stableCallbacks";
 import { applyPickToSelection } from "../lib/pickHighlight";
 import {
   ALPHAFOLD_PLDDT_BINS,
@@ -325,35 +331,7 @@ function buildPresetLayers(
         },
       ];
     case "ligand":
-      return [
-        {
-          id: newLayerId(),
-          selection: "protein",
-          method: "cartoon",
-          colorMethod: paletteIndex === 0 ? "chain" : "solid",
-          solidColor: baseColor,
-          opacity: 0.52,
-          visible: true,
-        },
-        {
-          id: newLayerId(),
-          selection: "byres (protein within 4.5 of ligand)",
-          method: "stick",
-          colorMethod: "element",
-          solidColor: "#cbd5e1",
-          opacity: 1,
-          visible: true,
-        },
-        {
-          id: newLayerId(),
-          selection: "ligand",
-          method: "ball_stick",
-          colorMethod: "element",
-          solidColor: "#ff9f1c",
-          opacity: 1,
-          visible: true,
-        },
-      ];
+      return ligandPresetLayers(sess, baseColor, paletteIndex, newLayerId);
     case "vmd":
       return [
         {
@@ -514,7 +492,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
   const [showAxes, setShowAxes] = useState(true);
   const [plotsOpen, setPlotsOpen] = useState(false);
   const [plotsTab, setPlotsTab] = useState<PlotTabKind>("ramachandran");
-  const [plotsCutoff, setPlotsCutoff] = useState<number | undefined>(undefined);
+  const [plotsCutoff, setPlotsCutoff] = useReducer(nextContactCutoff, 8);
   const [aliases, setAliases] = useState<Record<string, string>>({});
   const aliasesRef = useRef<Record<string, string>>(aliases);
   aliasesRef.current = aliases;
@@ -574,12 +552,6 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
   }, []);
 
   const [measurements, setMeasurements] = useState<DistanceMeasurement[]>([]);
-  const [pendingMeasurePt, setPendingMeasurePt] = useState<{
-    x: number;
-    y: number;
-    z: number;
-    label: string;
-  } | null>(null);
   const [modal, setModal] = useState<ModalState>({ kind: "none" });
   const [logs, setLogs] = useState<ConsoleEntry[]>([
     {
@@ -691,6 +663,13 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
     [captureCurrentSnapshot, syncHistoryMeta]
   );
 
+  const analysis = useWorkbenchAnalysis({
+    activeId: activeObject?.session.session_id || "", activate: setActiveSessionId, objects, measurements,
+    viewerRef, measurementsRef, setMeasurements, recordUndoCheckpoint, appendLog,
+  });
+  const { setPending: setPendingMeasurePt, reset: resetAnalysis, setKind: setMeasureKind, cancelMeasurement,
+    run: runInteractions, geometry: measureGeometry } = analysis;
+
   const applySnapshotTransition = useCallback(
     (
       restored: WorkbenchSnapshot,
@@ -717,8 +696,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       setObjects(syncedObjects);
       setActiveSessionId(nextActive?.session.session_id || "");
       setSelections(restored.selections);
-      setMeasurements(restored.measurements);
-      setPendingMeasurePt(null);
+      applyMeasurementSnapshot(restored.measurements, cancelMeasurement, setMeasurements);
       setBgColor(restored.bgColor);
       setOutlineMode(restored.outlineMode);
       setActivePreset(restored.activePreset);
@@ -732,17 +710,6 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         requestAnimationFrame(() => viewerRef.current?.setView(camToRestore));
       }
 
-      if (nextActive) {
-        postWorkbenchSync({
-          type: "active-session",
-          sid: nextActive.session.session_id,
-          name: nextActive.session.name,
-          editable: nextActive.session.editable,
-          version: nextActive.version,
-        });
-      } else {
-        postWorkbenchSync({ type: "clear-all" });
-      }
       appendLog("ok", `${verb === "Undo" ? "Undid" : "Redid"}: ${label}`);
 
       const syncPayload = diffSessionsForBackendSync(prevObjs, restored.objects);
@@ -760,7 +727,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       }
       return syncQueueRef.current;
     },
-    [appendLog]
+    [appendLog, cancelMeasurement]
   );
 
   const focusResidueIn3D = useCallback(
@@ -810,7 +777,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         recordUndoCheckpoint("Contact distance");
         const nextMeas = [
           ...measurementsRef.current,
-          { name: "Contact", a: ptA, b: ptB, distance: distFromMap ?? d },
+          { name: "Contact", a: ptA, b: ptB, distance: distFromMap ?? d, objectIds: [sid] },
         ];
         measurementsRef.current = nextMeas;
         setMeasurements(nextMeas);
@@ -824,35 +791,37 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
     [appendLog, recordUndoCheckpoint]
   );
 
+  // Publish membership changes too. A deleted inactive object doesn't change
+  // the active ID, and closing the last object leaves no active object.
+  const [restoreEpoch, setRestoreEpoch] = useState(0);
+  const plotRoster = useMemo(() => objects.map(({ session, version }) => ({
+    session_id: session.session_id, name: session.name, editable: session.editable,
+    edited: session.edited, chain_count: session.chains.length,
+    residue_count: session.counts.residues, version,
+  })), [objects]);
+  const rosterKey = JSON.stringify(plotRoster);
+  const plotSid = activeObject?.session.session_id || "";
   useEffect(() => {
-    return subscribeWorkbenchSync((msg) => {
+    let live = true;
+    const publish = async () => {
+      await syncQueueRef.current;
+      if (live) postWorkbenchSync({ type: "plot-sessions", sid: plotSid, sessions: plotRoster });
+    };
+    const unsubscribe = subscribeWorkbenchSync((msg) => {
+      if (msg.type === "request-plot-sessions") void publish();
       if (msg.type === "focus-residue") {
         focusResidueIn3D(msg.sid, msg.residue, msg.info);
       } else if (msg.type === "show-contact-pair") {
         showContactPairIn3D(msg.sid, msg.resA, msg.resB, msg.atomPref, msg.distance);
       }
     });
-  }, [focusResidueIn3D, showContactPairIn3D]);
-
-  useEffect(() => {
-    if (!activeObject) return;
-    postWorkbenchSync({
-      type: "active-session",
-      sid: activeObject.session.session_id,
-      name: activeObject.session.name,
-      editable: activeObject.session.editable,
-      version: activeObject.version,
-    });
-  }, [
-    activeObject?.session.session_id,
-    activeObject?.session.name,
-    activeObject?.session.editable,
-    activeObject?.version,
-  ]);
+    void publish();
+    return () => { live = false; unsubscribe(); };
+  }, [rosterKey, plotSid, restoreEpoch, focusResidueIn3D, showContactPairIn3D]);
 
   const openPlotDrawer = useCallback(async (tab: PlotTabKind, cutoff?: number) => {
     setPlotsTab(tab);
-    if (cutoff !== undefined) setPlotsCutoff(cutoff);
+    setPlotsCutoff(cutoff);
     const sid = activeObjectRef.current?.session.session_id || "";
     postWorkbenchSync({ type: "open-plot", sid, tab, cutoff });
     const openedNative = await nativeOpenPlotsWindow(sid, tab, cutoff);
@@ -1200,6 +1169,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         null;
       activeObjectRef.current = nextActive;
       selectionsRef.current = s.selections || {};
+      resetAnalysis();
       measurementsRef.current = s.measurements || [];
       bgColorRef.current = s.bg_color || "#000000";
       outlineModeRef.current = Boolean(s.outline_mode);
@@ -1229,17 +1199,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       setCurrentSessionPath(res.path || "");
       if (res.recent_sessions) setRecentSessions(res.recent_sessions);
 
-      if (nextActive) {
-        postWorkbenchSync({
-          type: "active-session",
-          sid: nextActive.session.session_id,
-          name: nextActive.session.name,
-          editable: nextActive.session.editable,
-          version: nextActive.version,
-        });
-      } else {
-        postWorkbenchSync({ type: "clear-all" });
-      }
+      setRestoreEpoch(v => v + 1);
 
       if (s.camera_view && s.camera_view.length >= 8) {
         const cam = [...s.camera_view];
@@ -1821,6 +1781,14 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
   const applyVisualPreset = useCallback(
     (preset: VisualPreset, targetSid?: string) => {
       recordUndoCheckpoint(`Preset: ${preset}`);
+      if (preset === "ligand") {
+        const target = targetSid
+          ? objectsRef.current.find(o => o.session.session_id === targetSid)
+          : activeObjectRef.current;
+        if (target?.session.editable && !hasLigand(target.session)) {
+          showToast("ok", "No ligand detected in active structure");
+        }
+      }
       activePresetRef.current = preset;
       setActivePreset(preset);
       const nextOutline = preset === "publication";
@@ -1852,7 +1820,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       objectsRef.current = nextObjects;
       setObjects(nextObjects);
     },
-    [recordUndoCheckpoint]
+    [recordUndoCheckpoint, showToast]
   );
 
   const handleShowRep = useCallback(
@@ -1881,13 +1849,11 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
             return { ...obj, layers: nextLayers };
           }
           if (rep === "ligands") {
-            const has = obj.layers.some((l) => l.selection.toLowerCase() === "hetatm");
+            const has = obj.layers.some(isLigandLayer);
             const nextLayers = has
-              ? obj.layers.map((l) =>
-                  l.selection.toLowerCase() === "hetatm" ? { ...l, visible: true } : l
-                )
+              ? ligandLayersVisible(obj.layers, true)
               : [
-                  ...obj.layers,
+                  ...ligandLayersVisible(obj.layers, true),
                   {
                     id: newLayerId(),
                     selection: "hetatm",
@@ -1943,7 +1909,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           if (!normExpr || normExpr === "all") {
             const poly = obj.layers.find((l) => {
               const s = l.selection.trim().toLowerCase();
-              return s !== "hetatm" && s !== "water";
+              return !isLigandLayer({ selection: s }) && s !== "water" && s !== POCKET_SELECTION;
             });
             const defaultMethodColor: ColorMethod =
               poly?.colorMethod ||
@@ -2039,9 +2005,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
             };
           }
           if (rep === "ligands") {
-            const next = obj.layers.map((l) =>
-              l.selection.toLowerCase() === "hetatm" ? { ...l, visible: false } : l
-            );
+            const next = ligandLayersVisible(obj.layers, false);
             return {
               ...obj,
               layers: ensureNonEmptyLayers(
@@ -2274,6 +2238,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       activeObjectRef.current = null;
       selectionsRef.current = {};
       measurementsRef.current = [];
+      resetAnalysis();
       setPaeData(null);
       setPaeLabel("");
       setCaDevData(null);
@@ -3301,9 +3266,16 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
             return;
           }
 
+          case "measure_geometry":
+            await measureGeometry(parsed.kind, parsed.selections, parsed.queryOnly);
+            break;
+          case "interactions":
+            await runInteractions(parsed.kind, parsed.selections, parsed.options, parsed.clear);
+            break;
           case "measure_dist": {
             if (!parsed.exprA || !parsed.exprB) {
               setMouseMode("measure");
+              setMeasureKind("distance");
               setPendingMeasurePt(null);
               appendLog("info", "Measure Distance tool active — click two atoms in the 3D canvas.");
               return;
@@ -3323,7 +3295,8 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
             recordUndoCheckpoint("Distance measurement");
             const nextMeas = [
               ...measurementsRef.current,
-              { name: parsed.name, a: ptA, b: ptB, distance: dist },
+              { name: parsed.name, a: ptA, b: ptB, distance: dist,
+                objectIds: [...new Set([rA.targetSid, rB.targetSid].filter((id): id is string => !!id))] },
             ];
             measurementsRef.current = nextMeas;
             setMeasurements(nextMeas);
@@ -3530,6 +3503,9 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       handleShowRep,
       handleUndo,
       openPlotDrawer,
+      runInteractions,
+      measureGeometry,
+      setMeasureKind,
       recordUndoCheckpoint,
       replaceSessionSummary,
       runEditOp,
@@ -3998,6 +3974,14 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
     ? superposeObjectsVisualHeight(objectsHeight, windowHeight)
     : objectsHeight;
 
+  // Stable props for the memoized side panels: inline handlers keep one identity per key
+  // and derived name lists only change with their source, so unrelated workbench renders
+  // (picks, status updates, transient previews) skip those subtrees.
+  const stable = useStableCallbacks();
+  const consoleObjectNames = useMemo(() => objects.map((o) => o.session.name), [objects]);
+  const consoleSelectionNames = useMemo(() => Object.keys(selections), [selections]);
+  const consoleAliasNames = useMemo(() => Object.keys(aliases), [aliases]);
+
   return (
     <div
       ref={workbenchRootRef}
@@ -4098,6 +4082,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         onToggleAxes={() => setShowAxes((v) => !v)}
         onResetCamera={() => viewerRef.current?.resetView()}
         onClearMeasurements={() => {
+          cancelMeasurement();
           if (measurementsRef.current.length > 0) {
             recordUndoCheckpoint("Clear measurements");
           }
@@ -4408,7 +4393,9 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                 outlineMode={outlineMode}
                 showAxes={showAxes}
                 activePreset={activePreset}
-                measurements={measurements}
+                measurements={analysis.visibleMeasurements}
+                interactionLines={analysis.rendered}
+                focusedInteraction={analysis.focused}
                 onPickEmpty={() => {
                   setPickedAtom(null);
                   setSelections((prev) => {
@@ -4462,29 +4449,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                     );
                   }
                 }}
-                onMeasurePoint={(pt) => {
-                  if (!pendingMeasurePt) {
-                    setPendingMeasurePt(pt);
-                    appendLog("info", `Measure start: ${pt.label} — click second atom...`);
-                  } else {
-                    const dx = pt.x - pendingMeasurePt.x;
-                    const dy = pt.y - pendingMeasurePt.y;
-                    const dz = pt.z - pendingMeasurePt.z;
-                    const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-                    recordUndoCheckpoint("Distance measurement");
-                    const nextMeas = [
-                      ...measurementsRef.current,
-                      { a: pendingMeasurePt, b: pt, distance: dist },
-                    ];
-                    measurementsRef.current = nextMeas;
-                    setMeasurements(nextMeas);
-                    appendLog(
-                      "ok",
-                      `Distance(${pendingMeasurePt.label}, ${pt.label}) = ${dist.toFixed(2)} Å`
-                    );
-                    setPendingMeasurePt(null);
-                  }
-                }}
+                onMeasurePoint={analysis.pick}
                 onDropFiles={(files) => {
                   void handleUploadFiles(files);
                 }}
@@ -4653,22 +4618,22 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
               <CommandConsole
                 height="var(--wb-console-h)"
                 logs={logs}
-                objectNames={objects.map((o) => o.session.name)}
-                selectionNames={Object.keys(selections)}
-                aliasNames={Object.keys(aliases)}
+                objectNames={consoleObjectNames}
+                selectionNames={consoleSelectionNames}
+                aliasNames={consoleAliasNames}
                 commandHistory={consoleHistory}
                 onCommandHistoryChange={setConsoleHistory}
-                onHint={(text) => appendLog("info", text)}
+                onHint={stable("console.hint", (text: string) => appendLog("info", text))}
                 onExecute={handleExecuteCommand}
-                onClear={() => {
+                onClear={stable("console.clear", () => {
                   logsRef.current = [];
                   setLogs([]);
                   if (consoleDetachedRef.current) {
                     postConsoleSync({ type: "console:clear" });
                   }
-                }}
-                onCollapse={() => setShowConsole(false)}
-                onDetach={() => void handleDetachConsole()}
+                })}
+                onCollapse={stable("console.collapse", () => setShowConsole(false))}
+                onDetach={stable("console.detach", () => void handleDetachConsole())}
               />
             </>
           )}
@@ -4705,24 +4670,24 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
             activeSessionId={activeObject?.session.session_id || ""}
             selections={selections}
             superposeState={superposeState}
-            onMatchChains={() => {
+            onMatchChains={stable("objects.matchChains", () => {
               const [natSid, modSid] = superposeState.pairSids;
               if (natSid && modSid) void handleApplyChainMapping(modSid, natSid, "rmsd");
-            }}
-            onSaveCorrected={() => {
+            })}
+            onSaveCorrected={stable("objects.saveCorrected", () => {
               const modSid = superposeState.pairSids[1];
               if (modSid) void handleSaveCorrected(modSid);
-            }}
-            onSuperposeModeChange={(mode) =>
+            })}
+            onSuperposeModeChange={stable("objects.superposeMode", (mode) =>
               setSuperposeState((prev) => ({ ...prev, mode }))
-            }
-            onSuperposeFrameChange={(frame) =>
+            )}
+            onSuperposeFrameChange={stable("objects.superposeFrame", (frame) =>
               setSuperposeState((prev) => ({ ...prev, frame }))
-            }
-            onSuperposeChainIdxChange={(chainIdx) =>
+            )}
+            onSuperposeChainIdxChange={stable("objects.superposeChainIdx", (chainIdx) =>
               setSuperposeState((prev) => ({ ...prev, chainIdx }))
-            }
-            onPairCommand={(kind) => {
+            )}
+            onPairCommand={stable("objects.pairCommand", (kind) => {
               if (kind === "ca_deviation") {
                 setCaDevOpen(true);
                 void refreshCaDeviation();
@@ -4740,9 +4705,9 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                 kind === "split_chains" ? `split_chains ${modName}` : natName ? `rms_chains ${modName}, ${natName}` : "";
               if (!cmd) return;
               void handleExecuteCommand(cmd);
-            }}
-            onSelectActive={(sid) => setActiveSessionId(sid)}
-            onToggleVisible={(sid) => {
+            })}
+            onSelectActive={stable("objects.selectActive", (sid) => setActiveSessionId(sid))}
+            onToggleVisible={stable("objects.toggleVisible", (sid) => {
               const tgt = objectsRef.current.find((o) => o.session.session_id === sid);
               recordUndoCheckpoint(
                 tgt ? `${tgt.visible ? "Hide" : "Show"} '${tgt.session.name}'` : "Toggle visibility"
@@ -4752,8 +4717,8 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
               );
               objectsRef.current = next;
               setObjects(next);
-            }}
-            onAction={(sid, action) => {
+            })}
+            onAction={stable("objects.action", (sid, action) => {
               const target = objects.find((o) => o.session.session_id === sid);
               if (!target) return;
               switch (action) {
@@ -4798,11 +4763,11 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                   handleCloseObject(sid);
                   break;
               }
-            }}
+            })}
             onAlignTo={handleAlignObjects}
-            onShowRep={(sid, rep) => handleShowRep(sid, rep)}
-            onHideRep={(sid, rep) => handleHideRep(sid, rep)}
-            onLabelMode={(sid, mode: LabelMode) => {
+            onShowRep={stable("objects.showRep", (sid, rep) => handleShowRep(sid, rep))}
+            onHideRep={stable("objects.hideRep", (sid, rep) => handleHideRep(sid, rep))}
+            onLabelMode={stable("objects.labelMode", (sid, mode: LabelMode) => {
               recordUndoCheckpoint(`Label mode: ${mode}`);
               const next = objectsRef.current.map((o) =>
                 o.session.session_id === sid
@@ -4815,9 +4780,9 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
               );
               objectsRef.current = next;
               setObjects(next);
-            }}
-            onColorAll={(sid, method, solid) => handleColorLayers(sid, method, solid)}
-            onToggleSelectionVisible={(name) => {
+            })}
+            onColorAll={stable("objects.colorAll", (sid, method, solid) => handleColorLayers(sid, method, solid))}
+            onToggleSelectionVisible={stable("objects.toggleSelectionVisible", (name) => {
               recordUndoCheckpoint(`Toggle selection (${name})`);
               const next = {
                 ...selectionsRef.current,
@@ -4828,15 +4793,15 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
               };
               selectionsRef.current = next;
               setSelections(next);
-            }}
-            onDeleteSelection={(name) => {
+            })}
+            onDeleteSelection={stable("objects.deleteSelection", (name) => {
               recordUndoCheckpoint(`Delete (${name})`);
               const next = { ...selectionsRef.current };
               delete next[name];
               selectionsRef.current = next;
               setSelections(next);
-            }}
-            onZoomSelection={(name) => {
+            })}
+            onZoomSelection={stable("objects.zoomSelection", (name) => {
               const sel = selections[name];
               if (sel && sel.residues.length > 0 && activeObject) {
                 viewerRef.current?.zoomTo(
@@ -4844,7 +4809,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                   activeObject.session.session_id
                 );
               }
-            }}
+            })}
           />
 
           {/* Horizontal Splitter between Objects and Representations */}
@@ -4872,15 +4837,40 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
             className="h-1 shrink-0 cursor-row-resize bg-[#362b24] hover:bg-[#c68b59] transition-colors"
           />
 
-          <RepresentationsPanel
+          <div className="flex shrink-0 border-b border-[#46372c] bg-[#1e1815] text-[11px]" role="group" aria-label="Object tools">
+            {["Representations", "Interactions"].map((title, index) => (
+              <button key={title} type="button" aria-pressed={analysis.open === Boolean(index)}
+                onClick={() => analysis.setOpen(Boolean(index))}
+                className={"flex-1 border-b-2 py-1.5 hover:text-[#efbf93] " +
+                  (analysis.open === Boolean(index) ? "border-[#c68b59] text-[#edb98a]" : "border-transparent text-[#bdaea2]")}>
+                {title}
+              </button>
+            ))}
+          </div>
+          {analysis.open ? (
+            <InteractionsPanel key={activeObject?.session.session_id || "none"} analysis={analysis}
+              measurements={measurements} activeId={activeObject?.session.session_id || ""}
+              measuring={mouseMode === "measure"}
+              onStart={stable("interactions.start", (kind) => { setPendingMeasurePt(null); setMeasureKind(kind); setMouseMode("measure"); })} />
+          ) : <RepresentationsPanel
             key={activeObject?.session.session_id || "none"}
             activeObject={activeObject}
             selections={selections}
-            onResetStyle={() =>
+            onResetStyle={stable("reps.reset", () =>
               activeObject &&
               applyVisualPreset(activePresetRef.current, activeObject.session.session_id)
-            }
-            onAddLayer={() => {
+            )}
+            onPreviewLayer={stable("reps.preview", (layerId, patch) => {
+              // Viewer-only, rAF-coalesced by the swatch: no React state, no undo snapshot.
+              for (const o of objectsRef.current) {
+                const layer = o.layers.find((l) => l.id === layerId);
+                if (layer) {
+                  viewerRef.current?.previewLayer(o.session.session_id, { ...layer, ...patch });
+                  return;
+                }
+              }
+            })}
+            onAddLayer={stable("reps.add", () => {
               if (!activeObject) return;
               recordUndoCheckpoint("Add representation layer");
               const next = objectsRef.current.map((o) =>
@@ -4904,8 +4894,8 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
               );
               objectsRef.current = next;
               setObjects(next);
-            }}
-            onUpdateLayer={(layerId, patch) => {
+            })}
+            onUpdateLayer={stable("reps.update", (layerId, patch) => {
               if (!activeObject) return;
               const now = Date.now();
               if (
@@ -4945,8 +4935,8 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
               });
               objectsRef.current = next;
               setObjects(next);
-            }}
-            onDeleteLayer={(layerId) => {
+            })}
+            onDeleteLayer={stable("reps.delete", (layerId) => {
               if (!activeObject) return;
               recordUndoCheckpoint("Delete representation layer");
               const next = objectsRef.current.map((o) => {
@@ -4966,12 +4956,15 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
               });
               objectsRef.current = next;
               setObjects(next);
-            }}
-          />
+            })}
+          />}
         </aside>
       </div>
 
       <StatusBar
+        measureKind={analysis.kind}
+        onMeasureKindChange={setMeasureKind}
+        onOpenInteractions={() => analysis.setOpen(true)}
         mouseMode={mouseMode}
         onMouseModeChange={(m) => {
           setMouseMode(m);
@@ -4993,6 +4986,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         selectedCount={activeSele.length}
         measureCount={measurements.length}
         onClearMeasurements={() => {
+          cancelMeasurement();
           if (measurementsRef.current.length > 0) {
             recordUndoCheckpoint("Clear measurements");
           }
@@ -5005,10 +4999,13 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       <PlotsModal
         open={plotsOpen}
         activeTab={plotsTab}
-        initialCutoff={plotsCutoff}
+        cmCutoff={plotsCutoff}
+        onCutoffChange={setPlotsCutoff}
         sessionId={activeObject?.session.session_id || ""}
         sessionName={activeObject?.session.name || ""}
         sessionVersion={activeObject?.version ?? 0}
+        restoreEpoch={restoreEpoch}
+        pendingSync={syncQueueRef.current}
         editable={Boolean(activeObject?.session.editable)}
         availableSessions={objects.map((o) => ({
           session_id: o.session.session_id,

@@ -234,7 +234,7 @@ export default function MenuBar(props: MenuBarProps) {
     },
     { divider: true },
     { label: "Reset Camera / Zoom All", disabled: !hasActive, onClick: props.onResetCamera },
-    { label: "Clear Distance Measurements", onClick: props.onClearMeasurements },
+    { label: "Clear Measurements", onClick: props.onClearMeasurements },
     {
       label: bgDark ? "Light Background (#f8fafc)" : "Black Background (#000000)",
       onClick: props.onToggleBg,

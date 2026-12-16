@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import math
+import re
 import threading
 from array import array
 from collections import OrderedDict
@@ -54,7 +55,6 @@ _AI_MODEL_MARKERS = (
     "esm2",
     "esm3",
     "boltz",
-    "chai",
     "openfold",
     "omegafold",
     "rosettafold",
@@ -569,6 +569,9 @@ def compute_ramachandran(
     }
 
 
+_DENSE_CONTACT_LIMIT = 1200
+
+
 def compute_contact_map(
     st: gemmi.Structure,
     session_id: str,
@@ -639,9 +642,7 @@ def compute_contact_map(
 
     ca_clean = chain_a.strip()
     cb_clean = chain_b.strip()
-    if not ca_clean and cb_clean:
-        ca_clean = cb_clean
-
+    # Empty X with a named Y is a rectangular all-chains vs Y request.
     if not ca_clean and not cb_clean:
         res_x, coords_x = _collect_chain_res("")
         res_y, coords_y = res_x, coords_x
@@ -684,7 +685,7 @@ def compute_contact_map(
             "contact_count": 0,
         }
 
-    if nx <= 1200 and ny <= 1200:
+    if nx <= _DENSE_CONTACT_LIMIT and ny <= _DENSE_CONTACT_LIMIT:
         diff = coords_y[:, None, :] - coords_x[None, :, :]
         dists = np.linalg.norm(diff, axis=2)
         if symmetric:
@@ -710,27 +711,32 @@ def compute_contact_map(
             "contact_count": contact_count,
         }
 
-    # Sparse vectorized mode for large complexes (> 1200 residues)
+    # Keep the original y-major order, X/Y indices and distance-map halo. Query
+    # one batch at a time so temporary memory scales with neighbors, not nx*ny.
+    from scipy.spatial import cKDTree
+
     max_r = max(float(cutoff), 15.0)
     contacts: list[list[float]] = []
     contact_count = 0
-    chunk = 256
-    for y0 in range(0, ny, chunk):
-        y1 = min(ny, y0 + chunk)
-        diff = coords_y[y0:y1, None, :] - coords_x[None, :, :]
-        d_blk = np.linalg.norm(diff, axis=2)
-        if symmetric:
-            r_idx = np.arange(y0, y1)[:, None]
-            c_idx = np.arange(nx)[None, :]
-            mask = (c_idx > r_idx) & (d_blk <= max_r)
-        else:
-            mask = d_blk <= max_r
-        yi_loc, xi = np.where(mask)
-        for yl, x_i in zip(yi_loc.tolist(), xi.tolist()):
-            d_val = float(d_blk[yl, x_i])
-            if d_val <= cutoff:
-                contact_count += 1
-            contacts.append([int(x_i), int(y0 + yl), round(d_val, 2)])
+    valid_x = np.flatnonzero(np.isfinite(coords_x).all(axis=1))
+    valid_y = np.flatnonzero(np.isfinite(coords_y).all(axis=1))
+    tree = cKDTree(coords_x[valid_x])
+    # Pad only the candidate search. Apply both inclusive thresholds to the
+    # same float64 Euclidean norm as the dense implementation before rounding.
+    radius = np.nextafter(max_r, np.inf)
+    for start in range(0, len(valid_y), 256):
+        rows = valid_y[start:start + 256]
+        neighbors = tree.query_ball_point(coords_y[rows], radius, return_sorted=True)
+        for y, indices in zip(rows, neighbors):
+            if not indices:
+                continue
+            xs = valid_x[indices]
+            if symmetric:
+                xs = xs[xs > y]
+            distances = np.linalg.norm(coords_y[y] - coords_x[xs], axis=1)
+            contact_count += int(np.count_nonzero(distances <= cutoff))
+            contacts.extend([int(x), int(y), round(float(d), 2)]
+                            for x, d in zip(xs, distances) if d <= max_r)
 
     return {
         "session_id": session_id,
@@ -752,11 +758,50 @@ def compute_contact_map(
     }
 
 
+_CHAI_TOKEN = re.compile(r"(?<![a-z0-9])chai(?:[-_]?1)?(?![a-z0-9])", re.I)
+_EXPERIMENT_METHOD = re.compile(r"X[- ]?RAY|ELECTRON|NMR|NEUTRON|FIBER|DIFFRACTION|SOLUTION SCATTERING", re.I)
+_EXPERIMENT_REMARK = re.compile(
+    r"\bRESOLUTION\.?\s*[:=]?\s*[0-9.]+\s+ANGSTROMS?\b"
+    r"|\bR[-_ ]?(?:VALUE|FACTOR|WORK|FREE)\b[^\n:]*[:=]\s*(?:0?\.\d+|1\.0+)", re.I
+)
+
+
+def _has_experimental_data(st: gemmi.Structure) -> bool:
+    if st.resolution > 0 or any(_EXPERIMENT_METHOD.search(e.method) for e in st.meta.experiments):
+        return True
+    if any(ref.resolution_high > 0 or any(0 < r <= 1 for r in (ref.r_all, ref.r_free, ref.r_work))
+           for ref in st.meta.refinement):
+        return True
+    for key, value in st.info.items():
+        field = key.lower()
+        if field.startswith("_exptl.method") and _EXPERIMENT_METHOD.search(value):
+            return True
+        if field in {"_refine.ls_d_res_high", "_reflns.d_resolution_high", "_refine.ls_r_factor_r_work",
+                     "_refine.ls_r_factor_r_free", "_refine.ls_r_factor_obs"}:
+            try:
+                if float(value) > 0:
+                    return True
+            except ValueError:
+                pass  # Unknown CIF values such as '?' and '.' carry no evidence.
+    return any(_EXPERIMENT_REMARK.search(line) for line in st.raw_remarks)
+
+
+def _unit_confidence(values: list[float]) -> bool:
+    return bool(values) and min(values) >= 0.0 and max(values) <= 1.05
+
+
+def _confidence_values(values: list[float]) -> list[float]:
+    scale = 100.0 if _unit_confidence(values) else 1.0
+    return [min(100.0, max(0.0, v * scale)) for v in values]
+
+
 def _detect_bfactor_mode(
     st: gemmi.Structure, name: str, source_path: str, b_vals: list[float]
 ) -> Literal["plddt", "bfactor"]:
+    if _has_experimental_data(st):
+        return "bfactor"
     combined = f"{name} {source_path}".lower()
-    if any(m in combined for m in _AI_MODEL_MARKERS):
+    if _CHAI_TOKEN.search(combined) or any(m in combined for m in _AI_MODEL_MARKERS):
         return "plddt"
 
     meta_tokens: list[str] = [st.name or ""]
@@ -769,14 +814,13 @@ def _detect_bfactor_mode(
     except Exception:
         pass
     st_meta = " ".join(meta_tokens).lower()
-    if any(
+    if _CHAI_TOKEN.search(st_meta) or any(
         m in st_meta
         for m in (
             "alphafold",
             "colabfold",
             "esmfold",
             "boltz",
-            "chai",
             "openfold",
             "omegafold",
             "rosettafold",
@@ -798,7 +842,7 @@ def _detect_bfactor_mode(
         and max_b <= 100.05
         and not st.cell.is_crystal()
         and float(st.resolution or 0.0) == 0.0
-        and (med_b >= 68.0 or pct_ge_70 >= 0.55)
+        and (med_b >= 68.0 or pct_ge_70 >= 0.55 or (max_b > 0 and _unit_confidence(b_vals)))
     ):
         return "plddt"
     return "bfactor"
@@ -813,6 +857,14 @@ def structure_content_fingerprint(st: gemmi.Structure) -> str:
     transform, undo/redo, sync) changes the digest, so a cache keyed on it can never go stale.
     """
     h = hashlib.blake2b(digest_size=20)
+    # Cell, refinement and header-only edits can change confidence mode or SS
+    # without changing any coordinates or atom properties.
+    h.update(repr((st.cell.parameters, st.resolution,
+                   [e.method for e in st.meta.experiments],
+                   [(r.resolution_high, r.r_all, r.r_free, r.r_work) for r in st.meta.refinement],
+                   [(str(hx.start), str(hx.end), hx.pdb_helix_class.value) for hx in st.helices],
+                   [(str(s.start), str(s.end)) for sheet in st.sheets for s in sheet.strands]
+                   )).encode("utf-8"))
     h.update(f"{st.name}\x1f{len(st)}\x1e".encode("utf-8", "replace"))
     try:
         for k, v in sorted(st.info.items()):
@@ -984,6 +1036,10 @@ def _compute_residue_profiles_uncached(
 
     n_res = len(residues_out)
     bfactor_mode = _detect_bfactor_mode(st, name, source_path, b_vals)
+    if bfactor_mode == "plddt":
+        b_vals = _confidence_values(b_vals)
+        for row, value in zip(residues_out, b_vals):
+            row["bfactor"] = round(value, 2)
     ss_pct = {k: round((100.0 * v / n_res) if n_res else 0.0, 2) for k, v in ss_counts.items()}
     mean_b = round(sum(b_vals) / n_res, 2) if n_res else 0.0
     mean_sasa = round(sum(r["sasa"] for r in residues_out) / n_res, 2) if n_res else 0.0
@@ -1036,11 +1092,8 @@ def compute_plddt_summary(st: gemmi.Structure) -> dict[str, Any]:
     if not raw_vals:
         return compute_plddt_summary(gemmi.Structure())
 
-    max_v = max(raw_vals)
-    min_v = min(raw_vals)
-    # Handle normalized [0, 1] B-factors transparently if someone encoded pLDDT as 0..1
-    is_unit = 0.0 <= min_v and max_v <= 1.05
-    vals = [min(100.0, max(0.0, v * 100.0 if is_unit else v)) for v in raw_vals]
+    is_unit = _unit_confidence(raw_vals)
+    vals = _confidence_values(raw_vals)
     n = len(vals)
     c_vh = sum(1 for v in vals if v >= 90.0)
     c_cf = sum(1 for v in vals if 70.0 <= v < 90.0)

@@ -1,4 +1,5 @@
-import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
+import { layerOwner, patchAtomStyle, styleChanges } from "../../lib/viewerStyle";
+import { memo, forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import * as $3Dmol from "3dmol";
 import {
@@ -16,6 +17,13 @@ import {
   type View8,
 } from "../../lib/cameraMath";
 import { findViewerGlContext, readGpuInfo, type GpuDiagnosticInfo } from "../../lib/gpuInfo";
+import { atomLabel, type InteractionLine } from "../../lib/interactions";
+import {
+  measurementLabel,
+  measurementObjectIds,
+  type DistanceMeasurement,
+  type PickedMeasurePoint,
+} from "../../lib/measurements";
 import {
   clampMenuPosition,
   isRenderInertSele,
@@ -42,7 +50,9 @@ import {
   type SelectionContext,
 } from "../../lib/selection";
 import type {
+  AtomRef,
   EditorChain,
+  InteractionPair,
   MouseMode,
   NamedSelection,
   ResidueKey,
@@ -51,17 +61,12 @@ import type {
   WorkbenchRepLayer,
 } from "../../types/api";
 
-export interface DistanceMeasurement {
-  name?: string;
-  a: { x: number; y: number; z: number; label: string };
-  b: { x: number; y: number; z: number; label: string };
-  distance: number;
-}
-
+export type { DistanceMeasurement } from "../../lib/measurements";
 export type { GpuDiagnosticInfo } from "../../lib/gpuInfo";
 export { classifyGpuRenderer } from "../../lib/gpuInfo";
 
 export interface WorkbenchViewerHandle {
+  previewLayer: (sid: string, layer: WorkbenchRepLayer) => void;
   zoomTo: (spec?: Record<string, any>, sessionId?: string) => void;
   center: (spec?: Record<string, any>, sessionId?: string) => void;
   orient: (sessionId?: string, spec?: Record<string, any>) => void;
@@ -77,13 +82,15 @@ export interface WorkbenchViewerHandle {
   resize: () => void;
   getGpuInfo: () => GpuDiagnosticInfo | null;
   resolveSelection: (expr: string, sessionId?: string) => ResidueKey[];
+  resolveAtoms: (expr: string, sessionId: string) => AtomRef[];
+  focusInteraction: (pair: InteractionPair) => void;
   resolveSelectionForSave: (expr: string, sessionId?: string) => ResidueKey[];
   countSelection: (expr: string, sessionId?: string) => { atoms: number; residues: number };
   firstAtomPoint: (
     expr: string,
     sessionId?: string,
     preferredAtom?: "CA" | "CB"
-  ) => { x: number; y: number; z: number; label: string } | null;
+  ) => PickedMeasurePoint | null;
   capturePngDataUrl: (highRes?: boolean) => string | null;
 }
 
@@ -97,6 +104,8 @@ interface WorkbenchViewerProps {
   showAxes?: boolean;
   activePreset?: VisualPreset;
   measurements: DistanceMeasurement[];
+  interactionLines: InteractionLine[];
+  focusedInteraction: InteractionLine | null;
   onPickAtom: (info: {
     sessionId: string;
     icode: string;
@@ -110,7 +119,7 @@ interface WorkbenchViewerProps {
     b: number;
     elem: string;
   }) => void;
-  onMeasurePoint: (pt: { x: number; y: number; z: number; label: string }) => void;
+  onMeasurePoint: (pt: PickedMeasurePoint) => void;
   onDropFiles: (files: File[]) => void;
   onWarning: (msg: string) => void;
   onShowAllObjects?: () => void;
@@ -291,6 +300,56 @@ function clearAtomStyleKeys(
   }
 }
 
+function atomReference(atom: any, sid: string, picked = false): AtomRef {
+  // PDB retains explicit blank codes. 3Dmol's CIF parser drops these fields,
+  // so supply XYZ to validate identity without assuming a blank conformer.
+  const alt = atom.altLoc ?? atom.altloc;
+  const checkPosition = picked || alt == null || atom.icode == null;
+  const chain = String(atom.chain ?? "").trim();
+  return {
+    sid,
+    chain: chain === "''" || chain === '""' ? "" : chain,
+    seq: Number(atom.resi ?? 0),
+    ...(atom.icode != null && { icode: String(atom.icode).trim() }),
+    name: String(atom.atom ?? "").trim(),
+    ...(alt != null && { altloc: String(alt).trim() }),
+    ...(checkPosition && { xyz: [Number(atom.x), Number(atom.y), Number(atom.z)] }),
+  };
+}
+
+function measurePoint(atom: any, sid: string): PickedMeasurePoint {
+  const ref = atomReference(atom, sid, true);
+  const xyz = { x: Number(atom.x), y: Number(atom.y), z: Number(atom.z) };
+  const label = atomLabel({ ...ref, ...xyz, resname: String(atom.resn ?? "") });
+  return { ...xyz, label, atom: ref };
+}
+
+type Position = { x: number; y: number; z: number };
+
+function midpoint(a: Position, b: Position): Position {
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, z: (a.z + b.z) / 2 };
+}
+
+function addDashes(shape: any, start: Position, end: Position, color: string, radius: number) {
+  const length = Math.hypot(end.x - start.x, end.y - start.y, end.z - start.z);
+  if (length < 1e-6) {
+    // Coincident atoms can be the most severe clashes.
+    shape.addSphere({ center: start, color, radius: 0.3 });
+    return;
+  }
+  // Five dashes with four gaps, as in the original distance tool.
+  shape.addDashedCylinder({
+    start, end, radius, color, fromCap: 1, toCap: 1,
+    dashLength: length / 9, gapLength: length / 9,
+  });
+}
+
+function contactColor({ kind, pair }: InteractionLine): string {
+  if (kind === "hbonds") return "#22d3ee";
+  if (kind === "saltbridges") return "#fb923c";
+  return pair.severity === "severe" ? "#ff2294" : "#ff4343";
+}
+
 const BG_MENU_CHOICES: Array<{ label: string; hex: string; swatchClass: string }> = [
   { label: "Black", hex: "#000000", swatchClass: "bg-black" },
   { label: "Espresso", hex: "#0e0b0a", swatchClass: "bg-[#0e0b0a]" },
@@ -309,6 +368,8 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
       showAxes = true,
       activePreset = "pymol",
       measurements,
+      interactionLines,
+      focusedInteraction,
       onPickAtom,
       onMeasurePoint,
       onDropFiles,
@@ -335,6 +396,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
     const viewerRef = useRef<any>(null);
     const glModelsRef = useRef<Map<string, { glModel: any; version: number; clickable?: boolean }>>(new Map());
     const renderGenRef = useRef(0);
+    const layerUpdates = useRef(new Map<string, Map<string, (layer: WorkbenchRepLayer) => boolean>>());
     const rockRafRef = useRef<number | null>(null);
     const rockActiveRef = useRef(false);
     const spinRafRef = useRef<number | null>(null);
@@ -354,7 +416,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
     bgColorRef.current = bgColor;
     const suspendResizeRef = useRef(Boolean(suspendResize));
     suspendResizeRef.current = Boolean(suspendResize);
-    const pendingResizeRef = useRef(false);
+    const dragActiveRef = useRef(false);
     const scheduleResizeRef = useRef<(() => void) | null>(null);
     const spinInertiaRef = useRef(spinInertia);
     spinInertiaRef.current = spinInertia;
@@ -705,10 +767,9 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
       animRafRef.current = requestAnimationFrame(step);
     };
 
-    const performZoom = (spec?: Record<string, any>, sessionId?: string) => {
+    const zoomToPoints = (atoms: Position[], sceneSpan: number) => {
       const viewer = viewerRef.current;
       if (!viewer) return;
-      const { atoms, sceneSpan } = collectCameraAtoms(spec, sessionId);
       if (atoms.length === 0) return;
       const curView = readNormalizedView(viewer);
       const curQ: Quat4 = [curView[4], curView[5], curView[6], curView[7]];
@@ -722,6 +783,11 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         durationMs: 450,
         targetSlab: slabChangedRef.current ? undefined : [Math.min(-span * 2, -60), Math.max(span * 2, 60)],
       });
+    };
+
+    const performZoom = (spec?: Record<string, any>, sessionId?: string) => {
+      const { atoms, sceneSpan } = collectCameraAtoms(spec, sessionId);
+      zoomToPoints(atoms, sceneSpan);
     };
 
     const performOrient = (spec?: Record<string, any>, sessionId?: string) => {
@@ -892,7 +958,11 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
       viewerRef.current = viewer;
       updateGizmoFromView(viewer.getView?.());
 
+      // GLViewer installs a second, unthrottled observer on this same element.
+      // Its per-instance handle is optional across 3Dmol versions.
+      (viewer as any).divwatcher?.disconnect?.();
       let resizeRaf: number | null = null;
+      let lastWidth = -1, lastHeight = -1;
       const triggerViewerResize = () => {
         try {
           viewer.resize();
@@ -905,21 +975,18 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
       // Single coalescing scheduler shared by the ResizeObserver and the post-drag flush, so a
       // drag end that also fires the observer still resizes the WebGL framebuffer only once.
       const scheduleResize = () => {
-        pendingResizeRef.current = false;
-        if (resizeRaf !== null) return;
+        if (suspendResizeRef.current || resizeRaf !== null) return;
         resizeRaf = requestAnimationFrame(() => {
           resizeRaf = null;
+          if (suspendResizeRef.current) return;
+          lastWidth = containerEl.clientWidth;
+          lastHeight = containerEl.clientHeight;
           triggerViewerResize();
         });
       };
       scheduleResizeRef.current = scheduleResize;
       const ro = new ResizeObserver(() => {
-        if (suspendResizeRef.current) {
-          // Defer WebGL framebuffer resize completely until the layout drag finishes.
-          pendingResizeRef.current = true;
-          return;
-        }
-        scheduleResize();
+        if (lastWidth !== containerEl.clientWidth || lastHeight !== containerEl.clientHeight) scheduleResize();
       });
       ro.observe(containerEl);
 
@@ -932,19 +999,18 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         if (resizeRaf !== null) cancelAnimationFrame(resizeRaf);
         resizeRaf = null;
         scheduleResizeRef.current = null;
-        pendingResizeRef.current = false;
+        layerUpdates.current.clear();
+        previousScene.current = null;
         ro.disconnect();
         glModelsRef.current.clear();
         viewerRef.current = null;
       };
     }, []);
 
-    // When a layout drag ends, flush a pending resize through the shared scheduler (coalesced with
-    // any ResizeObserver callback in the same frame). Drags that never changed the canvas size
-    // (e.g. moving the floating console) cause no resize at all.
-    useEffect(() => {
-      if (suspendResize || !pendingResizeRef.current) return;
-      scheduleResizeRef.current?.();
+    // Flush even when pointerup beats the first ResizeObserver notification.
+    useLayoutEffect(() => {
+      if (dragActiveRef.current && !suspendResize) scheduleResizeRef.current?.();
+      dragActiveRef.current = suspendResize;
     }, [suspendResize]);
 
     // Inertial spin must never keep the GPU busy in the background: stop it when the Workbench
@@ -1012,10 +1078,28 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
     // (sele) dot tone depends only on light vs. dark background, so the full restyle re-runs on a
     // light/dark flip, not on every background color change.
     const seleOnLightBg = isLightBg(bgColor);
+    const scene = { objects, activeSessionId, renderSelections, activePreset, seleOnLightBg };
+    const previousScene = useRef<typeof scene | null>(null);
 
     useEffect(() => {
       const viewer = viewerRef.current;
       if (!viewer) return;
+      const last = previousScene.current;
+      previousScene.current = scene;
+      if (last && last.activeSessionId === activeSessionId && last.renderSelections === renderSelections &&
+          last.activePreset === activePreset && last.seleOnLightBg === seleOnLightBg) {
+        const changes = styleChanges(last.objects, objects);
+        if (changes) {
+          let dirty = false;
+          for (const { obj, layer } of changes) {
+            const apply = layerUpdates.current.get(obj.session.session_id)?.get(layer.id);
+            if (apply?.(layer)) dirty = true;
+          }
+          if (dirty) viewer.render();
+          return;
+        }
+      }
+      layerUpdates.current.clear();
       const selections = renderSelections;
       const seleDotColor = seleDotColorFor(seleOnLightBg);
 
@@ -1052,10 +1136,9 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         }
       }
 
-      // Re-render all representations, surfaces, selections, labels, and measurements
+      // Overlay geometry has its own effect so row focus never restyles the models.
       viewer.removeAllSurfaces();
       viewer.removeAllLabels();
-      viewer.removeAllShapes();
 
       const selCtx: SelectionContext = { namedSelections: selections };
 
@@ -1066,39 +1149,8 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
 
         glModel.setStyle({}, {});
 
-        // Clickable handler (skip 10k+ atom iteration when already in the desired state)
-        const clickable = mouseMode !== "rotate";
-        if (entry.clickable !== clickable && (entry.clickable !== undefined || clickable)) {
-          glModel.setClickable({}, clickable, (atom: any) => {
-            if (!atom) return;
-            const modeNow = callbacksRef.current.mouseMode;
-            atomHitRef.current = true;
-            if (modeNow === "pick") {
-              callbacksRef.current.onPickAtom({
-                sessionId: obj.session.session_id,
-                icode: String(atom.icode ?? "").trim(),
-                atom: String(atom.atom || ""),
-                resn: String(atom.resn || ""),
-                resi: Number(atom.resi || 0),
-                chain: String(atom.chain || ""),
-                x: Number(atom.x || 0),
-                y: Number(atom.y || 0),
-                z: Number(atom.z || 0),
-                b: Number(atom.b || 0),
-                elem: String(atom.elem || ""),
-              });
-            } else if (modeNow === "measure") {
-              callbacksRef.current.onMeasurePoint({
-                x: Number(atom.x || 0),
-                y: Number(atom.y || 0),
-                z: Number(atom.z || 0),
-                label: `${atom.chain || ""}:${atom.resn || ""}${atom.resi || ""}.${atom.atom || ""}`,
-              });
-            }
-          });
-        }
-        entry.clickable = clickable;
-
+        const updates = new Map<string, (layer: WorkbenchRepLayer) => boolean>();
+        layerUpdates.current.set(obj.session.session_id, updates);
         if (!obj.visible) continue;
 
         const isSmallMol = SMALL_MOL_FORMATS.has(obj.session.format.toLowerCase());
@@ -1148,7 +1200,23 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
           }
           selSpecRef = selSpec;
 
-          const colProps = buildLayerColorProps(layer, obj);
+          const color = buildLayerColorProps(layer, obj);
+          const colProps = { ...color, [layerOwner]: layer.id };
+          let current = layer;
+          let surfaceId: number | undefined;
+          const applySurface = () => viewer.setSurfaceMaterialStyle(surfaceId, {
+            opacity: current.opacity, ...buildLayerColorProps(current, obj),
+          });
+          const keys = isSmallMol || layer.method === "ball_stick" ? ["stick", "sphere"] : [layer.method];
+          updates.set(layer.id, next => {
+            if (next.opacity === current.opacity && next.solidColor === current.solidColor) return false;
+            current = next;
+            if (surfaceId !== undefined) applySurface();
+            else patchAtomStyle(glModel, layer.id, keys, {
+              opacity: next.opacity, ...buildLayerColorProps(next, obj),
+            });
+            return true;
+          });
 
           if (layer.method === "surface") {
             const surfIdx = visibleSurfaceLayers.findIndex((sl) => sl.id === layer.id);
@@ -1173,8 +1241,8 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
               obj.session.counts.atoms > 25000
                 ? $3Dmol.SurfaceType.VDW
                 : $3Dmol.SurfaceType.SES;
-            const surfStyle = { opacity: layer.opacity, ...colProps };
-            viewer.addSurface(
+            const surfStyle = { opacity: layer.opacity, ...color };
+            surfaceId = viewer.addSurface(
               surfType,
               surfStyle,
               { model: glModel, ...effectiveSurfSpec },
@@ -1182,6 +1250,8 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
               undefined,
               () => {
                 if (renderGenRef.current === gen && viewerRef.current) {
+                  // A material edit may have landed while workers were still meshing.
+                  if (current !== layer) applySurface();
                   viewerRef.current.render();
                 }
               }
@@ -1362,35 +1432,78 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         }
       }
 
-      // Dashed distance measurements
-      for (const m of measurements) {
-        const segments = 9;
-        for (let idx = 0; idx < segments; idx += 2) {
-          const t0 = idx / segments;
-          const t1 = Math.min(1, (idx + 1) / segments);
-          viewer.addCylinder({
-            start: {
-              x: m.a.x + (m.b.x - m.a.x) * t0,
-              y: m.a.y + (m.b.y - m.a.y) * t0,
-              z: m.a.z + (m.b.z - m.a.z) * t0,
-            },
-            end: {
-              x: m.a.x + (m.b.x - m.a.x) * t1,
-              y: m.a.y + (m.b.y - m.a.y) * t1,
-              z: m.a.z + (m.b.z - m.a.z) * t1,
-            },
-            radius: 0.06,
-            color: "#facc15",
-            fromCap: 1,
-            toCap: 1,
+      if (wasEmptyScene && addedNewModel && objects.length > 0) {
+        viewer.zoomTo();
+      }
+      viewer.render();
+      updateGizmoFromView(viewer.getView?.());
+    }, [objects, activeSessionId, renderSelections, activePreset, seleOnLightBg]);
+
+    // The callback reads current mode and handlers through refs. Switching
+    // between pick and measure therefore does not rebind any atoms.
+    useEffect(() => {
+      let changed = false;
+      for (const obj of objects) {
+        const entry = glModelsRef.current.get(obj.session.session_id);
+        if (!entry) continue;
+        const clickable = mouseMode !== "rotate";
+        if (entry.clickable !== clickable && (entry.clickable !== undefined || clickable)) {
+          changed = true;
+          entry.glModel.setClickable({}, clickable, (atom: any) => {
+            if (!atom) return;
+            const modeNow = callbacksRef.current.mouseMode;
+            atomHitRef.current = true;
+            if (modeNow === "pick") {
+              callbacksRef.current.onPickAtom({
+                sessionId: obj.session.session_id,
+                icode: String(atom.icode ?? "").trim(),
+                atom: String(atom.atom || ""),
+                resn: String(atom.resn || ""),
+                resi: Number(atom.resi || 0),
+                chain: String(atom.chain || ""),
+                x: Number(atom.x || 0),
+                y: Number(atom.y || 0),
+                z: Number(atom.z || 0),
+                b: Number(atom.b || 0),
+                elem: String(atom.elem || ""),
+              });
+            } else if (modeNow === "measure") {
+              callbacksRef.current.onMeasurePoint(measurePoint(atom, obj.session.session_id));
+            }
           });
         }
-        viewer.addLabel(`${m.name ? `${m.name}: ` : ""}${m.distance.toFixed(2)} Å`, {
-          position: {
-            x: (m.a.x + m.b.x) / 2,
-            y: (m.a.y + m.b.y) / 2,
-            z: (m.a.z + m.b.z) / 2,
-          },
+        entry.clickable = clickable;
+
+      }
+      if (changed) viewerRef.current?.render();
+    }, [objects, mouseMode]);
+
+    // Keep the labels in sync with removeAllLabels above, including on a restyle.
+    const measuredShapes = useRef<Array<{ shape: any; label: any }>>([]);
+    const lastMeasurements = useRef<{ generation: number; values: DistanceMeasurement[] } | null>(null);
+    useEffect(() => {
+      const viewer = viewerRef.current;
+      if (!viewer) return;
+      const last = lastMeasurements.current;
+      if (last && last.generation === renderGenRef.current &&
+          last.values.length === measurements.length && last.values.every((m, i) => m === measurements[i])) return;
+      lastMeasurements.current = { generation: renderGenRef.current, values: measurements };
+      const previous = measuredShapes.current;
+      for (const { shape, label } of previous) {
+        viewer.removeShape(shape);
+        viewer.removeLabel(label);
+      }
+      measuredShapes.current = [];
+      const visibleIds = new Set(objects.filter((o) => o.visible).map((o) => o.session.session_id));
+      for (const m of measurements) {
+        if (m.visible === false || !measurementObjectIds(m).every((sid) => visibleIds.has(sid))) continue;
+        const shape = viewer.addShape({ color: "#facc15" });
+        addDashes(shape, m.a, m.b, "#facc15", 0.06);
+        if (m.c) addDashes(shape, m.b, m.c, "#facc15", 0.06);
+        if (m.c && m.d) addDashes(shape, m.c, m.d, "#facc15", 0.06);
+        const position = m.kind === "angle" ? m.b : m.c ? midpoint(m.b, m.c) : midpoint(m.a, m.b);
+        const label = viewer.addLabel(measurementLabel(m), {
+          position: { x: position.x, y: position.y, z: position.z },
           font: "Consolas",
           fontSize: 12,
           fontColor: "#fef08a",
@@ -1398,17 +1511,57 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
           backgroundOpacity: 0.85,
           borderColor: "#facc15",
           borderThickness: 1,
-        });
+        }, undefined, true);
+        measuredShapes.current.push({ shape, label });
       }
+      if (previous.length || measuredShapes.current.length) viewer.render();
+    }, [objects, activeSessionId, renderSelections, measurements, activePreset, seleOnLightBg]);
 
-      if (wasEmptyScene && addedNewModel && objects.length > 0) {
-        viewer.zoomTo();
+    const contactShapes = useRef<any[]>([]);
+    useEffect(() => {
+      const viewer = viewerRef.current;
+      if (!viewer) return;
+      const previous = contactShapes.current;
+      for (const shape of previous) viewer.removeShape(shape);
+      contactShapes.current = [];
+      // GLShape scans its growing vertex buffer after every append. Small batches
+      // bound this cost without allocating a separate WebGL mesh for each dash.
+      const batches = new Map<string, { shape: any; size: number }>();
+      for (const line of interactionLines) {
+        const color = contactColor(line);
+        let batch = batches.get(color);
+        if (!batch || batch.size >= 16) {
+          batch = { shape: viewer.addShape({ color }), size: 0 };
+          contactShapes.current.push(batch.shape);
+          batches.set(color, batch);
+        }
+        addDashes(batch.shape, line.pair.a, line.pair.b, color, 0.065);
+        batch.size++;
+      }
+      if (previous.length || contactShapes.current.length) viewer.render();
+    }, [interactionLines]);
+
+    const focusedShape = useRef<any>(null);
+    useEffect(() => {
+      const viewer = viewerRef.current;
+      if (!viewer || (!focusedInteraction && !focusedShape.current)) return;
+      viewer.removeShape(focusedShape.current);
+      focusedShape.current = null;
+      if (focusedInteraction) {
+        const { a, b } = focusedInteraction.pair;
+        const color = contactColor(focusedInteraction);
+        const shape = viewer.addShape({ color });
+        addDashes(shape, a, b, color, 0.125);
+        for (const center of [a, b]) shape.addSphere({ center, color, radius: 0.42 });
+        focusedShape.current = shape;
       }
       viewer.render();
-      updateGizmoFromView(viewer.getView?.());
-    }, [objects, activeSessionId, renderSelections, mouseMode, measurements, activePreset, seleOnLightBg]);
+    }, [focusedInteraction]);
 
     useImperativeHandle(ref, () => ({
+      previewLayer(sid, layer) {
+        if (layerUpdates.current.get(sid)?.get(layer.id)?.(layer)) viewerRef.current?.render();
+      },
       zoomTo(spec?: Record<string, any>, sessionId?: string) {
         performZoom(spec, sessionId);
       },
@@ -1525,14 +1678,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         viewer.render();
       },
       resize() {
-        const viewer = viewerRef.current;
-        if (!viewer) return;
-        try {
-          viewer.resize();
-          viewer.render();
-        } catch {
-          // ignore
-        }
+        scheduleResizeRef.current?.();
       },
       getGpuInfo(): GpuDiagnosticInfo | null {
         const viewer = viewerRef.current as any;
@@ -1551,6 +1697,16 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         const spec = parseSelectionExpr(expr, { namedSelections: selections });
         const atoms = entry.glModel.selectedAtoms(spec);
         return extractResidueKeysFromAtoms(atoms);
+      },
+      resolveAtoms(expr: string, sessionId: string): AtomRef[] {
+        const entry = glModelsRef.current.get(sessionId);
+        if (!entry) throw new Error("Object is no longer available in the viewer.");
+        const spec = parseSelectionExpr(expr, { namedSelections: selections });
+        return entry.glModel.selectedAtoms(spec).map((atom: any) => atomReference(atom, sessionId));
+      },
+      focusInteraction(pair: InteractionPair) {
+        stopSpin();
+        zoomToPoints([pair.a, pair.b], pair.distance);
       },
       resolveSelectionForSave(expr: string, sessionId?: string): ResidueKey[] {
         const targetId = sessionId || activeSessionId;
@@ -1592,12 +1748,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
           atoms.find((a: any) => String(a?.atom || "") === preferredAtom) ||
           atoms.find((a: any) => String(a?.atom || "") === "CA") ||
           atoms[0];
-        return {
-          x: Number(chosen.x || 0),
-          y: Number(chosen.y || 0),
-          z: Number(chosen.z || 0),
-          label: `${chosen.chain || ""}:${chosen.resn || ""}${chosen.resi || ""}.${chosen.atom || ""}`,
-        };
+        return measurePoint(chosen, targetId);
       },
       capturePngDataUrl(highRes = false): string | null {
         const viewer = viewerRef.current;
@@ -1736,7 +1887,8 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         }}
         className="relative flex-1 min-h-[280px] bg-black"
       >
-        <div ref={containerRef} className="h-full w-full" />
+        <div ref={containerRef} className="h-full w-full"
+          style={suspendResize ? { userSelect: "none", pointerEvents: "none" } : undefined} />
         {loadingMessage && (
           <div
             data-testid="viewer-loading-indicator"
@@ -1930,4 +2082,4 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
   }
 );
 
-export default WorkbenchViewer;
+export default memo(WorkbenchViewer);

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useReducer, useMemo, useRef, useState } from "react";
+import { canExportPlot, CONTACT_CUTOFF, contactScope, CONTOUR_NOTE, hasProfileRows, PlotRequests, plotCacheKeys, plotLifetime, plotSizeChanged, profileTrack, RSA_MAX } from "../../lib/plotsStability";
 import Plotly from "plotly.js-dist-min";
 import {
   Box,
@@ -40,10 +41,13 @@ interface PlotsModalProps {
   open: boolean;
   standalone?: boolean;
   activeTab: PlotTabKind;
-  initialCutoff?: number;
+  cmCutoff: number;
+  onCutoffChange: (value: number) => void;
   sessionId: string;
   sessionName: string;
   sessionVersion: number;
+  pendingSync?: Promise<void>;
+  restoreEpoch?: number;
   editable: boolean;
   availableSessions?: EditorSessionBrief[];
   onSelectSession?: (sid: string) => void;
@@ -411,12 +415,7 @@ function buildContactMapFigure(
   }
 
   const modeTitle = cmMode === "binary" ? `Contacts <= ${cmCutoff.toFixed(1)} Å` : "Distance (Å)";
-  const scopeLabel =
-    cmData.chain_a && cmData.chain_b && cmData.chain_a !== cmData.chain_b
-      ? `${cmData.chain_a} vs ${cmData.chain_b}`
-      : cmData.chain_a
-        ? `Chain ${cmData.chain_a}`
-        : "All Chains";
+  const scopeLabel = contactScope(cmData.chain_a, cmData.chain_b);
 
   return {
     traces,
@@ -493,7 +492,7 @@ function buildResidueProfilesFigure(
     profMetricOverride === "auto" ? profData.bfactor_mode : profMetricOverride;
   const isPlddt = effectiveMode === "plddt";
   const rows = profData.residues;
-  const xIdx = rows.map((_, i) => i + 1);
+  const xIdx = profileTrack(rows, rows.map((_, i) => i + 1));
   const custom = rows.map((r) => ({ chain: r.chain, seq: r.seq, icode: r.icode, resn: r.resn }));
   const labels = rows.map(
     (r) =>
@@ -507,9 +506,10 @@ function buildResidueProfilesFigure(
     mode: "lines+markers",
     name: isPlddt ? "pLDDT (0–100)" : "B-Factor (Å²)",
     x: xIdx,
-    y: rows.map((r) => r.bfactor),
-    customdata: custom,
-    text: labels,
+    y: profileTrack(rows, rows.map((r) => r.bfactor)),
+    customdata: profileTrack(rows, custom),
+    text: profileTrack(rows, labels),
+    connectgaps: false,
     hoverinfo: "text",
     xaxis: "x",
     yaxis: "y",
@@ -517,7 +517,7 @@ function buildResidueProfilesFigure(
     marker: {
       size: 4,
       color: isPlddt
-        ? rows.map((r) =>
+        ? profileTrack(rows, rows.map((r) =>
             r.bfactor >= 90
               ? "#0053D6"
               : r.bfactor >= 70
@@ -525,7 +525,7 @@ function buildResidueProfilesFigure(
                 : r.bfactor >= 50
                   ? "#FFDB13"
                   : "#FF7D45"
-          )
+          ))
         : "#d9a06c",
     },
   };
@@ -537,9 +537,10 @@ function buildResidueProfilesFigure(
     fillcolor: "rgba(38, 230, 38, 0.14)",
     name: profSurfaceMode === "rsa" ? "RSA" : "SASA (Å²)",
     x: xIdx,
-    y: rows.map((r) => (profSurfaceMode === "rsa" ? r.rsa : r.sasa)),
-    customdata: custom,
-    text: labels,
+    y: profileTrack(rows, rows.map((r) => (profSurfaceMode === "rsa" ? r.rsa : r.sasa))),
+    customdata: profileTrack(rows, custom),
+    text: profileTrack(rows, labels),
+    connectgaps: false,
     hoverinfo: "text",
     xaxis: "x2",
     yaxis: "y2",
@@ -617,7 +618,7 @@ function buildResidueProfilesFigure(
   }
 
   const metricLabel = isPlddt ? "pLDDT (0–100)" : "B-Factor (Å²)";
-  const surfLabel = profSurfaceMode === "rsa" ? "RSA (0–1)" : "SASA (Å²)";
+  const surfLabel = profSurfaceMode === "rsa" ? `RSA (0–${RSA_MAX})` : "SASA (Å²)";
 
   return {
     traces: [topTrace, botTrace],
@@ -653,6 +654,7 @@ function buildResidueProfilesFigure(
       },
       yaxis2: {
         title: { text: surfLabel },
+        range: profSurfaceMode === "rsa" ? [0, RSA_MAX] : undefined,
         domain: [0.0, 0.44],
         gridcolor: "#29201b",
         linecolor: "#362b24",
@@ -665,14 +667,84 @@ function buildResidueProfilesFigure(
   };
 }
 
+// Keep only one result per tab. An old response is never visible during the
+// commit that switches session, revision or contact parameters.
+function usePlotResult<T>(key: string) {
+  const [entry, setEntry] = useState<{ key: string; data: T } | null>(null);
+  useLayoutEffect(() => {
+    setEntry(old => old?.key === key ? old : null);
+  }, [key]);
+  return [entry?.key === key ? entry.data : null, (data: T) => setEntry({ key, data })] as const;
+}
+
+type RenderedPlot = { element: HTMLDivElement; figure: PlotlyFigure };
+type PlotNode = { current: RenderedPlot | null };
+
+function PlotHost({ figure, node, onClick, onError, onReady }: {
+  figure: PlotlyFigure | null;
+  node: PlotNode;
+  onClick: (ev: any) => void;
+  onError: (message: string) => void;
+  onReady: () => void;
+}) {
+  const host = useRef<HTMLDivElement>(null);
+  const click = useRef(onClick);
+  click.current = onClick;
+  useLayoutEffect(() => {
+    const parent = host.current;
+    if (!parent || !figure) return;
+    const el = document.createElement("div");
+    el.className = "h-full w-full";
+    parent.appendChild(el);
+    const lifetime = plotLifetime(() => Plotly.purge(el));
+    let width = el.clientWidth, height = el.clientHeight;
+    let observer: ResizeObserver | undefined;
+    const resize = () => {
+      const w = el.clientWidth, h = el.clientHeight;
+      if (node.current?.element !== el || !plotSizeChanged(w, h, width, height)) return;
+      width = w;
+      height = h;
+      void Plotly.Plots.resize(el).catch(() => {
+        // A pending resize may race a tab being hidden. Retry on reveal.
+        width = height = 0;
+      });
+    };
+    const initialize = async () => {
+      try {
+        await Plotly.newPlot(el, figure.traces, figure.layout, { displaylogo: false });
+        if (!lifetime.settled()) return;
+        (el as any).on("plotly_click", (ev: any) => click.current(ev));
+        node.current = { element: el, figure };
+        observer = new ResizeObserver(resize);
+        observer.observe(parent);
+        resize();
+        onReady();
+      } catch (err) {
+        if (lifetime.settled()) onError(err instanceof Error ? err.message : "Plot rendering failed");
+      }
+    };
+    void initialize();
+    return () => {
+      observer?.disconnect();
+      node.current = null;
+      lifetime.dispose();
+      el.remove();
+    };
+  }, [figure, node, onError, onReady]);
+  return <div ref={host} className="h-full w-full" />;
+}
+
 export default function PlotsModal({
   open,
   standalone = false,
   activeTab,
-  initialCutoff,
+  cmCutoff,
+  onCutoffChange,
   sessionId,
   sessionName,
   sessionVersion,
+  pendingSync,
+  restoreEpoch,
   editable,
   availableSessions,
   onSelectSession,
@@ -683,132 +755,134 @@ export default function PlotsModal({
 }: PlotsModalProps) {
   const [expanded, setExpanded] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+  const requests = useRef(new PlotRequests());
+  const [chainOptions, setChainOptions] = useState<string[]>([]);
   const [exportingAll, setExportingAll] = useState(false);
   const [errMsg, setErrMsg] = useState("");
   const [exportMsg, setExportMsg] = useState("");
 
-  // Data caches per tab
-  const [ramaData, setRamaData] = useState<RamachandranResponse | null>(null);
+  const [, onReady] = useReducer((v: number) => v + 1, 0);
   const [ramaClass, setRamaClass] = useState<RamaClassFilter>("All");
   const [ramaViewMode, setRamaViewMode] = useState<"2d" | "3d">("2d");
   const [outliersOnly, setOutliersOnly] = useState(false);
 
-  const [cmData, setCmData] = useState<ContactMapResponse | null>(null);
+
   const [cmMode, setCmMode] = useState<"binary" | "distance">("distance");
-  const [cmCutoff, setCmCutoff] = useState<number>(initialCutoff ?? 8.0);
   const [cmAtom, setCmAtom] = useState<"CA" | "CB">("CA");
   const [cmChainA, setCmChainA] = useState<string>("");
   const [cmChainB, setCmChainB] = useState<string>("");
 
-  const [profData, setProfData] = useState<ResidueProfilesResponse | null>(null);
+  const keys = plotCacheKeys(sessionId, sessionVersion, restoreEpoch ?? 0, refresh,
+    cmAtom, cmChainA, cmChainB, cmCutoff);
+  const enabled = open && editable && !!sessionId;
+  const [ramaData, setRamaData] = usePlotResult<RamachandranResponse>(enabled ? keys.structure : "");
+  const [cmData, setCmData] = usePlotResult<ContactMapResponse>(enabled ? keys.contacts : "");
+  const [profData, setProfData] = usePlotResult<ResidueProfilesResponse>(enabled ? keys.structure : "");
+  const cached = activeTab === "ramachandran" ? ramaData : activeTab === "contact_map" ? cmData : profData;
   const [profMetricOverride, setProfMetricOverride] = useState<"auto" | "bfactor" | "plddt">("auto");
   const [profSurfaceMode, setProfSurfaceMode] = useState<"rsa" | "sasa">("rsa");
 
-  const ramaDivRef = useRef<HTMLDivElement | null>(null);
-  const cmDivRef = useRef<HTMLDivElement | null>(null);
-  const profDivRef = useRef<HTMLDivElement | null>(null);
+  const ramaDivRef = useRef<RenderedPlot | null>(null);
+  const cmDivRef = useRef<RenderedPlot | null>(null);
+  const profDivRef = useRef<RenderedPlot | null>(null);
 
-  const ramaDataRef = useRef<RamachandranResponse | null>(null);
-  ramaDataRef.current = ramaData;
-  const cmDataRef = useRef<ContactMapResponse | null>(null);
-  cmDataRef.current = cmData;
-  const profDataRef = useRef<ResidueProfilesResponse | null>(null);
-  profDataRef.current = profData;
-
-  useEffect(() => {
-    if (initialCutoff !== undefined && Number.isFinite(initialCutoff)) {
-      setCmCutoff(initialCutoff);
-    }
-  }, [initialCutoff]);
+  const activeNode = activeTab === "ramachandran" ? ramaDivRef
+    : activeTab === "contact_map" ? cmDivRef : profDivRef;
 
   // Reset per-structure filters & metric override when switching structures
-  useEffect(() => {
+  useLayoutEffect(() => {
     setCmChainA("");
     setCmChainB("");
+    setChainOptions([]);
     setProfMetricOverride("auto");
-    setRamaData(null);
-    setCmData(null);
-    setProfData(null);
+
     setErrMsg("");
     setExportMsg("");
   }, [sessionId]);
 
-  const loadCurrentTab = useCallback(async () => {
+  // Recompute under one generation for this exact revision and parameter set.
+  // A cleanup also invalidates any pending save dialog or offscreen bundle.
+  useLayoutEffect(() => {
     if (!open || !sessionId || !editable) return;
-    setLoading(true);
+    const gate = requests.current;
+    const current = gate.begin(sessionId);
     setErrMsg("");
-    try {
-      if (activeTab === "ramachandran") {
-        const res = await fetchRamachandran(sessionId);
-        setRamaData(res);
-      } else if (activeTab === "contact_map") {
-        const fetchCut = Math.max(cmCutoff, 15.0);
-        const res = await fetchContactMap(sessionId, {
-          cutoff: fetchCut,
-          atom: cmAtom,
-          chainA: cmChainA,
-          chainB: cmChainB,
-        });
-        setCmData(res);
-      } else {
-        const res = await fetchResidueProfiles(sessionId);
-        setProfData(res);
-      }
-    } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : "Failed to compute structural analysis");
-    } finally {
+    setExportMsg("");
+    if (cached) {
       setLoading(false);
+      return () => gate.invalidate();
     }
-  }, [open, sessionId, editable, activeTab, cmAtom, cmChainA, cmChainB, sessionVersion]);
-
-  useEffect(() => {
-    void loadCurrentTab();
-  }, [loadCurrentTab]);
-
-  // Render Ramachandran Plot (2D Scatter or 3D Surface Histogram)
-  useEffect(() => {
-    const el = ramaDivRef.current;
-    if (!open || activeTab !== "ramachandran" || !el || !ramaData) return;
-
-    const fig =
-      ramaViewMode === "3d"
-        ? buildRamachandran3DFigure(ramaData, ramaClass)
-        : buildRamachandran2DFigure(ramaData, ramaClass, outliersOnly);
-
-    Plotly.react(el, fig.traces, fig.layout, { responsive: true, displaylogo: false });
-
-    const anyEl = el as any;
-    anyEl.removeAllListeners?.("plotly_click");
-    anyEl.on?.("plotly_click", (ev: any) => {
-      const pt = ev?.points?.[0];
-      if (!pt) return;
-      const cd = pt.customdata;
-      if (cd && cd.chain !== undefined && cd.seq !== undefined) {
-        onFocusResidue(
-          { chain: String(cd.chain), seq: Number(cd.seq), icode: String(cd.icode || "") },
-          `Ramachandran: ${cd.chain}:${cd.resn}${cd.seq}`
-        );
-        return;
-      }
-      // 3D Histogram surface click: match closest residue in clicked (phi, psi) 10x10 deg bin
-      if (ramaViewMode === "3d" && ramaDataRef.current && typeof pt.x === "number" && typeof pt.y === "number") {
-        const phiC = Number(pt.x);
-        const psiC = Number(pt.y);
-        const hit = ramaDataRef.current.points.find(
-          (p) =>
-            (ramaClass === "All" || p.type === ramaClass) &&
-            Math.abs(p.phi - phiC) <= 5.5 &&
-            Math.abs(p.psi - psiC) <= 5.5
-        );
-        if (hit) {
-          onFocusResidue(
-            { chain: hit.chain, seq: hit.seq, icode: hit.icode },
-            `Ramachandran 3D bin (${phiC}°, ${psiC}°): ${hit.chain}:${hit.resn}${hit.seq}`
-          );
+    setLoading(true);
+    const load = async () => {
+      try {
+        await pendingSync;
+        if (!current()) return;
+        if (activeTab === "ramachandran") {
+          const res = await fetchRamachandran(sessionId);
+          if (current(res)) setRamaData(res);
+        } else if (activeTab === "contact_map") {
+          const res = await fetchContactMap(sessionId, {
+            cutoff: Math.max(cmCutoff, 15), atom: cmAtom, chainA: cmChainA, chainB: cmChainB,
+          });
+          if (current(res)) {
+            setChainOptions(res.chains);
+            setCmData(res);
+          }
+        } else {
+          const res = await fetchResidueProfiles(sessionId);
+          if (current(res)) setProfData(res);
         }
+      } catch (err) {
+        if (current()) setErrMsg(err instanceof Error ? err.message : "Failed to compute structural analysis");
+      } finally {
+        if (current()) setLoading(false);
       }
-    });
-  }, [open, activeTab, ramaData, ramaClass, ramaViewMode, outliersOnly, expanded, onFocusResidue]);
+    };
+    // Coalesce slider events instead of queueing a matrix calculation per tick.
+    const timer = window.setTimeout(load, activeTab === "contact_map" ? 120 : 0);
+    return () => {
+      gate.invalidate();
+      window.clearTimeout(timer);
+    };
+  }, [open, sessionId, editable, activeTab, cmAtom, cmChainA, cmChainB, cmCutoff,
+      sessionVersion, pendingSync, restoreEpoch, refresh, cached]);
+
+  // Keep mounted charts for the active revision. Changing tabs does not
+  // rebuild traces, rebind listeners, reset the camera or force a relayout.
+  const ramaFigure = useMemo(() => !ramaData ? null : ramaViewMode === "3d"
+    ? buildRamachandran3DFigure(ramaData, ramaClass)
+    : buildRamachandran2DFigure(ramaData, ramaClass, outliersOnly),
+    [ramaData, ramaClass, ramaViewMode, outliersOnly]);
+  const handleRamaClick = (ev: any) => {
+    const pt = ev?.points?.[0];
+    if (!pt) return;
+    const cd = pt.customdata;
+    if (cd && cd.chain !== undefined && cd.seq !== undefined) {
+      onFocusResidue(
+        { chain: String(cd.chain), seq: Number(cd.seq), icode: String(cd.icode || "") },
+        `Ramachandran: ${cd.chain}:${cd.resn}${cd.seq}`
+      );
+      return;
+    }
+    // 3D Histogram surface click: match closest residue in clicked (phi, psi) 10x10 deg bin
+    if (ramaViewMode === "3d" && ramaData && typeof pt.x === "number" && typeof pt.y === "number") {
+      const phiC = Number(pt.x);
+      const psiC = Number(pt.y);
+      const hit = ramaData.points.find(
+        (p) =>
+          (ramaClass === "All" || p.type === ramaClass) &&
+          Math.abs(p.phi - phiC) <= 5.5 &&
+          Math.abs(p.psi - psiC) <= 5.5
+      );
+      if (hit) {
+        onFocusResidue(
+          { chain: hit.chain, seq: hit.seq, icode: hit.icode },
+          `Ramachandran 3D bin (${phiC}°, ${psiC}°): ${hit.chain}:${hit.resn}${hit.seq}`
+        );
+      }
+    }
+  };
 
   const cmStats = useMemo(() => {
     if (!cmData) return { contactCount: 0, nx: 0, ny: 0 };
@@ -819,83 +893,54 @@ export default function PlotsModal({
     };
   }, [cmData, cmCutoff]);
 
-  // Render Contact Map / Distance Matrix
-  useEffect(() => {
-    const el = cmDivRef.current;
-    if (!open || activeTab !== "contact_map" || !el || !cmData) return;
+  const cmFigure = useMemo(() => cmData &&
+    buildContactMapFigure(cmData, cmMode, cmCutoff, cmAtom, cmStats.contactCount),
+    [cmData, cmMode, cmCutoff, cmAtom, cmStats.contactCount]);
+  const handleContactClick = (ev: any) => {
+    const pt = ev?.points?.[0];
+    const latest = cmData;
+    if (!pt || !latest) return;
+    const xi = Math.round(Number(pt.x));
+    const yi = Math.round(Number(pt.y));
+    const rx = latest.residues_x[xi];
+    const ry = latest.residues_y[yi];
+    if (!rx || !ry) return;
+    const d =
+      !latest.sparse && latest.matrix && latest.matrix[yi]
+        ? latest.matrix[yi][xi]
+        : typeof pt.customdata === "number"
+          ? pt.customdata
+          : undefined;
+    onShowContactPair(
+      { chain: rx.chain, seq: rx.seq, icode: rx.icode },
+      { chain: ry.chain, seq: ry.seq, icode: ry.icode },
+      cmAtom,
+      d
+    );
+  };
 
-    const fig = buildContactMapFigure(cmData, cmMode, cmCutoff, cmAtom, cmStats.contactCount);
-    Plotly.react(el, fig.traces, fig.layout, { responsive: true, displaylogo: false });
-
-    const anyEl = el as any;
-    anyEl.removeAllListeners?.("plotly_click");
-    anyEl.on?.("plotly_click", (ev: any) => {
-      const pt = ev?.points?.[0];
-      const latest = cmDataRef.current;
-      if (!pt || !latest) return;
-      const xi = Math.round(Number(pt.x));
-      const yi = Math.round(Number(pt.y));
-      const rx = latest.residues_x[xi];
-      const ry = latest.residues_y[yi];
-      if (!rx || !ry) return;
-      const d =
-        !latest.sparse && latest.matrix && latest.matrix[yi]
-          ? latest.matrix[yi][xi]
-          : typeof pt.customdata === "number"
-            ? pt.customdata
-            : undefined;
-      onShowContactPair(
-        { chain: rx.chain, seq: rx.seq, icode: rx.icode },
-        { chain: ry.chain, seq: ry.seq, icode: ry.icode },
-        cmAtom,
-        d
+  const profFigure = useMemo(() => profData && hasProfileRows(profData)
+    ? buildResidueProfilesFigure(profData, profMetricOverride, profSurfaceMode) : null,
+    [profData, profMetricOverride, profSurfaceMode]);
+  const handleProfileClick = (ev: any) => {
+    const pt = ev?.points?.[0];
+    const cd = pt?.customdata;
+    const latest = profData;
+    if (cd && cd.chain !== undefined && cd.seq !== undefined && latest) {
+      onFocusResidue(
+        { chain: String(cd.chain), seq: Number(cd.seq), icode: String(cd.icode || "") },
+        `Profile: ${cd.chain}:${cd.resn}${cd.seq}`
       );
-    });
-  }, [
-    open,
-    activeTab,
-    cmData,
-    cmMode,
-    cmCutoff,
-    cmAtom,
-    cmStats.contactCount,
-    expanded,
-    onShowContactPair,
-  ]);
-
-  // Render Residue Profiles (pLDDT/B-Factor + RSA/SASA stacked)
-  useEffect(() => {
-    const el = profDivRef.current;
-    if (!open || activeTab !== "profiles" || !el || !profData || profData.residues.length === 0) {
-      return;
     }
+  };
 
-    const fig = buildResidueProfilesFigure(profData, profMetricOverride, profSurfaceMode);
-    Plotly.react(el, fig.traces, fig.layout, { responsive: true, displaylogo: false });
-
-    const anyEl = el as any;
-    anyEl.removeAllListeners?.("plotly_click");
-    anyEl.on?.("plotly_click", (ev: any) => {
-      const pt = ev?.points?.[0];
-      const cd = pt?.customdata;
-      const latest = profDataRef.current;
-      if (cd && cd.chain !== undefined && cd.seq !== undefined && latest) {
-        onFocusResidue(
-          { chain: String(cd.chain), seq: Number(cd.seq), icode: String(cd.icode || "") },
-          `Profile: ${cd.chain}:${cd.resn}${cd.seq}`
-        );
-      }
-    });
-  }, [open, activeTab, profData, profMetricOverride, profSurfaceMode, expanded, onFocusResidue]);
-
-  const activePlotEl =
-    activeTab === "ramachandran"
-      ? ramaDivRef.current
-      : activeTab === "contact_map"
-        ? cmDivRef.current
-        : profDivRef.current;
+  const activeFigure = activeTab === "profiles" ? profFigure : activeTab === "contact_map" ? cmFigure : ramaFigure;
+  const exportEnabled = canExportPlot(loading, exportingAll, editable && activeNode.current?.figure === activeFigure);
 
   const handleExport = async (kind: "png" | "svg" | "csv") => {
+    if (!exportEnabled) return;
+    const current = requests.current.begin(sessionId);
+    const activePlotEl = activeNode.current?.element;
     setExportMsg("");
     try {
       const suffix =
@@ -949,12 +994,13 @@ export default function PlotsModal({
         }
         const csvUrl = "data:text/csv;charset=utf-8," + encodeURIComponent(csvLines.join("\n") + "\n");
         const chosen = await nativeSaveFile(`${base}.csv`, ["CSV Table (*.csv)"]);
+        if (!current()) return;
         if (chosen === undefined) {
           triggerDataUrlDownload(csvUrl, `${base}.csv`);
           setExportMsg(`Downloaded ${base}.csv`);
         } else if (chosen) {
           await exportChartToPath(csvUrl, chosen);
-          setExportMsg(`Saved ${chosen}`);
+          if (current()) setExportMsg(`Saved ${chosen}`);
         }
         return;
       }
@@ -966,50 +1012,42 @@ export default function PlotsModal({
         height: 820,
         scale: kind === "png" ? 3 : 1,
       });
+      if (!current()) return;
       const defaultFile = `${base}.${kind}`;
       const filters = kind === "png" ? ["PNG Image (*.png)"] : ["SVG Vector (*.svg)"];
       const chosen = await nativeSaveFile(defaultFile, filters);
+      if (!current()) return;
       if (chosen === undefined) {
         triggerDataUrlDownload(dataUrl, defaultFile);
         setExportMsg(`Downloaded ${defaultFile}`);
       } else if (chosen) {
         await exportChartToPath(dataUrl, chosen);
-        setExportMsg(`Saved ${chosen}`);
+        if (current()) setExportMsg(`Saved ${chosen}`);
       }
     } catch (err) {
-      setExportMsg(err instanceof Error ? err.message : "Export failed");
+      if (current()) setExportMsg(err instanceof Error ? err.message : "Export failed");
     }
   };
 
   const handleExportAllPngs = async () => {
-    if (!sessionId || !editable || exportingAll) return;
+    if (!exportEnabled) return;
+    const current = requests.current.begin(sessionId);
     setExportMsg("");
     setErrMsg("");
-
-    let chosenFolder: string | null | undefined = undefined;
-    if (isNativeDesktop()) {
-      chosenFolder = await nativeOpenFolder();
-      if (!chosenFolder) return;
-    }
-
     setExportingAll(true);
     let offDiv: HTMLDivElement | null = null;
     try {
+      const chosenFolder = isNativeDesktop() ? await nativeOpenFolder() : undefined;
+      if (!current() || (isNativeDesktop() && !chosenFolder)) return;
+      // Never mix cached tabs across revisions.
       const [rama, cm, prof] = await Promise.all([
-        ramaData ?? fetchRamachandran(sessionId),
-        cmData ??
-          fetchContactMap(sessionId, {
-            cutoff: Math.max(cmCutoff, 15.0),
-            atom: cmAtom,
-            chainA: cmChainA,
-            chainB: cmChainB,
-          }),
-        profData ?? fetchResidueProfiles(sessionId),
+        fetchRamachandran(sessionId),
+        fetchContactMap(sessionId, {
+          cutoff: Math.max(cmCutoff, 15), atom: cmAtom, chainA: cmChainA, chainB: cmChainB,
+        }),
+        fetchResidueProfiles(sessionId),
       ]);
-
-      setRamaData((prev) => prev ?? rama);
-      setCmData((prev) => prev ?? cm);
-      setProfData((prev) => prev ?? prof);
+      if (!current(rama, cm, prof)) return;
 
       const safeBase = (sessionName || "structure").replace(/[^A-Za-z0-9_.-]+/g, "_") || "structure";
       const cmCount = computeContactCount(cm, cmCutoff);
@@ -1059,20 +1097,22 @@ export default function PlotsModal({
           scale: 3,
         });
         Plotly.purge(offDiv);
+        if (!current()) return;
         items.push({ filename: spec.filename, data_url: pngUrl });
       }
 
       if (chosenFolder) {
         const res = await exportChartsBundleToDir(items, chosenFolder);
-        setExportMsg(`Saved ${res.files.length} PNGs (3×) to ${res.output_dir}`);
+        if (current()) setExportMsg(`Saved ${res.files.length} PNGs (3×) to ${res.output_dir}`);
       } else {
         const zipName = `${safeBase}_plots.zip`;
         const zipBlob = await exportChartsBundleZipBlob(items, zipName);
+        if (!current()) return;
         triggerBlobDownload(zipBlob, zipName);
         setExportMsg(`Downloaded ${zipName} (4 high-res 3× PNGs)`);
       }
     } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : "Batch PNG export failed");
+      if (current()) setErrMsg(err instanceof Error ? err.message : "Batch PNG export failed");
     } finally {
       if (offDiv) {
         try {
@@ -1127,7 +1167,7 @@ export default function PlotsModal({
         <div className="flex items-center gap-1.5">
           <button
             type="button"
-            onClick={() => void loadCurrentTab()}
+            onClick={() => setRefresh(v => v + 1)}
             title="Recompute plot"
             className="border border-[#362b24] bg-[#201a16] p-1.5 text-[#b0a195] hover:border-[#c68b59] hover:text-[#f2eae4]"
           >
@@ -1184,7 +1224,7 @@ export default function PlotsModal({
           <button
             type="button"
             data-testid="export-all-pngs-btn"
-            disabled={!editable || exportingAll}
+            disabled={!exportEnabled}
             onClick={() => void handleExportAllPngs()}
             title="Export Ramachandran 2D, Ramachandran 3D, Contact Map, and Residue Profiles (3× PNG)"
             className="flex items-center gap-1.5 border border-[#c68b59]/60 bg-[#c68b59]/[0.18] px-2.5 py-1 text-[10px] font-semibold text-[#f2eae4] hover:bg-[#8c5a32] disabled:opacity-40"
@@ -1194,7 +1234,7 @@ export default function PlotsModal({
           </button>
           <button
             type="button"
-            disabled={!editable}
+            disabled={!exportEnabled}
             onClick={() => void handleExport("png")}
             className="flex items-center gap-1 border border-[#362b24] bg-[#201a16] px-2 py-1 text-[10px] text-[#f2eae4] hover:border-[#c68b59] disabled:opacity-40"
           >
@@ -1202,7 +1242,7 @@ export default function PlotsModal({
           </button>
           <button
             type="button"
-            disabled={!editable}
+            disabled={!exportEnabled}
             onClick={() => void handleExport("svg")}
             className="flex items-center gap-1 border border-[#362b24] bg-[#201a16] px-2 py-1 text-[10px] text-[#f2eae4] hover:border-[#c68b59] disabled:opacity-40"
           >
@@ -1210,7 +1250,7 @@ export default function PlotsModal({
           </button>
           <button
             type="button"
-            disabled={!editable}
+            disabled={!exportEnabled}
             onClick={() => void handleExport("csv")}
             className="flex items-center gap-1 border border-[#362b24] bg-[#201a16] px-2 py-1 text-[10px] text-[#f2eae4] hover:border-emerald-500 disabled:opacity-40"
           >
@@ -1237,8 +1277,7 @@ export default function PlotsModal({
           )}
 
           {/* RAMACHANDRAN */}
-          {activeTab === "ramachandran" && (
-            <>
+          <div className={activeTab === "ramachandran" ? "contents" : "hidden"}>
               <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 text-[11px]">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <div className="flex border border-[#362b24] bg-[#0e0b0a]">
@@ -1309,8 +1348,10 @@ export default function PlotsModal({
                 )}
               </div>
 
+              <p className="text-[10px] text-[#b0a195]">{CONTOUR_NOTE}</p>
               <div className="relative flex-1 min-h-[380px] w-full border border-[#362b24] bg-[#120e0c] p-1">
-                <div ref={ramaDivRef} className="h-full w-full" />
+                <PlotHost node={ramaDivRef} figure={ramaFigure} onClick={handleRamaClick}
+                  onReady={onReady} onError={setErrMsg} />
               </div>
 
               {ramaData && ramaData.outliers.length > 0 && (
@@ -1338,12 +1379,10 @@ export default function PlotsModal({
                   </div>
                 </div>
               )}
-            </>
-          )}
+          </div>
 
           {/* CONTACT MAP */}
-          {activeTab === "contact_map" && (
-            <>
+          <div className={activeTab === "contact_map" ? "contents" : "hidden"}>
               <div className="flex shrink-0 flex-wrap items-center gap-2.5 border border-[#362b24] bg-[#120e0c] px-2.5 py-2 text-[11px]">
                 <div className="flex border border-[#362b24]">
                   <button
@@ -1370,11 +1409,11 @@ export default function PlotsModal({
                   Cutoff:
                   <input
                     type="range"
-                    min={4}
-                    max={15}
+                    min={CONTACT_CUTOFF.min}
+                    max={CONTACT_CUTOFF.max}
                     step={0.5}
                     value={cmCutoff}
-                    onChange={(e) => setCmCutoff(Number(e.target.value))}
+                    onChange={(e) => onCutoffChange(Number(e.target.value))}
                     className="w-24 accent-[#c68b59]"
                   />
                   <span className="font-mono text-[#d9a06c]">{cmCutoff.toFixed(1)} Å</span>
@@ -1403,7 +1442,7 @@ export default function PlotsModal({
                     className="border border-[#362b24] bg-[#0e0b0a] px-1.5 py-0.5 font-mono text-[#f2eae4]"
                   >
                     <option value="">All</option>
-                    {(cmData?.chains || []).map((c) => (
+                    {chainOptions.map((c) => (
                       <option key={`a-${c}`} value={c}>
                         {c}
                       </option>
@@ -1416,7 +1455,7 @@ export default function PlotsModal({
                     className="border border-[#362b24] bg-[#0e0b0a] px-1.5 py-0.5 font-mono text-[#f2eae4]"
                   >
                     <option value="">Same/All</option>
-                    {(cmData?.chains || []).map((c) => (
+                    {chainOptions.map((c) => (
                       <option key={`b-${c}`} value={c}>
                         {c}
                       </option>
@@ -1426,18 +1465,17 @@ export default function PlotsModal({
               </div>
 
               <div className="relative flex-1 min-h-[420px] w-full border border-[#362b24] bg-[#120e0c] p-1">
-                <div ref={cmDivRef} className="h-full w-full" />
+                <PlotHost node={cmDivRef} figure={cmFigure} onClick={handleContactClick}
+                  onReady={onReady} onError={setErrMsg} />
               </div>
               <div className="shrink-0 text-[10px] text-[#b0a195]">
                 Click any contact pixel (i, j) to highlight both residues and draw their Å distance line in 3D.
                 {cmData?.sparse && " (Sparse mode active for >1,200 residues.)"}
               </div>
-            </>
-          )}
+          </div>
 
           {/* RESIDUE PROFILES */}
-          {activeTab === "profiles" && (
-            <>
+          <div className={activeTab === "profiles" ? "contents" : "hidden"}>
               {profData && (
                 <div className="shrink-0 space-y-2 border border-[#362b24] bg-[#120e0c] px-2.5 py-2 text-[11px]">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1527,10 +1565,15 @@ export default function PlotsModal({
               )}
 
               <div className="relative flex-1 min-h-[400px] w-full border border-[#362b24] bg-[#120e0c] p-1">
-                <div ref={profDivRef} className="h-full w-full" />
+                <PlotHost node={profDivRef} figure={profFigure} onClick={handleProfileClick}
+                  onReady={onReady} onError={setErrMsg} />
+                {profData && !hasProfileRows(profData) && (
+                  <div role="status" className="absolute inset-0 grid place-items-center text-xs text-[#b0a195]">
+                    No residue profile data for this structure.
+                  </div>
+                )}
               </div>
-            </>
-          )}
+          </div>
         </div>
       )}
     </div>

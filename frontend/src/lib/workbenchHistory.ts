@@ -2,6 +2,7 @@
  * Unified Workbench Undo/Redo snapshot stack and backend session diff helper.
  */
 import type { SyncSessionSnapshotPayload } from "./api";
+import type { DistanceMeasurement, MeasurePoint } from "./measurements";
 import type {
   NamedSelection,
   VisualPreset,
@@ -11,12 +12,7 @@ import type {
 
 export const MAX_WORKBENCH_HISTORY = 50;
 
-export interface WorkbenchDistanceSnapshot {
-  name?: string;
-  a: { x: number; y: number; z: number; label: string };
-  b: { x: number; y: number; z: number; label: string };
-  distance: number;
-}
+export type WorkbenchDistanceSnapshot = DistanceMeasurement;
 
 export interface WorkbenchSnapshot {
   objects: WorkbenchObject[];
@@ -132,11 +128,17 @@ export function cloneSnapshot(snap: WorkbenchSnapshot): WorkbenchSnapshot {
     };
   }
 
+  const clonePoint = (p: MeasurePoint): MeasurePoint => ({
+    ...p,
+    ...(p.atom && { atom: { ...p.atom, xyz: p.atom.xyz ? [...p.atom.xyz] : undefined } }),
+  });
   const measurements: WorkbenchDistanceSnapshot[] = snap.measurements.map((m) => ({
-    name: m.name,
-    a: { ...m.a },
-    b: { ...m.b },
-    distance: m.distance,
+    ...m,
+    a: clonePoint(m.a),
+    b: clonePoint(m.b),
+    ...(m.c && { c: clonePoint(m.c) }),
+    ...(m.d && { d: clonePoint(m.d) }),
+    ...(m.objectIds && { objectIds: [...m.objectIds] }),
   }));
 
   return {

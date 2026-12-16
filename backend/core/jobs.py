@@ -8,7 +8,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -140,6 +140,23 @@ class BatchJob:
     metrics: list[str] = field(default_factory=lambda: ["tm", "rmsd", "lddt", "sasa"])
     cancel_requested: bool = False
     _futures: list[Future] = field(default_factory=list, repr=False)
+    _source_indices: list[int] = field(default_factory=list, repr=False)
+    _completion_log: list[PairResult] | None = field(default=None, repr=False)
+    _result_order: list[int] | None = field(default=None, repr=False)
+
+    def ordered_results(self) -> list[PairResult]:
+        if not self._source_indices:
+            return list(self.results)
+        return [self.results[i] for i in sorted(range(len(self.results)), key=self._source_indices.__getitem__)]
+
+    def finalize_results(self) -> None:
+        # The completion log keeps cursors valid across the terminal transition.
+        # Only references are retained, never copies of nested pair/chain data.
+        self._completion_log = self.results
+        self._result_order = sorted(range(len(self.results)), key=self._source_indices.__getitem__)
+        self.results = [self.results[i] for i in self._result_order]
+        self._source_indices.clear()
+        self._futures.clear()
 
     def progress(self) -> dict[str, Any]:
         now = self.finished_at or time.time()
@@ -149,8 +166,23 @@ class BatchJob:
             eta = round(elapsed / self.completed * (self.total - self.completed), 1)
         return {"elapsed_sec": round(elapsed, 1), "eta_sec": eta}
 
-    def to_dict(self) -> dict[str, Any]:
-        results = list(self.results)
+    def to_dict(self, since: int | None = None) -> dict[str, Any]:
+        """Serialize a snapshot. Deltas always use completion order, even after sorting."""
+        results = self.results
+        extra: dict[str, Any] = {}
+        if since is None:
+            extra["summary"] = summarize_results(results)
+        else:
+            log = self._completion_log if self._completion_log is not None else results
+            # A cursor ahead of the server must restart rather than skip rows.
+            start = since if 0 <= since <= self.completed else 0
+            results = log[start:self.completed]
+            extra.update(result_start=start, next_cursor=self.completed)
+            if self.status not in {"queued", "running"}:
+                extra["result_order"] = self._result_order
+                extra["summary"] = summarize_results(self.results)
+        if since is None or extra["result_start"] == 0:
+            extra.update(unpaired=self.unpaired, ignored=self.ignored)
         return {
             "job_id": self.job_id,
             "source_label": self.source_label,
@@ -158,10 +190,8 @@ class BatchJob:
             "total": self.total,
             "completed": self.completed,
             "current_item": self.current_item,
-            "unpaired": self.unpaired,
-            "ignored": self.ignored,
             "results": [r.to_dict() for r in results],
-            "summary": summarize_results(results),
+            **extra,
             "metrics": list(self.metrics),
             "error": self.error,
             "created_at": self.created_at,
@@ -240,6 +270,17 @@ class JobManager:
     def get_job(self, job_id: str) -> BatchJob | None:
         with self._lock:
             return self._jobs.get(job_id)
+
+    def snapshot(self, job_id: str, since: int | None = None) -> BatchJob | None:
+        """Freeze progress and the matching rows together, serialize outside the lock."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            # The running list is append-only and never sorted in place. A delta
+            # can safely slice up to the captured completed count without a copy.
+            return replace(job, results=job.ordered_results() if since is None else job.results,
+                           _source_indices=[], _futures=[])
 
     def get_pair(self, job_id: str, pair_id: str) -> PairResult | None:
         job = self.get_job(job_id)
@@ -320,15 +361,15 @@ class JobManager:
         analyzer: PairAnalyzerFn,
     ) -> None:
         cfg = load_config()
-        job.status = "running"
-        job.started_at = time.time()
-        if not pairs:
-            job.status = "completed"
-            job.finished_at = time.time()
-            return
+        with self._lock:
+            job.status = "running"
+            job.started_at = time.time()
+            if not pairs:
+                job.status = "completed"
+                job.finished_at = time.time()
+                return
 
         workers = min(cfg.resolved_worker_count(), max(1, len(pairs)))
-        ordered_results: dict[int, PairResult] = {}
 
         try:
             with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -355,19 +396,19 @@ class JobManager:
                         self.set_viewer_cache(job.job_id, res.pair_id, vc)
                         delattr(res, "_viewer_cache")
                     with self._lock:
-                        ordered_results[idx] = res
+                        job.results.append(res)
+                        job._source_indices.append(idx)
                         job.completed += 1
                         job.current_item = f"{pair.category}/{pair.pdb_id}"
-                        job.results = [ordered_results[i] for i in sorted(ordered_results)]
 
             with self._lock:
-                job.results = [ordered_results[i] for i in sorted(ordered_results)]
+                job.finalize_results()
                 job.status = "cancelled" if job.cancel_requested and job.completed < job.total else "completed"
                 job.current_item = ""
                 job.finished_at = time.time()
-                job._futures = []
         except Exception as exc:
             with self._lock:
+                job.finalize_results()
                 job.status = "failed"
                 job.error = str(exc)
                 job.finished_at = time.time()

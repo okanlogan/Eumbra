@@ -53,7 +53,7 @@ def _decode_data_url(data_url: str) -> bytes:
 
 @router.post("/xlsx")
 def export_job_xlsx(req: ExportDataRequest):
-    job = JOB_MANAGER.get_job(req.job_id)
+    job = JOB_MANAGER.snapshot(req.job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     if not job.results:
@@ -75,7 +75,7 @@ def export_job_xlsx(req: ExportDataRequest):
 
 @router.post("/csv")
 def export_job_csv(req: ExportDataRequest):
-    job = JOB_MANAGER.get_job(req.job_id)
+    job = JOB_MANAGER.snapshot(req.job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     if not job.results:
@@ -97,7 +97,7 @@ def export_job_csv(req: ExportDataRequest):
 
 @router.post("/markdown")
 def export_job_markdown(req: ExportDataRequest):
-    job = JOB_MANAGER.get_job(req.job_id)
+    job = JOB_MANAGER.snapshot(req.job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     if not job.results:
@@ -115,7 +115,7 @@ def export_job_markdown(req: ExportDataRequest):
 
 @router.post("/latex")
 def export_job_latex(req: ExportDataRequest):
-    job = JOB_MANAGER.get_job(req.job_id)
+    job = JOB_MANAGER.snapshot(req.job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     if not job.results:

@@ -7,11 +7,13 @@ export const CONSOLE_COMMAND_NAMES: string[] = [
   "alias",
   "align",
   "alter",
+  "angle",
   "as",
   "bfactor",
   "bg_color",
   "cbc",
   "center",
+  "clashes",
   "clear",
   "clip",
   "cls",
@@ -23,6 +25,7 @@ export const CONSOLE_COMMAND_NAMES: string[] = [
   "count_residues",
   "create",
   "delete",
+  "dihedral",
   "disable",
   "dist",
   "distance",
@@ -34,8 +37,11 @@ export const CONSOLE_COMMAND_NAMES: string[] = [
   "flick_spin",
   "fetch",
   "fit",
+  "get_angle",
+  "get_dihedral",
   "get_view",
   "gpu",
+  "hbonds",
   "help",
   "hide",
   "label",
@@ -66,6 +72,7 @@ export const CONSOLE_COMMAND_NAMES: string[] = [
   "rms_cur",
   "rock",
   "run",
+  "saltbridges",
   "save",
   "save_session",
   "select",
@@ -205,6 +212,15 @@ function buildCandidates(cmdRaw: string, hasCommaBefore: boolean, ctx: Autocompl
     return dedupPreserve(["sasa", "rmsd", "dist", ...baseDynamic]);
   }
 
+  if (cmd === "hbonds" || cmd === "clashes" || cmd === "saltbridges") {
+    const options = {
+      hbonds: ["cutoff=", "angle="],
+      clashes: ["overlap=", "exclude_14="],
+      saltbridges: ["cutoff=", "include_his="],
+    };
+    return dedupPreserve(["clear", "inter_chain=", ...options[cmd], ...baseDynamic, ...SELECTION_KEYWORDS]);
+  }
+
   if (cmd === "preset") {
     return ["cartoon", "secstruct", "surface", "atoms", "sticks", "ligand", "publication"];
   }
@@ -265,6 +281,10 @@ function buildCandidates(cmdRaw: string, hasCommaBefore: boolean, ctx: Autocompl
     cmd === "create" ||
     cmd === "dist" ||
     cmd === "distance" ||
+    cmd === "angle" ||
+    cmd === "get_angle" ||
+    cmd === "dihedral" ||
+    cmd === "get_dihedral" ||
     cmd === "center" ||
     cmd === "orient" ||
     cmd === "zoom" ||

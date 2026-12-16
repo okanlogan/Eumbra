@@ -1,7 +1,14 @@
 /**
  * Structural command parser for the Eumbra > Fovea 3D console.
  */
-import type { ColorMethod, CustomLabelProp, RepMethod, VisualPreset } from "../types/api";
+import type {
+  ColorMethod,
+  CustomLabelProp,
+  InteractionKind,
+  InteractionOptions,
+  RepMethod,
+  VisualPreset,
+} from "../types/api";
 import { resolvePymolColor } from "./pymolColors";
 
 export type ParsedCommand =
@@ -49,6 +56,8 @@ export type ParsedCommand =
   | { type: "measure_sasa"; expr?: string }
   | { type: "measure_rmsd"; objA: string; objB: string }
   | { type: "measure_dist"; name?: string; exprA?: string; exprB?: string }
+  | { type: "measure_geometry"; kind: "angle" | "dihedral"; selections: string[]; queryOnly: boolean }
+  | { type: "interactions"; kind: InteractionKind; clear: boolean; selections: string[]; options: InteractionOptions }
   | { type: "align"; mobile?: string; target?: string }
   | { type: "rms"; objA?: string; objB?: string }
   | { type: "rms_cur"; objA?: string; objB?: string }
@@ -96,13 +105,42 @@ export const COMMAND_HELP_LINES = [
   "  orient [sel] | zoom [sel] | center [sel] | reset | undo | redo",
   "  turn / move <x|y|z>, <val> | rock | clip <slab|near|far>, <val> | get_view | set_view <arr>",
   "  dist [name,] <s1>, <s2> | measure sasa [sel] | count_atoms [sel] | count_residues [sel]",
+  "  angle / get_angle <s1>, <s2>, <s3> | dihedral / get_dihedral <s1>, <s2>, <s3>, <s4>",
+  "  hbonds | clashes | saltbridges [<sel1> [, <sel2>]] [options]  (append clear to remove that layer)",
   "  preset <cartoon|secstruct|surface|atoms|sticks|ligand|publication> | bg_color <color>",
   "  @<file.pml> | run <file.pml|py> | source / vmd_run <file.tcl> | pymol_run <file>",
   "  ramachandran | contactmap [cutoff] | profiles (or bfactor) | gpu / sysinfo | alias <short>, <cmd> | clear",
   "  rock | spin_inertia [on|off|toggle] (damped flick-to-spin after a fast left-drag release)",
 ];
 
+const ANGLE_HELP = [
+  "Usage: angle <atom1>, <atom2>, <atom3>  (get_angle prints only)",
+  "  Select one atom per argument. The second atom is the vertex. Example: angle /A/10/N, /A/10/CA, /A/10/C",
+];
+const DIHEDRAL_HELP = [
+  "Usage: dihedral <atom1>, <atom2>, <atom3>, <atom4>  (get_dihedral prints only)",
+  "  Signed torsion about atoms 2 and 3 in degrees. Example: dihedral /A/9/C, /A/10/N, /A/10/CA, /A/10/C",
+];
+
 export const COMMAND_TOPIC_HELP: Record<string, string[]> = {
+  angle: ANGLE_HELP,
+  get_angle: ANGLE_HELP,
+  dihedral: DIHEDRAL_HELP,
+  get_dihedral: DIHEDRAL_HELP,
+  hbonds: [
+    "Usage: hbonds [<sel1> [, <sel2>]] [cutoff=3.5] [angle=120] [inter_chain=off] | hbonds clear",
+    "  Find donor–acceptor contacts within the active object, within one selection or between two selections.",
+    "  The cutoff is in Å. The minimum D–H···A angle in degrees applies with explicit H. Example: hbonds protein, ligand",
+  ],
+  clashes: [
+    "Usage: clashes [<sel1> [, <sel2>]] [overlap=0.4] [exclude_14=off] [inter_chain=off] | clashes clear",
+    "  Report van der Waals overlap in Å. Use exclude_14=on to also skip atoms separated by three bonds.",
+    "  Example: clashes chain A, chain B overlap=0.6",
+  ],
+  saltbridges: [
+    "Usage: saltbridges [<sel1> [, <sel2>]] [cutoff=4.0] [include_his=off] [inter_chain=off] | saltbridges clear",
+    "  Find oppositely charged atom pairs within the cutoff in Å. Example: saltbridges chain A, chain B include_his=on",
+  ],
   docs: ["Usage: docs", "  Open Eumbra Command Reference PDF."],
   eumbra: ["Usage: eumbra", "  Print the Eumbra structural biology signature note."],
   "42": ["Usage: 42", "  Consult Deep Thought on protein folding, the universe, and everything."],
@@ -364,6 +402,60 @@ function splitTopCommaOrSpace(rest: string): string[] {
       .filter(Boolean);
   }
   return rest.split(/\s+/).filter(Boolean);
+}
+
+function parseInteractionCommand(kind: InteractionKind, rest: string): ParsedCommand {
+  const options: InteractionOptions = {};
+  if (rest.toLowerCase() === "clear") {
+    return { type: "interactions", kind, clear: true, selections: [], options };
+  }
+
+  // Selections can contain spaces. Only a trailing series of key=value arguments is optional.
+  const normalized = rest.replace(/\s*=\s*/g, "=").replace(/\s*,\s*/g, ",");
+  const firstOption = normalized.search(/(?:^|[\s,])(?=[\w-]+=)/);
+  const rawSelections = firstOption < 0 ? normalized : normalized.slice(0, firstOption).trim();
+  const selections = rawSelections ? rawSelections.split(",").map((s) => s.trim()) : [];
+  if (
+    normalized.startsWith(",") ||
+    selections.length > 2 ||
+    selections.some((s) => !s || /^clear(?:\s|$)/i.test(s) || s.includes("="))
+  ) {
+    throw new Error(COMMAND_TOPIC_HELP[kind][0]);
+  }
+  if (firstOption >= 0) {
+    const args = normalized.slice(firstOption).replace(/^[\s,]/, "");
+    for (const arg of args.split(/,|\s+/)) {
+      const match = /^(\w+)=([^=]+)$/.exec(arg.toLowerCase());
+      if (!match) throw new Error(COMMAND_TOPIC_HELP[kind][0]);
+      const [, key, raw] = match;
+      if (key in options) throw new Error(`Repeated option '${key}'`);
+      if (
+        key === "inter_chain" ||
+        (key === "exclude_14" && kind === "clashes") ||
+        (key === "include_his" && kind === "saltbridges")
+      ) {
+        if (!/^(on|off|true|false|1|0)$/.test(raw)) throw new Error(`Use ${key}=on or ${key}=off`);
+        options[key] = /^(on|true|1)$/.test(raw);
+      } else if (
+        (key === "cutoff" && kind !== "clashes") ||
+        (key === "angle" && kind === "hbonds") ||
+        (key === "overlap" && kind === "clashes")
+      ) {
+        const value = Number(raw);
+        if (
+          !Number.isFinite(value) || value < 0 ||
+          (key === "cutoff" && value === 0) ||
+          (key === "angle" && value > 180)
+        ) {
+          throw new Error(`Invalid ${key} '${raw}'. ${COMMAND_TOPIC_HELP[kind][0]}`);
+        }
+        options[key] = value;
+      } else {
+        throw new Error(`Unsupported ${kind} option '${key}'`);
+      }
+    }
+  }
+  return { type: "interactions", kind, clear: false, selections, options };
 }
 
 export function parseCommand(rawInput: string): ParsedCommand {
@@ -825,6 +917,19 @@ export function parseCommand(rawInput: string): ParsedCommand {
   if (cmd === "bg_color" || cmd === "bg") {
     if (!rest) throw new Error("Usage: bg_color <black|white|#hex>");
     return { type: "bg_color", color: resolvePymolColor(rest) || rest };
+  }
+
+  if (cmd === "angle" || cmd === "get_angle" || cmd === "dihedral" || cmd === "get_dihedral") {
+    const kind = cmd.endsWith("angle") ? "angle" : "dihedral";
+    const selections = rest.split(",").map((s) => s.trim());
+    if (selections.length !== (kind === "angle" ? 3 : 4) || selections.some((s) => !s)) {
+      throw new Error(COMMAND_TOPIC_HELP[kind][0]);
+    }
+    return { type: "measure_geometry", kind, selections, queryOnly: cmd.startsWith("get_") };
+  }
+
+  if (cmd === "hbonds" || cmd === "clashes" || cmd === "saltbridges") {
+    return parseInteractionCommand(cmd, rest);
   }
 
   if (cmd === "dist" || cmd === "distance") {

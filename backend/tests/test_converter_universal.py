@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.app import create_app
+from backend.api.convert import ConvertRequest, convert_batch
 from backend.core.chemformats import read_gro, read_mol2, read_pdbqt, read_pqr, read_sdf
 from backend.core.converter import TARGET_FORMATS, ConversionError, convert_file, read_input
 from backend.core.structure_io import sniff_format
@@ -183,6 +184,41 @@ def test_sniff_format_ligand_rich_mmcif_regression():
     assert sniff_format(text, "x.cif") == "cif"
 
 
+def test_same_folder_reserves_unread_sources_and_existing_outputs(tmp_path: Path):
+    cif = tmp_path / "protein.cif"
+    pdb = tmp_path / "protein.pdb"
+    pdb.write_text(_helix_pdb(n=5))
+    cif.write_text(gemmi.read_pdb_string(_helix_pdb(n=3)).make_mmcif_document().as_string())
+    reserved = tmp_path / "protein_1.pdb"
+    reserved.write_bytes(b"preserve existing output")
+    originals = {p: p.read_bytes() for p in (cif, pdb, reserved)}
+    report = convert_batch(ConvertRequest(paths=[str(cif), str(pdb)], target_format="pdb", output_dir=str(tmp_path)))
+    assert report["succeeded"] == 2
+    assert [Path(row["output"]).name for row in report["results"]] == ["protein_2.pdb", "protein_3.pdb"]
+    assert [row["atoms"] for row in report["results"]] == [12, 20]
+    assert all(row["warnings"] for row in report["results"])
+    assert all(p.read_bytes() == data for p, data in originals.items())
+
+
+def test_compression_decompression_and_late_collisions_preserve_existing_files(tmp_path: Path):
+    src = tmp_path / "model.v2.pdb"
+    src.write_text(_helix_pdb())
+    occupied = tmp_path / "model.v2.pdb.gz"
+    occupied.write_bytes(b"pre-existing")
+    # Simulate a destination created after the initial reservation scan.
+    result = convert_file(src, tmp_path, "pdb", compress=True, taken=set())
+    assert occupied.read_bytes() == b"pre-existing"
+    compressed = Path(result.outputs[0])
+    assert compressed.name == "model.v2_1.pdb.gz"
+    original = src.read_bytes()
+    gzip_src = tmp_path / "incoming" / occupied.name
+    gzip_src.parent.mkdir()
+    gzip_src.write_bytes(gzip.compress(original))
+    restored = convert_file(gzip_src, tmp_path, "pdb", decompress_only=True)
+    assert Path(restored.outputs[0]).name == "model.v2_1.pdb"
+    assert Path(restored.outputs[0]).read_bytes() == original == src.read_bytes()
+
+
 def test_gz_output_and_decompress_only(tmp_path: Path):
     (tmp_path / "s.pdb").write_text(_helix_pdb("A", 3))
     r = convert_file(tmp_path / "s.pdb", tmp_path / "o", "mol2", compress=True)
@@ -227,6 +263,6 @@ def test_convert_api_targets_summary_and_name_collisions(tmp_path: Path, monkeyp
     body = r.json()
     assert body["total"] == 3 and body["succeeded"] == 2 and body["failed"] == 1
     outs = sorted(Path(o).name for res in body["results"] for o in res["outputs"])
-    assert outs == ["x.sdf", "x_2.sdf"]  # same stem from two inputs never overwrites
+    assert outs == ["x.sdf", "x_1.sdf"]  # same stem from two inputs never overwrites
     bad = client.post("/api/convert", json={"paths": [str(tmp_path / "in")], "target_format": "docx", "output_dir": str(tmp_path / "o")})
     assert bad.status_code == 422

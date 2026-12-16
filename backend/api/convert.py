@@ -15,6 +15,7 @@ from ..core.converter import (
     ConversionError,
     convert_file,
     is_convertible_file,
+    reserved_paths,
 )
 from ..core.structure_io import StructureError
 
@@ -61,7 +62,10 @@ def convert_batch(req: ConvertRequest):
     if not expanded and not missing:
         raise HTTPException(status_code=400, detail=f"No supported structure files ({CONVERTER_INPUT_LABEL}) found")
 
-    taken: set[str] = set()
+    try:
+        taken = reserved_paths(expanded, out_dir)
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"Cannot reserve conversion paths: {exc}") from exc
     results = []
     for raw in missing:
         results.append(_error_result(raw, f"File not found: {raw}"))

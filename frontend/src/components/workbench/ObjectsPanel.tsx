@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { Eye, EyeOff, Trash2 } from "lucide-react";
 import { deduplicateChains } from "../../lib/chainSelection";
 import { PYMOL_COLOR_GROUPS, getPymolChainColor } from "../../lib/pymolColors";
@@ -53,7 +54,7 @@ interface ObjectsPanelProps {
   onZoomSelection: (name: string) => void;
 }
 
-export default function ObjectsPanel({
+function ObjectsPanel({
   height,
   objects,
   activeSessionId,
@@ -346,3 +347,5 @@ export default function ObjectsPanel({
     </section>
   );
 }
+
+export default memo(ObjectsPanel);

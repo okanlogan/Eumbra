@@ -148,6 +148,15 @@ export interface BatchJob {
   eta_sec?: number | null;
 }
 
+/** Append-only updates. On completion result_order maps input order to log indices. */
+export interface BatchDelta extends Omit<BatchJob, "ignored" | "unpaired"> {
+  ignored?: string[];
+  unpaired?: string[];
+  result_start: number;
+  next_cursor: number;
+  result_order?: number[] | null;
+}
+
 export interface BatchPreviewPair {
   pair_id: string;
   category: string;
@@ -477,6 +486,48 @@ export interface ContactMapResidue {
   resn: string;
 }
 
+export interface AtomRef {
+  sid?: string;
+  chain: string;
+  seq: number;
+  icode?: string;
+  name: string;
+  altloc?: string;
+  xyz?: [number, number, number];
+}
+
+export type InteractionKind = "hbonds" | "clashes" | "saltbridges";
+
+export interface InteractionAtom extends AtomRef {
+  x: number;
+  y: number;
+  z: number;
+  resname: string;
+}
+
+export interface InteractionPair {
+  a: InteractionAtom;
+  b: InteractionAtom;
+  distance: number;
+  angle?: number | null;
+  overlap?: number;
+  severity?: "moderate" | "severe";
+}
+
+export interface InteractionSelection {
+  sid?: string;
+  atoms?: AtomRef[];
+}
+
+export interface InteractionOptions {
+  cutoff?: number;
+  angle?: number;
+  overlap?: number;
+  inter_chain?: boolean;
+  exclude_14?: boolean;
+  include_his?: boolean;
+}
+
 export interface ContactMapResponse {
   session_id: string;
   name: string;
@@ -589,12 +640,7 @@ export interface EumbraSessionPayload {
   aliases: Record<string, string>;
   console_history: string[];
   selections: Record<string, NamedSelection>;
-  measurements: Array<{
-    name?: string;
-    a: { x: number; y: number; z: number; label: string };
-    b: { x: number; y: number; z: number; label: string };
-    distance: number;
-  }>;
+  measurements: import("../lib/measurements").DistanceMeasurement[];
   objects: Array<{
     session: EditorSessionSummary;
     baseColor: string;

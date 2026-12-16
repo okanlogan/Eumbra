@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
   ChevronDown,
   ExternalLink,
@@ -32,7 +32,7 @@ interface CommandConsoleProps {
   onDock?: () => void;
 }
 
-export default function CommandConsole({
+function CommandConsole({
   height = 150,
   popout = false,
   onTop = false,
@@ -295,3 +295,5 @@ export default function CommandConsole({
     </div>
   );
 }
+
+export default memo(CommandConsole);

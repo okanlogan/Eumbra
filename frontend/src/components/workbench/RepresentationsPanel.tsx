@@ -1,3 +1,4 @@
+import { memo, useEffect, useRef, useState } from "react";
 import { Plus, RotateCcw, Trash2 } from "lucide-react";
 import { PYMOL_COLOR_GROUPS, findPymolColorName } from "../../lib/pymolColors";
 import { validateSelectionExpr } from "../../lib/selection";
@@ -16,15 +17,104 @@ interface RepresentationsPanelProps {
   onResetStyle: () => void;
   onUpdateLayer: (layerId: string, patch: Partial<WorkbenchRepLayer>) => void;
   onDeleteLayer: (layerId: string) => void;
+  /** Transient viewer-only preview while a color picker is being dragged (no state, no undo). */
+  onPreviewLayer?: (layerId: string, patch: Partial<WorkbenchRepLayer>) => void;
 }
 
-export default function RepresentationsPanel({
+type LayerPatchFn = (layerId: string, patch: Partial<WorkbenchRepLayer>) => void;
+
+/**
+ * Native color picker that previews at most once per animation frame through the viewer's
+ * style-only path and commits to workbench state (one undo snapshot) only when the picker
+ * settles (`change`) or loses focus with an uncommitted value.
+ */
+function SolidColorSwatch({
+  layerId,
+  committedHex,
+  onPreview,
+  onCommit,
+}: {
+  layerId: string;
+  committedHex: string;
+  onPreview?: LayerPatchFn;
+  onCommit: LayerPatchFn;
+}) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [draft, setDraft] = useState<string | null>(null);
+  const pendingRef = useRef<string | null>(null);
+  const rafRef = useRef(0);
+  const live = useRef({ committedHex, onPreview, onCommit, layerId, draft });
+  live.current = { committedHex, onPreview, onCommit, layerId, draft };
+
+  // An external change (undo, preset, console `color`) supersedes any stale draft.
+  useEffect(() => setDraft(null), [committedHex]);
+
+  const flushPreview = () => {
+    rafRef.current = 0;
+    const hex = pendingRef.current;
+    pendingRef.current = null;
+    if (hex) live.current.onPreview?.(live.current.layerId, { solidColor: hex });
+  };
+
+  const commit = (hex: string) => {
+    if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    rafRef.current = 0;
+    pendingRef.current = null;
+    const { committedHex: base, onCommit: save, layerId: id } = live.current;
+    if (hex.toLowerCase() !== base.toLowerCase()) save(id, { solidColor: hex });
+    setDraft(null);
+  };
+
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    // React's onChange maps to the native `input` event; the native `change` event fires
+    // once when the picker is dismissed with a value, which is the commit point.
+    const onNativeChange = () => commit(el.value);
+    el.addEventListener("change", onNativeChange);
+    return () => {
+      el.removeEventListener("change", onNativeChange);
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      // Unmounted mid-drag (object switch): put the viewer back on the committed color.
+      const { draft: open, onPreview: preview, layerId: id, committedHex: base } = live.current;
+      if (open !== null && open.toLowerCase() !== base.toLowerCase()) preview?.(id, { solidColor: base });
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  return (
+    <input
+      ref={inputRef}
+      data-testid="rep-color-swatch"
+      type="color"
+      value={draft ?? committedHex}
+      onChange={(e) => {
+        const hex = e.target.value;
+        setDraft(hex);
+        if (!live.current.onPreview) {
+          commit(hex);
+          return;
+        }
+        pendingRef.current = hex;
+        if (!rafRef.current) rafRef.current = requestAnimationFrame(flushPreview);
+      }}
+      onBlur={() => {
+        // A native picker popup can blur the window mid-drag; only an in-page focus move commits.
+        if (draft !== null && document.hasFocus()) commit(draft);
+      }}
+      className="h-6 w-6 shrink-0 cursor-pointer border border-[#362b24] bg-transparent p-0"
+    />
+  );
+}
+
+export default memo(function RepresentationsPanel({
   activeObject,
   selections = {},
   onAddLayer,
   onResetStyle,
   onUpdateLayer,
   onDeleteLayer,
+  onPreviewLayer,
 }: RepresentationsPanelProps) {
   const visibleCount = activeObject
     ? activeObject.layers.filter((l) => l.visible).length
@@ -202,12 +292,11 @@ export default function RepresentationsPanel({
                           </optgroup>
                         ))}
                       </select>
-                      <input
-                        data-testid="rep-color-swatch"
-                        type="color"
-                        value={effectiveHex}
-                        onChange={(e) => onUpdateLayer(layer.id, { solidColor: e.target.value })}
-                        className="h-6 w-6 shrink-0 cursor-pointer border border-[#362b24] bg-transparent p-0"
+                      <SolidColorSwatch
+                        layerId={layer.id}
+                        committedHex={effectiveHex}
+                        onPreview={onPreviewLayer}
+                        onCommit={onUpdateLayer}
                       />
                     </div>
                   );
@@ -219,4 +308,4 @@ export default function RepresentationsPanel({
       )}
     </section>
   );
-}
+});

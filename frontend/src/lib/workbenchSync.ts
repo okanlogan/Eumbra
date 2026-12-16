@@ -1,8 +1,10 @@
-import type { PlotTabKind, ResidueKey } from "../types/api";
+import type { EditorSessionBrief, PlotTabKind, ResidueKey } from "../types/api";
 
 export const WORKBENCH_SYNC_CHANNEL = "eumbra-fovea-sync";
 
 export type WorkbenchSyncMessage =
+  | { type: "request-plot-sessions" }
+  | { type: "plot-sessions"; sid: string; sessions: EditorSessionBrief[] }
   | {
       type: "focus-residue";
       sid: string;

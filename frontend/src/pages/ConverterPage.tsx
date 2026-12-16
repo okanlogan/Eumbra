@@ -206,6 +206,7 @@ export default function ConverterPage() {
 
           <div className="space-y-2">
             <label className="block font-medium text-[#b0a195]">Output Directory</label>
+            <p className="text-[11px] text-[#bcac9d]">Existing files are preserved, even in the input folder. Conflicting names get _1, _2, and so on.</p>
             <div className="flex gap-2">
               <input
                 type="text"

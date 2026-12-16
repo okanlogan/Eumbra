@@ -32,6 +32,11 @@ import {
   type View8,
 } from "./cameraMath";
 import { completeConsoleInput, CONSOLE_COMMAND_NAMES } from "./autocomplete";
+import { atomLabel, interactionCsv, INTERACTION_LIMIT, selectInteractionLines, type InteractionLine } from "./interactions";
+import { measurementLabel, measurementObjectIds } from "./measurements";
+import "./batchRecoverySelfTest";
+import "./plotsStabilitySelfTest";
+import "./ligandStabilitySelfTest";
 import {
   applyPickToSelection,
   applySeqDragRange,
@@ -130,6 +135,7 @@ import {
 } from "./structureFormats";
 import {
   bumpRestoredVersions,
+  cloneSnapshot,
   createEmptyHistory,
   diffSessionsForBackendSync,
   MAX_WORKBENCH_HISTORY,
@@ -1847,11 +1853,91 @@ function testPickSelection(): void {
   );
 }
 
+function testInteractionCommands(): void {
+  for (const cmd of ["angle", "get_angle", "dihedral", "get_dihedral"]) {
+    const kind = cmd.endsWith("angle") ? "angle" : "dihedral";
+    const args = ["chain A and resi 9 and name C", "/A/10/N", "/A/10/CA"];
+    if (kind === "dihedral") args.push("/A/10/C");
+    parses(`${cmd.toUpperCase()} ${args.join(", ")}`, (p) =>
+      p.type === "measure_geometry" && p.kind === kind && p.queryOnly === cmd.startsWith("get_") &&
+      p.selections.join(",") === args.join(","));
+  }
+  for (const cmd of ["hbonds", "clashes", "saltbridges"]) {
+    parses(cmd, (p) => p.type === "interactions" && p.kind === cmd && !p.clear && !p.selections.length);
+    parses(cmd + " CLEAR", (p) => p.type === "interactions" && p.kind === cmd && p.clear);
+  }
+  parses("HBONDS protein, ligand cutoff=3.2 angle=135 inter_chain=ON", (p) =>
+    p.type === "interactions" && p.selections.join("/") === "protein/ligand" &&
+    p.options.cutoff === 3.2 && p.options.angle === 135 && p.options.inter_chain === true);
+  parses("clashes 5FJV chain A, overlap = .6, exclude_14=1", (p) =>
+    p.type === "interactions" && p.selections[0] === "5FJV chain A" &&
+    p.options.overlap === 0.6 && p.options.exclude_14 === true);
+  parses("saltbridges include_his=true cutoff=4", (p) =>
+    p.type === "interactions" && !p.selections.length && p.options.include_his === true && p.options.cutoff === 4);
+  check(parseSelectionExpr("protein").hetflag === false && parseSelectionExpr("ligand").hetflag === true,
+    "protein/ligand scope uses complementary hetflag selectors");
+  for (const bad of [
+    "angle a,b", "get_angle a,,c", "dihedral a,b,c", "get_dihedral a,b,c,d,e",
+    "hbonds cutoff=NaN", "hbonds cutoff=Infinity", "hbonds angle=181", "hbonds angle=-1",
+    "hbonds chain A,,chain B", "hbonds clear cutoff=3", "hbonds unknown=2", "hbonds cutoff=0",
+    "clashes overlap=-.4", "clashes cutoff=3.5", "clashes overlap=.4 overlap=.6",
+    "saltbridges a,b,c", "saltbridges include_his=maybe", "saltbridges cutoff=",
+  ]) rejects(bad);
+  const ctx = { objectNames: ["obj"], selectionNames: ["pocket"] };
+  for (const cmd of ["angle", "get_angle", "dihedral", "get_dihedral", "hbonds", "clashes", "saltbridges"]) {
+    check(Boolean(COMMAND_TOPIC_HELP[cmd]) && CONSOLE_COMMAND_NAMES.includes(cmd), `${cmd} help + completion`);
+    const prefix = cmd + " chain A, poc";
+    check(completeConsoleInput(prefix, prefix.length, ctx).matches.includes("pocket"), `${cmd} selection completion`);
+  }
+  check(completeConsoleInput("hbonds cut", 10, ctx).nextInput === "hbonds cutoff=", "interaction option completion");
+}
+
+function testInteractionResults(): void {
+  const a = { sid: "s1", chain: "A", seq: 3, icode: "B", resname: "ASP", name: "OD2", altloc: "A", x: 1, y: 0, z: 0 };
+  const b = { sid: "s2", chain: "B", seq: 4, resname: "LYS", name: "NZ", x: 0, y: 2, z: 1 };
+  const pair = { a, b, distance: 2.45, angle: null };
+  const lines: InteractionLine[] = Array.from({ length: INTERACTION_LIMIT + 1 }, (_, i) => ({
+    kind: "hbonds", pair: { ...pair, distance: 4 - i / 1000 },
+  }));
+  const focus = lines[0];
+  const closest = lines[lines.length - 1];
+  const clash: InteractionLine = { kind: "clashes", pair: { ...pair, overlap: 0.75, severity: "severe" } };
+  lines.push(clash);
+  const shown = selectInteractionLines(lines, { ...focus });
+  check(shown.length === INTERACTION_LIMIT && shown.includes(focus) && shown.includes(closest) && shown.includes(clash),
+    "cap preserves selected pair, closest contacts and severe clashes");
+  check(!shown.includes(lines[1]) && lines[0] === focus && !selectInteractionLines(lines, { ...focus, pair }).includes(focus),
+    "cap does not mutate results or reintroduce an absent focus");
+  check(atomLabel(a) === "A:ASP3B.OD2@A", "atom labels include insertion code and conformer");
+  const csv = interactionCsv("hbonds", lines.map((line) => line.pair));
+  check(csv.trim().split("\r\n").length === lines.length + 1 && csv.includes("4,\r\n"),
+    "CSV includes all results and leaves missing angles blank");
+  check(interactionCsv("clashes", [clash.pair]).includes("2.45,0.75,severe"), "CSV includes overlap and severity");
+  const escaped = interactionCsv("saltbridges", [{ ...pair, a: { ...a, chain: '=A,"B' } }]);
+  check(escaped.includes(`"'=A,""B:`), "CSV escapes quotes and guards against formula evaluation");
+
+  const start = { x: 1, y: 0, z: 0, label: "A", atom: a };
+  const end = { x: 0, y: 1, z: 0, label: "B", atom: b };
+  const legacy = { a: start, b: end, distance: 2.45 };
+  const torsion = { ...legacy, kind: "dihedral" as const, c: start, d: end, value: 60, visible: false };
+  check(measurementLabel(legacy) === "2.45 Å" && measurementLabel(torsion) === "+60.00°" &&
+    measurementLabel({ ...torsion, value: -60 }) === "-60.00°", "distance and signed torsion labels");
+  check(measurementObjectIds(torsion).join(",") === "s1,s2", "deduplicated measurement ownership");
+  const snapshot = snapOf([], "s1");
+  snapshot.measurements = [{ ...torsion, objectIds: ["s1", "s2"] }];
+  const copy = cloneSnapshot(snapshot).measurements[0];
+  check(copy.visible === false && copy.c?.atom?.name === "OD2" && copy.d?.atom?.name === "NZ" &&
+    copy.c.atom !== a && copy.d.atom !== b && copy.objectIds !== snapshot.measurements[0].objectIds &&
+    copy.objectIds?.join(",") === "s1,s2", "history deep copies all points, atom references and ownership");
+}
+
 export function runV031SelfTest(): string {
   failures.length = 0;
   checks = 0;
   const sections: Array<[string, () => void]> = [
     ["commands", testCommandParsing],
+    ["interaction-commands", testInteractionCommands],
+    ["interaction-results", testInteractionResults],
     ["invalid", testInvalidCommands],
     ["color-scoping", testColorScoping],
     ["selections", testSelections],

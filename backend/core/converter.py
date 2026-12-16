@@ -10,7 +10,6 @@ the target stores them) *before* it is written, so a malformed file is never lef
 from __future__ import annotations
 
 import gzip
-import os
 import re
 import xml.sax.saxutils as xml_escape
 from dataclasses import dataclass, field
@@ -404,16 +403,45 @@ def _target_ext(target: str) -> str:
     return "." + target
 
 
-def _unique(path: Path, taken: set[str]) -> Path:
-    cand = path
-    k = 2
-    while str(cand).lower() in taken:
-        base = path.name
-        stem, dot, rest = base.partition(".")
-        cand = path.with_name(f"{stem}_{k}{dot}{rest}")
-        k += 1
-    taken.add(str(cand).lower())
-    return cand
+def _path_key(path: Path) -> str:
+    return str(path.parent.resolve() / path.name).casefold()
+
+
+def reserved_paths(inputs: list[Path], out_dir: Path) -> set[str]:
+    """Reserve the entire batch before converting the first input."""
+    taken = {_path_key(src) for src in inputs}
+    if out_dir.is_dir():
+        root = out_dir.resolve()
+        taken.update(str(root / entry.name).casefold() for entry in out_dir.iterdir())
+    return taken
+
+
+def _write_unique(path: Path, data: bytes, taken: set[str], warnings: list[str]) -> Path:
+    inner = path.with_suffix("") if path.suffix.lower() == ".gz" else path
+    suffix = path.name[len(inner.stem):]
+    root = path.parent.resolve()
+    index = 0
+    while True:
+        candidate = path if not index else path.with_name(f"{inner.stem}_{index}{suffix}")
+        index += 1
+        key = str(root / candidate.name).casefold()
+        if key in taken:
+            continue
+        taken.add(key)
+        try:
+            # Another conversion may have claimed this name after the directory scan.
+            stream = candidate.open("xb")
+        except FileExistsError:
+            continue
+        try:
+            with stream:
+                stream.write(data)
+        except OSError:
+            candidate.unlink(missing_ok=True)
+            raise
+        if candidate != path:
+            warnings.append(f"Kept existing or reserved name '{path.name}'. Wrote '{candidate.name}' instead.")
+        return candidate
 
 
 def convert_file(
@@ -425,7 +453,7 @@ def convert_file(
     decompress_only: bool = False,
     taken: set[str] | None = None,
 ) -> ConversionResult:
-    taken = taken if taken is not None else set()
+    taken = taken if taken is not None else reserved_paths([src], out_dir)
     target = target.lower().lstrip(".")
     inp = read_input(src)
     src_fmt = Path(inp.inner_name).suffix.lower().lstrip(".")
@@ -433,13 +461,10 @@ def convert_file(
     n_atoms = sum(len(r.atoms) for r in inp.records)
 
     if decompress_only:
-        out_path = _unique(out_dir / inp.inner_name, taken)
-        if out_path.resolve() == src.resolve():
-            raise ConversionError("Output would overwrite the source file; choose another output folder")
         warnings = list(inp.warnings)
         if not inp.is_gz:
             warnings.append("Input is not gzip-compressed: copied unchanged after validation.")
-        out_path.write_bytes(inp.raw_bytes)
+        out_path = _write_unique(out_dir / inp.inner_name, inp.raw_bytes, taken, warnings)
         return ConversionResult(str(src), [str(out_path)], warnings, n_atoms, len(inp.records), src_fmt, src_fmt)
 
     if target not in TARGET_FORMATS:
@@ -460,12 +485,7 @@ def convert_file(
     written: list[str] = []
     for suffix, data in files:
         name = f"{stem}{suffix}{_target_ext(target)}" + (".gz" if compress else "")
-        out_path = _unique(out_dir / name, taken)
-        if out_path.exists() and out_path.resolve() == src.resolve():
-            raise ConversionError("Output would overwrite the source file; choose another output folder")
         payload = gzip.compress(data, mtime=0) if compress else data
-        tmp = out_path.with_name(out_path.name + ".part")
-        tmp.write_bytes(payload)
-        os.replace(tmp, out_path)
+        out_path = _write_unique(out_dir / name, payload, taken, warnings)
         written.append(str(out_path))
     return ConversionResult(str(src), written, warnings, n_atoms, len(inp.records), src_fmt, target)

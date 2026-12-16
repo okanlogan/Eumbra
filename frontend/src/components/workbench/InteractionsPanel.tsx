@@ -1,0 +1,190 @@
+import { memo, useMemo, useState } from "react";
+import { exportChartToPath } from "../../lib/api";
+import { atomLabel, interactionCsv, INTERACTION_LIMIT } from "../../lib/interactions";
+import { measurementLabel, measurementObjectIds, type DistanceMeasurement, type MeasureKind } from "../../lib/measurements";
+import { nativeSaveFile, triggerBlobDownload } from "../../lib/native";
+import type { ResultSet, WorkbenchAnalysis } from "../../lib/useWorkbenchAnalysis";
+import type { InteractionKind, InteractionOptions, InteractionPair } from "../../types/api";
+import "./InteractionsPanel.css";
+
+const categories = {
+  hbonds: { title: "H-Bonds", color: "#67e8f9" },
+  clashes: { title: "Clashes", color: "#ff7485" },
+  saltbridges: { title: "Salt Bridges", color: "#fbb452" },
+};
+const kinds = Object.keys(categories) as InteractionKind[];
+const modes: MeasureKind[] = ["distance", "angle", "dihedral"];
+const PAGE_SIZE = 60;
+
+type Props = {
+  analysis: WorkbenchAnalysis;
+  measurements: DistanceMeasurement[];
+  activeId: string;
+  measuring: boolean;
+  onStart: (kind: MeasureKind) => void;
+};
+
+async function download(result: ResultSet) {
+  const name = result.kind + ".csv";
+  const path = await nativeSaveFile(name, ["CSV Table (*.csv)"]);
+  if (path === null || path === "") return;
+  const csv = interactionCsv(result.kind, result.pairs);
+  if (path === undefined) triggerBlobDownload(new Blob([csv], { type: "text/csv;charset=utf-8" }), name);
+  else await exportChartToPath("data:text/csv;charset=utf-8," + encodeURIComponent(csv), path);
+}
+
+function Options({ analysis, result }: { analysis: WorkbenchAnalysis; result?: ResultSet }) {
+  const type = analysis.selected;
+  const opts = result?.options || {};
+  return (
+    <details className="ia-settings">
+      <summary>Selections &amp; cutoffs</summary>
+      <form onSubmit={e => {
+        e.preventDefault();
+        const data = new FormData(e.currentTarget);
+        const one = String(data.get("one") || "").trim();
+        const two = String(data.get("two") || "").trim();
+        const selections = two ? [one || "all", two] : one ? [one] : [];
+        const options: InteractionOptions = { inter_chain: data.has("inter_chain") };
+        if (type === "clashes") {
+          options.overlap = Number(data.get("overlap"));
+          options.exclude_14 = data.has("exclude_14");
+        } else {
+          options.cutoff = Number(data.get("cutoff"));
+          if (type === "hbonds") options.angle = Number(data.get("angle"));
+          else options.include_his = data.has("include_his");
+        }
+        void analysis.run(type, selections, options).catch(analysis.report);
+      }}>
+        <input name="one" aria-label="First selection" placeholder="First selection · all" defaultValue={result?.selections[0]} />
+        <input name="two" aria-label="Second selection" placeholder="Second selection · optional" defaultValue={result?.selections[1]} />
+        {type === "clashes" ? <>
+          <label>Min. overlap (Å)<input required name="overlap" type="number" min="0" step="any" defaultValue={opts.overlap ?? 0.4}/></label>
+          <label><input type="checkbox" name="exclude_14" defaultChecked={opts.exclude_14}/>Exclude 1–4 pairs</label>
+        </> : <>
+          <label>Max. distance (Å)<input required name="cutoff" type="number" min="0.0001" step="any" defaultValue={opts.cutoff ?? (type === "hbonds" ? 3.5 : 4)}/></label>
+          {type === "hbonds" ?
+            <label>Min. D–H···A (°)<input required name="angle" type="number" min="0" max="180" step="any" defaultValue={opts.angle ?? 120}/></label> :
+            <label><input type="checkbox" name="include_his" defaultChecked={opts.include_his}/>Include histidine</label>}
+        </>}
+        <label><input type="checkbox" name="inter_chain" defaultChecked={opts.inter_chain}/>Inter-chain only</label>
+        <button disabled={analysis.busy(type)}>Run {categories[type].title}</button>
+      </form>
+    </details>
+  );
+}
+
+function Results({ result, analysis }: { result: ResultSet; analysis: WorkbenchAnalysis }) {
+  const { pairs, kind } = result;
+  type Column = "a" | "b" | "distance" | "angle" | "overlap";
+  const [sort, setSort] = useState<Column>(kind === "clashes" ? "overlap" : "distance");
+  const [desc, setDesc] = useState(kind === "clashes");
+  const [page, setPage] = useState(0);
+  const size = Math.ceil(pairs.length / PAGE_SIZE);
+  const currentPage = Math.min(page, Math.max(0, size - 1));
+  const sorted = useMemo(() => {
+    const direction = desc ? -1 : 1;
+    return [...pairs].sort((p, q) => {
+      if (sort === "a" || sort === "b") return direction * atomLabel(p[sort]).localeCompare(atomLabel(q[sort]));
+      const x = p[sort], y = q[sort];
+      return x == null ? (y == null ? 0 : 1) : y == null ? -1 : direction * (x - y);
+    });
+  }, [pairs, sort, desc]);
+  const header = (key: Column, title: string) => (
+    <th aria-sort={sort === key ? (desc ? "descending" : "ascending") : "none"}>
+      <button onClick={() => { setSort(key); setDesc(key === sort ? !desc : key === "overlap"); setPage(0); }}>
+        {title}{sort === key ? (desc ? " ↓" : " ↑") : ""}
+      </button>
+    </th>
+  );
+  const names = kind === "hbonds" ? ["Donor", "Acceptor"] : kind === "clashes" ? ["Atom 1", "Atom 2"] : ["Acidic", "Basic"];
+  const inspect = (pair: InteractionPair) => analysis.inspect({ kind, pair });
+  return <>
+    <div className="ia-row">
+      <strong>{pairs.length.toLocaleString()} pairs</strong>
+      <button disabled={!pairs.length} onClick={() => void download(result).catch(analysis.report)}>CSV ↓</button>
+      <button onClick={() => void analysis.run(kind, [], {}, true)}>Clear</button>
+    </div>
+    {kind === "hbonds" && <p>— indicates a heavy-atom candidate without a measured hydrogen angle.</p>}
+    {size > 1 && <div className="ia-row">
+      <button disabled={!currentPage} onClick={() => setPage(currentPage - 1)}>Previous</button>
+      <span>{currentPage + 1} / {size}</span>
+      <button disabled={currentPage + 1 >= size} onClick={() => setPage(currentPage + 1)}>Next</button>
+    </div>}
+    {!!pairs.length && <div className="ia-table">
+      <table>
+        <thead><tr>
+          {header("a", names[0])}{header("b", names[1])}{header("distance", "Å")}
+          {kind === "hbonds" && header("angle", "°")}
+          {kind === "clashes" && header("overlap", "Overlap Å")}
+        </tr></thead>
+        <tbody>{sorted.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE).map((pair, i) => (
+          <tr key={i} tabIndex={0} aria-selected={analysis.focused?.pair === pair}
+            title={pair.severity || "Focus pair"} onClick={() => inspect(pair)}
+            onKeyDown={e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); inspect(pair); } }}>
+            <td>{atomLabel(pair.a)}</td><td>{atomLabel(pair.b)}</td><td>{pair.distance.toFixed(2)}</td>
+            {kind === "hbonds" && <td>{pair.angle?.toFixed(1) ?? "—"}</td>}
+            {kind === "clashes" && <td className={pair.severity === "severe" ? "ia-severe" : ""}>{pair.overlap?.toFixed(2)}</td>}
+          </tr>
+        ))}</tbody>
+      </table>
+    </div>}
+  </>;
+}
+
+function InteractionsPanel({ analysis, measurements, activeId, measuring, onStart }: Props) {
+  const { current, selected, commit } = analysis;
+  const result = current.find(r => r.kind === selected);
+  const local = measurements.filter(m => {
+    const ids = measurementObjectIds(m);
+    return !ids.length || ids.includes(activeId);
+  });
+  return <section className="ia-panel" aria-label="Interactions and measurements">
+    <div className="ia-row">
+      <h3>Measurements</h3>
+      {!!local.length && <button onClick={() => {
+        analysis.cancelMeasurement();
+        commit(measurements.filter(m => !local.includes(m)), "Clear measurements");
+      }}>Clear all</button>}
+    </div>
+    <div className="ia-row ia-modes">
+      {modes.map(mode => <button key={mode} disabled={!activeId} aria-pressed={measuring && analysis.kind === mode}
+        onClick={() => onStart(mode)}>{mode}</button>)}
+    </div>
+    {measuring && <p role="status">Pick atom {(analysis.pending?.length || 0) + 1} of {modes.indexOf(analysis.kind) + 2} · Esc cancels</p>}
+    <div className="ia-measures">{local.map((m, i) => (
+      <div className="ia-row" key={i}>
+        <label title={[m.a, m.b, m.c, m.d].filter(Boolean).map(p => p?.label).join(" → ")}>
+          <input type="checkbox" checked={m.visible !== false} onChange={() =>
+            commit(measurements.map(item => item === m ? { ...item, visible: item.visible === false } : item), "Toggle measurement")}/>
+          {measurementLabel(m)}
+        </label>
+        <button aria-label="Remove measurement" onClick={() =>
+          commit(measurements.filter(item => item !== m), "Remove measurement")}>×</button>
+      </div>
+    ))}</div>
+    <h3>Interactions</h3>
+    {kinds.map(k => {
+      const layer = current.find(r => r.kind === k);
+      return <div className="ia-row ia-layer" key={k}>
+        <input type="checkbox" aria-label={"Show " + categories[k].title} checked={!!layer?.visible}
+          disabled={!activeId || analysis.busy(k)} onChange={() => layer ? analysis.toggle(k) :
+            void analysis.run(k, [], {}).catch(analysis.report)} />
+        <button aria-pressed={selected === k} onClick={() => analysis.setSelected(k)}>
+          <span style={{ color: categories[k].color }}>┄</span> {categories[k].title}
+          <span>{analysis.busy(k) ? "…" : layer?.pairs.length.toLocaleString()}</span>
+        </button>
+      </div>;
+    })}
+    {analysis.total > INTERACTION_LIMIT && <p role="status">
+      Showing {INTERACTION_LIMIT} of {analysis.total.toLocaleString()} pairs in 3D, ranked by overlap or proximity. Tables and CSV include all pairs.
+    </p>}
+    {analysis.error && <p className="ia-severe" role="alert">{analysis.error}</p>}
+    {activeId ? <>
+      <Options key={JSON.stringify([selected, result?.selections, result?.options])} analysis={analysis} result={result}/>
+      {result && <Results key={selected} analysis={analysis} result={result}/>}
+    </> : <p>Load a structure to start measuring.</p>}
+  </section>;
+}
+
+export default memo(InteractionsPanel);

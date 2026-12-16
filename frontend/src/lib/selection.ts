@@ -2,6 +2,7 @@
  * PyMOL + VMD selection expression translator into 3Dmol.js AtomSelectionSpec.
  */
 import type { NamedSelection, ResidueKey } from "../types/api";
+import { isLigandLayer, WATER_RESNS } from "./ligandLayers";
 
 export class SelectionParseError extends Error {}
 
@@ -237,7 +238,6 @@ export function parseSelectionExpr(
 
     const low = tok.toLowerCase();
 
-const WATER_RESNS = ["HOH", "WAT", "DOD", "H2O", "SOL", "TIP", "TIP3", "SPC"];
 
     if (low === "all" || tok === "*") return {};
     if (low === "protein" || low === "polymer") {
@@ -246,7 +246,7 @@ const WATER_RESNS = ["HOH", "WAT", "DOD", "H2O", "SOL", "TIP", "TIP3", "SPC"];
     if (low === "water" || low === "waters" || low === "solvent") {
       return { resn: WATER_RESNS };
     }
-    if (low === "hetatm" || low === "organic" || low === "ligand" || low === "ligands") {
+    if (isLigandLayer({ selection: low })) {
       return { hetflag: true, not: { resn: [...WATER_RESNS, "MSE"] } };
     }
     if (low === "hydrogen" || low === "hydrogens" || low === "h.") {

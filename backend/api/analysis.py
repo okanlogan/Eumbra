@@ -7,6 +7,8 @@ from typing import Any, Literal
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel
 
+from . import interactions
+
 from ..core.editor import SESSIONS, EditorError, SessionNotFoundError
 from ..core.pae import PAEError, parse_pae_json
 from ..core.plots import (
@@ -18,6 +20,7 @@ from ..core.plots import (
 )
 
 router = APIRouter(prefix="/analysis", tags=["analysis"])
+router.include_router(interactions.router)
 
 
 class PaeJsonPayloadRequest(BaseModel):

@@ -1,4 +1,5 @@
-import { Crosshair, MousePointer2, Rotate3d, RotateCw, Ruler } from "lucide-react";
+import { Crosshair, MousePointer2, Rotate3d, RotateCw, Ruler, Waypoints } from "lucide-react";
+import type { MeasureKind } from "../../lib/measurements";
 import type { EditorCounts, MouseMode } from "../../types/api";
 
 interface StatusBarProps {
@@ -14,6 +15,9 @@ interface StatusBarProps {
   counts: EditorCounts | null;
   selectedCount: number;
   measureCount: number;
+  measureKind: MeasureKind;
+  onMeasureKindChange: (kind: MeasureKind) => void;
+  onOpenInteractions: () => void;
   onClearMeasurements: () => void;
 }
 
@@ -29,6 +33,9 @@ export default function StatusBar({
   counts,
   selectedCount,
   measureCount,
+  measureKind,
+  onMeasureKindChange,
+  onOpenInteractions,
   onClearMeasurements,
 }: StatusBarProps) {
   const modeCls = (active: boolean) =>
@@ -56,7 +63,7 @@ export default function StatusBar({
         )}
       </div>
 
-      <div className="flex items-center gap-1.5">
+      <div className="flex flex-wrap items-center gap-1.5">
         <button
           type="button"
           onClick={() => onMouseModeChange("rotate")}
@@ -75,14 +82,39 @@ export default function StatusBar({
           <MousePointer2 className="h-3 w-3" />
           Pick Atom
         </button>
+        <div className={modeCls(mouseMode === "measure")}>
+          <button
+            type="button"
+            onClick={() => onMouseModeChange("measure")}
+            className="flex items-center gap-1"
+            aria-pressed={mouseMode === "measure"}
+            title={`Pick ${{ distance: 2, angle: 3, dihedral: 4 }[measureKind]} atoms in order. Esc cancels the current picks.`}
+          >
+            <Ruler className="h-3 w-3" />
+            Measure
+          </button>
+          <select
+            aria-label="Measurement type"
+            value={measureKind}
+            className="cursor-pointer border-l border-[#4a3b31] bg-transparent pl-1 [&>option]:bg-[#201a16]"
+            onChange={(event) => {
+              onMeasureKindChange(event.target.value as MeasureKind);
+              onMouseModeChange("measure");
+            }}
+          >
+            <option value="distance">Distance</option>
+            <option value="angle">Angle</option>
+            <option value="dihedral">Dihedral</option>
+          </select>
+        </div>
         <button
           type="button"
-          onClick={() => onMouseModeChange("measure")}
-          className={modeCls(mouseMode === "measure")}
-          title="Click two atoms to measure Euclidean distance (Å)"
+          onClick={onOpenInteractions}
+          className={modeCls(false)}
+          title="Inspect interactions and measurements"
         >
-          <Ruler className="h-3 w-3" />
-          Measure Distance
+          <Waypoints className="h-3 w-3" />
+          Interactions
         </button>
         {onToggleSpinInertia && (
           <button
@@ -104,7 +136,7 @@ export default function StatusBar({
             type="button"
             onClick={onClearMeasurements}
             className="border border-[#362b24] bg-[#201a16] px-1.5 py-0.5 text-[10px] text-[#d9a06c] hover:text-[#f2eae4]"
-            title="Clear distance measurements"
+            title="Clear measurements"
           >
             <Crosshair className="inline h-3 w-3 mr-0.5" />
             Clear ({measureCount})

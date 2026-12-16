@@ -250,8 +250,11 @@ def cancel_job(job_id: str):
 
 
 @router.get("/jobs/{job_id}")
-def get_job_status(job_id: str):
-    job = JOB_MANAGER.get_job(job_id)
+def get_job_status(job_id: str, since: int | None = None):
+    """Omit since for input order. Otherwise append results from the returned result_start cursor."""
+    if since is not None and since < 0:
+        raise HTTPException(status_code=400, detail="since must be a non-negative result count")
+    job = JOB_MANAGER.snapshot(job_id, since)
     if job is None:
         raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
-    return job.to_dict()
+    return job.to_dict(since)

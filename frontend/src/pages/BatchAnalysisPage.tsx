@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   AlertTriangle,
@@ -35,6 +35,8 @@ import {
   uploadFiles,
 } from "../lib/api";
 import type { BatchSourcePayload } from "../lib/api";
+import { isExpiredPreview, pollingRetryMs } from "../lib/batchRecovery";
+import { mergeBatchDelta } from "../lib/batchPolling";
 import { nativeOpenFiles, nativeOpenFolder, nativeSaveFile, triggerBlobDownload } from "../lib/native";
 import {
   ANALYSIS_ACCEPT_ATTR,
@@ -184,13 +186,196 @@ function KpiCard({
   );
 }
 
-export default function BatchAnalysisPage() {
+const BatchResultRow = memo(function BatchResultRow({
+  jobId, row, isOpen, showPerChain, note, setExpandedPairs, handleSaveCorrected,
+}: {
+  jobId: string;
+  row: PairResult;
+  isOpen: boolean;
+  showPerChain: boolean;
+  note?: string;
+  setExpandedPairs: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
+  handleSaveCorrected: (row: PairResult, objective: "rmsd" | "tm") => Promise<void>;
+}) {
   const navigate = useNavigate();
+  const tmMap = row.tm_chain_mapping || row.chain_mapping;
+  const rmsdMap = row.rmsd_chain_mapping || row.chain_mapping;
+  const diverged = Boolean(row.mappings_diverge && rmsdMap && tmMap && rmsdMap !== tmMap);
+  const tmBadge =
+    row.complex_tm === null
+      ? "text-[#b0a195]"
+      : row.complex_tm >= 0.8
+        ? "text-emerald-400 font-semibold"
+        : row.complex_tm >= 0.5
+          ? "text-amber-300 font-semibold"
+          : "text-[#e06c58] font-semibold";
+  return (
+    <>
+      <tr className="group border-b border-[#29201b] hover:bg-[#2b231e]/70">
+        <td className="sticky left-0 z-10 w-8 min-w-[32px] bg-[#161210] px-2 py-2 group-hover:bg-[#2b231e]">
+          {showPerChain && row.chains.length > 0 && (
+            <button
+              type="button"
+              onClick={() =>
+                setExpandedPairs((prev) => ({
+                  ...prev,
+                  [row.pair_id]: !prev[row.pair_id],
+                }))
+              }
+              className="text-[#b0a195] hover:text-[#f2eae4]"
+            >
+              {isOpen ? (
+                <ChevronDown className="h-4 w-4" />
+              ) : (
+                <ChevronRight className="h-4 w-4" />
+              )}
+            </button>
+          )}
+        </td>
+        <td className="sticky left-8 z-10 min-w-[88px] whitespace-nowrap border-r border-[#362b24]/70 bg-[#161210] px-2 py-2 font-mono font-semibold text-[#f2eae4] group-hover:bg-[#2b231e]">
+          <button
+            type="button"
+            onClick={() =>
+              navigate(
+                `/?job_id=${encodeURIComponent(jobId)}&pair_id=${encodeURIComponent(row.pair_id)}&pdb_id=${encodeURIComponent(row.pdb_id)}`
+              )
+            }
+            className="hover:text-[#d9a06c] hover:underline"
+          >
+            {row.pdb_id}
+          </button>
+        </td>
+        <td className="px-2 py-2 whitespace-nowrap tabular-nums text-[#b0a195]">
+          {row.chain_count}
+        </td>
+        <td className="px-2 py-2 tabular-nums text-[#f2eae4]">
+          {row.status === "error" ? (
+            <span className="text-[#e06c58]">Error</span>
+          ) : (
+            <>
+              <div className="whitespace-nowrap font-medium">
+                {row.per_chain_tm_mean?.toFixed(3) ?? "—"}
+              </div>
+              {showPerChain && row.per_chain_tm_list && (
+                <div
+                  className="max-w-[150px] truncate text-[10px] text-[#7c6d62]"
+                  title={row.per_chain_tm_list}
+                >
+                  {row.per_chain_tm_list}
+                </div>
+              )}
+            </>
+          )}
+        </td>
+        <td className={`px-2 py-2 whitespace-nowrap tabular-nums ${tmBadge}`}>
+          {row.complex_tm?.toFixed(3) ?? "—"}
+        </td>
+        <td
+          className="px-2 py-2 whitespace-nowrap tabular-nums font-semibold text-teal-300"
+          title={row.per_chain_lddt_list ? `Per-chain lDDT: ${row.per_chain_lddt_list}` : "Cα-lDDT"}
+        >
+          {row.complex_lddt != null ? row.complex_lddt.toFixed(3) : "—"}
+        </td>
+        <td className="px-2 py-2 tabular-nums text-[#f2eae4]">
+          <div className="whitespace-nowrap font-medium">
+            {row.per_chain_rmsd_mean != null ? `${row.per_chain_rmsd_mean.toFixed(2)} Å` : "—"}
+          </div>
+          {showPerChain && row.per_chain_rmsd_list && (
+            <div
+              className="max-w-[150px] truncate text-[10px] text-[#7c6d62]"
+              title={row.per_chain_rmsd_list}
+            >
+              {row.per_chain_rmsd_list}
+            </div>
+          )}
+        </td>
+        <td className="px-2 py-2 whitespace-nowrap tabular-nums text-sky-300 font-medium">
+          {row.complex_rmsd !== null ? `${row.complex_rmsd.toFixed(2)} Å` : "—"}
+        </td>
+        <td className="px-2 py-2 whitespace-nowrap tabular-nums text-[#b0a195]">
+          {row.native_complex_sasa !== null
+            ? `${Math.round(row.native_complex_sasa)} / ${Math.round(row.model_complex_sasa ?? 0)}`
+            : "—"}
+        </td>
+        <td
+          className="px-2 py-2 whitespace-nowrap tabular-nums text-[#b0a195]"
+          title="Interface buried surface area ΔSASA = (Σ SASA_chain − SASA_complex) / 2 for Native / Model"
+        >
+          {row.native_interface_sasa !== null
+            ? `${Math.round(row.native_interface_sasa)} / ${Math.round(row.model_interface_sasa ?? 0)} Å²`
+            : "—"}
+        </td>
+        <td
+          className="max-w-[180px] truncate px-2 py-2 font-mono text-[11px] text-[#b0a195]"
+          title={row.status === "error" ? row.error || "" : diverged ? `TM: ${tmMap} | RMSD: ${rmsdMap}` : tmMap}
+        >
+          {row.status === "error" ? (
+            <span className="text-[#e06c58]">{row.error}</span>
+          ) : diverged ? (
+            <div
+              className="space-y-0.5 leading-tight"
+              title="Quaternary mismatch: USalign's TM-maximizing chain permutation differs from the RMSD-minimizing permutation."
+            >
+              <div className="truncate">
+                <span className="text-emerald-400 font-semibold">TM:</span> {tmMap}
+              </div>
+              <div className="truncate">
+                <span className="text-sky-300 font-semibold">RMSD:</span> {rmsdMap}
+              </div>
+            </div>
+          ) : (
+            tmMap
+          )}
+        </td>
+        <td className="px-2 py-2 whitespace-nowrap text-right">
+          {row.status === "ok" && (
+            <button
+              type="button"
+              onClick={() =>
+                navigate(
+                  `/?job_id=${encodeURIComponent(jobId)}&pair_id=${encodeURIComponent(row.pair_id)}&pdb_id=${encodeURIComponent(row.pdb_id)}`
+                )
+              }
+              className="inline-flex items-center gap-1 rounded bg-[#201a16] px-2 py-1 text-[11px] font-medium text-[#d9a06c] hover:bg-[#8c5a32] hover:text-[#f2eae4]"
+            >
+              <Box className="h-3 w-3" />
+              View
+            </button>
+          )}
+        </td>
+      </tr>
+      {isOpen && showPerChain && (
+        <tr className="bg-[#0e0b0a]">
+          <td colSpan={12} className="px-4 py-3">
+            <ExpandedPairDetail
+              row={row}
+              tmMap={tmMap}
+              rmsdMap={rmsdMap}
+              diverged={diverged}
+              note={note}
+              onSaveCorrected={() => void handleSaveCorrected(row, "rmsd")}
+              onOpenCorrected={() =>
+                navigate(
+                  `/?job_id=${encodeURIComponent(jobId)}&pair_id=${encodeURIComponent(row.pair_id)}&pdb_id=${encodeURIComponent(row.pdb_id)}&corrected=1`
+                )
+              }
+            />
+          </td>
+        </tr>
+      )}
+    </>
+  );
+});
+
+const BatchCharts = memo(ChartsPanel);
+
+export default function BatchAnalysisPage() {
   const [job, setJob] = useState<BatchJob | null>(null);
   const [jobId, setJobId] = useState<string>(() => sessionStorage.getItem("eumbra_last_job_id") || "");
   const [busy, setBusy] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
+  const [pollNotice, setPollNotice] = useState("");
   const [exportNote, setExportNote] = useState("");
   const [expandedPairs, setExpandedPairs] = useState<Record<string, boolean>>({});
   const [correctedNote, setCorrectedNote] = useState<Record<string, string>>({});
@@ -222,25 +407,25 @@ export default function BatchAnalysisPage() {
 
   const running = Boolean(job && (job.status === "queued" || job.status === "running"));
 
-  const handleSaveCorrected = async (row: PairResult, objective: "rmsd" | "tm" = "rmsd") => {
-    if (!job) return;
+  const handleSaveCorrected = useCallback(async (row: PairResult, objective: "rmsd" | "tm" = "rmsd") => {
+    if (!jobId) return;
     const base = stripStructureSuffix(row.model_path || "model") || "model";
     const defaultName = `${base}_corrected.pdb`;
     try {
       const chosen = await nativeSaveFile(defaultName, ["PDB Structure (*.pdb)", "mmCIF Structure (*.cif)"]);
       if (chosen === null || chosen === "") return;
       if (chosen === undefined) {
-        const res = await fetchCorrectedModel({ job_id: job.job_id, pair_id: row.pair_id, format: "pdb", objective });
+        const res = await fetchCorrectedModel({ job_id: jobId, pair_id: row.pair_id, format: "pdb", objective });
         triggerBlobDownload(new Blob([res.data], { type: "chemical/x-pdb" }), res.filename);
         setCorrectedNote((p) => ({ ...p, [row.pair_id]: `Downloaded ${res.filename} (${res.description})` }));
       } else {
-        const res = await fetchCorrectedModel({ job_id: job.job_id, pair_id: row.pair_id, output_path: chosen, objective });
+        const res = await fetchCorrectedModel({ job_id: jobId, pair_id: row.pair_id, output_path: chosen, objective });
         setCorrectedNote((p) => ({ ...p, [row.pair_id]: `Saved ${res.path} (${res.description})` }));
       }
     } catch (err) {
       setCorrectedNote((p) => ({ ...p, [row.pair_id]: err instanceof Error ? `Error: ${err.message}` : "Error" }));
     }
-  };
+  }, [jobId]);
 
   const updateScrollEdge = useCallback(() => {
     const el = tableScrollRef.current;
@@ -276,23 +461,37 @@ export default function BatchAnalysisPage() {
   }, []);
 
   useEffect(() => {
+    setPollNotice("");
     if (!jobId) return;
     let active = true;
+    let failures = 0;
+    // Local to this effect so a reconnect or a different job always starts at zero.
+    let snapshot: BatchJob | null = null;
     let timer: number | undefined;
     const poll = async () => {
       try {
-        const data = await fetchJob(jobId);
+        const delta = await fetchJob(jobId, snapshot?.results.length ?? 0);
         if (!active) return;
-        setJob(data);
-        if (data.status === "queued" || data.status === "running") {
+        snapshot = delta.job_id === jobId ? mergeBatchDelta(snapshot, delta) : null;
+        if (!snapshot) throw new Error("Inconsistent batch update. Refreshing results.");
+        failures = 0;
+        setPollNotice("");
+        setJob(snapshot);
+        if (snapshot.status === "queued" || snapshot.status === "running") {
           timer = window.setTimeout(poll, 600);
         } else {
           setBusy(false);
         }
       } catch (err) {
         if (!active) return;
+        const delay = pollingRetryMs(err, failures++);
+        if (delay !== null) {
+          setPollNotice(`Job status unavailable. Retrying in ${(delay / 1000).toFixed(1)} s…`);
+          timer = window.setTimeout(poll, delay);
+          return;
+        }
         setBusy(false);
-        // A job from a previous app session no longer exists on the backend.
+        setJob(null);
         sessionStorage.removeItem("eumbra_last_job_id");
         setJobId("");
         setErrorMsg(err instanceof Error ? err.message : "Failed to fetch job status");
@@ -408,7 +607,7 @@ export default function BatchAnalysisPage() {
         res = await startBatch({ preview_id: preview.preview_id, metrics: metricList });
       } catch (err) {
         // Preview ids are single-use / expire: re-read the same source once.
-        if (!source) throw err;
+        if (!source || !isExpiredPreview(err)) throw err;
         const pv = await previewBatch(source);
         setPreview(pv);
         res = await startBatch({ preview_id: pv.preview_id, metrics: metricList });
@@ -511,7 +710,7 @@ export default function BatchAnalysisPage() {
     }
   };
 
-  const categories = useMemo(() => Array.from(new Set((job?.results || []).map((r) => r.category))), [job]);
+  const categories = useMemo(() => Array.from(new Set((job?.results || []).map((r) => r.category))), [job?.results]);
 
   const filteredResults = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -524,7 +723,7 @@ export default function BatchAnalysisPage() {
       const hay = `${r.pdb_id} ${r.category} ${r.native_path} ${r.model_path} ${r.rmsd_chain_mapping || ""}`.toLowerCase();
       return hay.includes(q);
     });
-  }, [job, query, statusFilter, categoryFilter]);
+  }, [job?.results, query, statusFilter, categoryFilter]);
 
   const groupedResults = useMemo(() => {
     const groups = new Map<string, PairResult[]>();
@@ -562,6 +761,61 @@ export default function BatchAnalysisPage() {
     });
   }, [filteredResults, sortKey, sortAsc]);
 
+  // Elapsed/ETA updates do not need to walk the table or create row elements.
+  const tableRows = useMemo(() => groupedResults.map((group) => (
+    <Fragment key={group.category}>
+      <tr className="border-y border-[#362b24] bg-[#201a16]">
+        <td colSpan={12} className="px-3 py-2 text-xs font-bold uppercase tracking-wider text-[#d9a06c]">
+          {group.category} ({group.items.length})
+        </td>
+      </tr>
+      {group.items.map(row => (
+        <BatchResultRow
+          key={row.pair_id}
+          jobId={jobId}
+          row={row}
+          isOpen={Boolean(expandedPairs[row.pair_id])}
+          showPerChain={showPerChain}
+          note={correctedNote[row.pair_id]}
+          setExpandedPairs={setExpandedPairs}
+          handleSaveCorrected={handleSaveCorrected}
+        />
+      ))}
+      {/* Category Averages Row */}
+      <tr className="border-b border-[#362b24] bg-[#120e0c] text-[11px] font-semibold text-[#b0a195]">
+        <td className="sticky left-0 z-10 w-8 min-w-[32px] bg-[#120e0c] px-2 py-2" />
+        <td className="sticky left-8 z-10 whitespace-nowrap border-r border-[#362b24]/70 bg-[#120e0c] px-2 py-2 text-[#7c6d62]">
+          Category Average
+        </td>
+        <td className="px-2 py-2" />
+        <td className="px-2 py-2 whitespace-nowrap tabular-nums">
+          {group.avgPerChainTm !== null ? group.avgPerChainTm.toFixed(3) : "—"}
+        </td>
+        <td className="px-2 py-2 whitespace-nowrap tabular-nums text-[#d9a06c]">
+          {group.avgComplexTm !== null ? group.avgComplexTm.toFixed(3) : "—"}
+        </td>
+        <td className="px-2 py-2 whitespace-nowrap tabular-nums text-teal-300">
+          {group.avgComplexLddt !== null ? group.avgComplexLddt.toFixed(3) : "—"}
+        </td>
+        <td className="px-2 py-2 whitespace-nowrap tabular-nums">
+          {group.avgPerChainRmsd !== null ? `${group.avgPerChainRmsd.toFixed(2)} Å` : "—"}
+        </td>
+        <td className="px-2 py-2 whitespace-nowrap tabular-nums text-sky-300">
+          {group.avgComplexRmsd !== null ? `${group.avgComplexRmsd.toFixed(2)} Å` : "—"}
+        </td>
+        <td className="px-2 py-2 whitespace-nowrap tabular-nums">
+          {group.avgNativeSasa !== null ? `${Math.round(group.avgNativeSasa)} Å²` : "—"}
+        </td>
+        <td className="px-2 py-2 whitespace-nowrap tabular-nums">
+          {group.avgIfaceSasa !== null
+            ? `${Math.round(group.avgIfaceSasa)} / ${Math.round(group.avgModelIfaceSasa ?? 0)} Å²`
+            : "—"}
+        </td>
+        <td colSpan={2} />
+      </tr>
+    </Fragment>
+  )), [groupedResults, jobId, expandedPairs, showPerChain, correctedNote, handleSaveCorrected]);
+
   const summary = useMemo(() => {
     if (!job) return null;
     if (job.summary) return job.summary;
@@ -581,7 +835,7 @@ export default function BatchAnalysisPage() {
       ),
       by_category: {},
     };
-  }, [job]);
+  }, [job?.results, job?.summary]);
 
   const progressPct = job && job.total > 0 ? Math.round((job.completed / job.total) * 100) : 0;
 
@@ -609,7 +863,7 @@ export default function BatchAnalysisPage() {
   const tmPctGood = useMemo(() => {
     const tms = (job?.results || []).filter((r) => r.status === "ok" && r.complex_tm != null).map((r) => r.complex_tm as number);
     return tms.length ? (tms.filter((v) => v > 0.5).length / tms.length) * 100 : null;
-  }, [job]);
+  }, [job?.results]);
 
   return (
     <div className="mx-auto max-w-[1440px] space-y-5 p-6">
@@ -896,6 +1150,7 @@ export default function BatchAnalysisPage() {
         </section>
       )}
 
+      {pollNotice && <p role="status" className="text-xs text-amber-200">{pollNotice}</p>}
       {errorMsg && (
         <div className="flex items-center gap-2 rounded-xl border border-[#b84a39]/60 bg-[#3a1814] px-4 py-3 text-xs text-[#f2eae4]">
           <AlertTriangle className="h-4 w-4 shrink-0 text-[#e06c58]" />
@@ -1085,217 +1340,7 @@ export default function BatchAnalysisPage() {
                 </tr>
               </thead>
               <tbody>
-                {groupedResults.map((group) => (
-                  <Fragment key={group.category}>
-                    <tr className="border-y border-[#362b24] bg-[#201a16]">
-                      <td colSpan={12} className="px-3 py-2 text-xs font-bold uppercase tracking-wider text-[#d9a06c]">
-                        {group.category} ({group.items.length})
-                      </td>
-                    </tr>
-                    {group.items.map((row) => {
-                      const isOpen = Boolean(expandedPairs[row.pair_id]);
-                      const tmMap = row.tm_chain_mapping || row.chain_mapping;
-                      const rmsdMap = row.rmsd_chain_mapping || row.chain_mapping;
-                      const diverged = Boolean(row.mappings_diverge && rmsdMap && tmMap && rmsdMap !== tmMap);
-                      const tmBadge =
-                        row.complex_tm === null
-                          ? "text-[#b0a195]"
-                          : row.complex_tm >= 0.8
-                            ? "text-emerald-400 font-semibold"
-                            : row.complex_tm >= 0.5
-                              ? "text-amber-300 font-semibold"
-                              : "text-[#e06c58] font-semibold";
-                      return (
-                        <Fragment key={row.pair_id}>
-                          <tr className="group border-b border-[#29201b] hover:bg-[#2b231e]/70">
-                            <td className="sticky left-0 z-10 w-8 min-w-[32px] bg-[#161210] px-2 py-2 group-hover:bg-[#2b231e]">
-                              {showPerChain && row.chains.length > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setExpandedPairs((prev) => ({
-                                      ...prev,
-                                      [row.pair_id]: !prev[row.pair_id],
-                                    }))
-                                  }
-                                  className="text-[#b0a195] hover:text-[#f2eae4]"
-                                >
-                                  {isOpen ? (
-                                    <ChevronDown className="h-4 w-4" />
-                                  ) : (
-                                    <ChevronRight className="h-4 w-4" />
-                                  )}
-                                </button>
-                              )}
-                            </td>
-                            <td className="sticky left-8 z-10 min-w-[88px] whitespace-nowrap border-r border-[#362b24]/70 bg-[#161210] px-2 py-2 font-mono font-semibold text-[#f2eae4] group-hover:bg-[#2b231e]">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  navigate(
-                                    `/?job_id=${encodeURIComponent(job!.job_id)}&pair_id=${encodeURIComponent(row.pair_id)}&pdb_id=${encodeURIComponent(row.pdb_id)}`
-                                  )
-                                }
-                                className="hover:text-[#d9a06c] hover:underline"
-                              >
-                                {row.pdb_id}
-                              </button>
-                            </td>
-                            <td className="px-2 py-2 whitespace-nowrap tabular-nums text-[#b0a195]">
-                              {row.chain_count}
-                            </td>
-                            <td className="px-2 py-2 tabular-nums text-[#f2eae4]">
-                              {row.status === "error" ? (
-                                <span className="text-[#e06c58]">Error</span>
-                              ) : (
-                                <>
-                                  <div className="whitespace-nowrap font-medium">
-                                    {row.per_chain_tm_mean?.toFixed(3) ?? "—"}
-                                  </div>
-                                  {showPerChain && row.per_chain_tm_list && (
-                                    <div
-                                      className="max-w-[150px] truncate text-[10px] text-[#7c6d62]"
-                                      title={row.per_chain_tm_list}
-                                    >
-                                      {row.per_chain_tm_list}
-                                    </div>
-                                  )}
-                                </>
-                              )}
-                            </td>
-                            <td className={`px-2 py-2 whitespace-nowrap tabular-nums ${tmBadge}`}>
-                              {row.complex_tm?.toFixed(3) ?? "—"}
-                            </td>
-                            <td
-                              className="px-2 py-2 whitespace-nowrap tabular-nums font-semibold text-teal-300"
-                              title={row.per_chain_lddt_list ? `Per-chain lDDT: ${row.per_chain_lddt_list}` : "Cα-lDDT"}
-                            >
-                              {row.complex_lddt != null ? row.complex_lddt.toFixed(3) : "—"}
-                            </td>
-                            <td className="px-2 py-2 tabular-nums text-[#f2eae4]">
-                              <div className="whitespace-nowrap font-medium">
-                                {row.per_chain_rmsd_mean != null ? `${row.per_chain_rmsd_mean.toFixed(2)} Å` : "—"}
-                              </div>
-                              {showPerChain && row.per_chain_rmsd_list && (
-                                <div
-                                  className="max-w-[150px] truncate text-[10px] text-[#7c6d62]"
-                                  title={row.per_chain_rmsd_list}
-                                >
-                                  {row.per_chain_rmsd_list}
-                                </div>
-                              )}
-                            </td>
-                            <td className="px-2 py-2 whitespace-nowrap tabular-nums text-sky-300 font-medium">
-                              {row.complex_rmsd !== null ? `${row.complex_rmsd.toFixed(2)} Å` : "—"}
-                            </td>
-                            <td className="px-2 py-2 whitespace-nowrap tabular-nums text-[#b0a195]">
-                              {row.native_complex_sasa !== null
-                                ? `${Math.round(row.native_complex_sasa)} / ${Math.round(row.model_complex_sasa ?? 0)}`
-                                : "—"}
-                            </td>
-                            <td
-                              className="px-2 py-2 whitespace-nowrap tabular-nums text-[#b0a195]"
-                              title="Interface buried surface area ΔSASA = (Σ SASA_chain − SASA_complex) / 2 for Native / Model"
-                            >
-                              {row.native_interface_sasa !== null
-                                ? `${Math.round(row.native_interface_sasa)} / ${Math.round(row.model_interface_sasa ?? 0)} Å²`
-                                : "—"}
-                            </td>
-                            <td
-                              className="max-w-[180px] truncate px-2 py-2 font-mono text-[11px] text-[#b0a195]"
-                              title={row.status === "error" ? row.error || "" : diverged ? `TM: ${tmMap} | RMSD: ${rmsdMap}` : tmMap}
-                            >
-                              {row.status === "error" ? (
-                                <span className="text-[#e06c58]">{row.error}</span>
-                              ) : diverged ? (
-                                <div
-                                  className="space-y-0.5 leading-tight"
-                                  title="Quaternary mismatch: USalign's TM-maximizing chain permutation differs from the RMSD-minimizing permutation."
-                                >
-                                  <div className="truncate">
-                                    <span className="text-emerald-400 font-semibold">TM:</span> {tmMap}
-                                  </div>
-                                  <div className="truncate">
-                                    <span className="text-sky-300 font-semibold">RMSD:</span> {rmsdMap}
-                                  </div>
-                                </div>
-                              ) : (
-                                tmMap
-                              )}
-                            </td>
-                            <td className="px-2 py-2 whitespace-nowrap text-right">
-                              {row.status === "ok" && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    navigate(
-                                      `/?job_id=${encodeURIComponent(job!.job_id)}&pair_id=${encodeURIComponent(row.pair_id)}&pdb_id=${encodeURIComponent(row.pdb_id)}`
-                                    )
-                                  }
-                                  className="inline-flex items-center gap-1 rounded bg-[#201a16] px-2 py-1 text-[11px] font-medium text-[#d9a06c] hover:bg-[#8c5a32] hover:text-[#f2eae4]"
-                                >
-                                  <Box className="h-3 w-3" />
-                                  View
-                                </button>
-                              )}
-                            </td>
-                          </tr>
-                          {isOpen && showPerChain && (
-                            <tr className="bg-[#0e0b0a]">
-                              <td colSpan={12} className="px-4 py-3">
-                                <ExpandedPairDetail
-                                  row={row}
-                                  tmMap={tmMap}
-                                  rmsdMap={rmsdMap}
-                                  diverged={diverged}
-                                  note={correctedNote[row.pair_id]}
-                                  onSaveCorrected={() => void handleSaveCorrected(row, "rmsd")}
-                                  onOpenCorrected={() =>
-                                    navigate(
-                                      `/?job_id=${encodeURIComponent(job!.job_id)}&pair_id=${encodeURIComponent(row.pair_id)}&pdb_id=${encodeURIComponent(row.pdb_id)}&corrected=1`
-                                    )
-                                  }
-                                />
-                              </td>
-                            </tr>
-                          )}
-                        </Fragment>
-                      );
-                    })}
-                    {/* Category Averages Row */}
-                    <tr className="border-b border-[#362b24] bg-[#120e0c] text-[11px] font-semibold text-[#b0a195]">
-                      <td className="sticky left-0 z-10 w-8 min-w-[32px] bg-[#120e0c] px-2 py-2" />
-                      <td className="sticky left-8 z-10 whitespace-nowrap border-r border-[#362b24]/70 bg-[#120e0c] px-2 py-2 text-[#7c6d62]">
-                        Category Average
-                      </td>
-                      <td className="px-2 py-2" />
-                      <td className="px-2 py-2 whitespace-nowrap tabular-nums">
-                        {group.avgPerChainTm !== null ? group.avgPerChainTm.toFixed(3) : "—"}
-                      </td>
-                      <td className="px-2 py-2 whitespace-nowrap tabular-nums text-[#d9a06c]">
-                        {group.avgComplexTm !== null ? group.avgComplexTm.toFixed(3) : "—"}
-                      </td>
-                      <td className="px-2 py-2 whitespace-nowrap tabular-nums text-teal-300">
-                        {group.avgComplexLddt !== null ? group.avgComplexLddt.toFixed(3) : "—"}
-                      </td>
-                      <td className="px-2 py-2 whitespace-nowrap tabular-nums">
-                        {group.avgPerChainRmsd !== null ? `${group.avgPerChainRmsd.toFixed(2)} Å` : "—"}
-                      </td>
-                      <td className="px-2 py-2 whitespace-nowrap tabular-nums text-sky-300">
-                        {group.avgComplexRmsd !== null ? `${group.avgComplexRmsd.toFixed(2)} Å` : "—"}
-                      </td>
-                      <td className="px-2 py-2 whitespace-nowrap tabular-nums">
-                        {group.avgNativeSasa !== null ? `${Math.round(group.avgNativeSasa)} Å²` : "—"}
-                      </td>
-                      <td className="px-2 py-2 whitespace-nowrap tabular-nums">
-                        {group.avgIfaceSasa !== null
-                          ? `${Math.round(group.avgIfaceSasa)} / ${Math.round(group.avgModelIfaceSasa ?? 0)} Å²`
-                          : "—"}
-                      </td>
-                      <td colSpan={2} />
-                    </tr>
-                  </Fragment>
-                ))}
+                {tableRows}
               </tbody>
             </table>
           </div>
@@ -1304,7 +1349,7 @@ export default function BatchAnalysisPage() {
 
       {job && job.results.some((r) => r.status === "ok") && (
         <div ref={chartsRef}>
-          <ChartsPanel results={job.results} />
+          <BatchCharts results={job.results} />
         </div>
       )}
     </div>

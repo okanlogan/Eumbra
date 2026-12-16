@@ -62,6 +62,39 @@ def _normalize_layers(raw_layers: Any, fallback_color: str) -> list[dict[str, An
     return out
 
 
+def _normalize_measurement(item: dict[str, Any]) -> dict[str, Any]:
+    # Schema v1 distances predate "kind", visibility and object ownership.
+    kind = item.get("kind", "distance")
+    point_keys = {"distance": "ab", "angle": "abc", "dihedral": "abcd"}[kind]
+    result: dict[str, Any] = {}
+    if "kind" in item:
+        result["kind"] = kind
+    if item.get("name"):
+        result["name"] = str(item["name"])
+    if "visible" in item:
+        result["visible"] = bool(item["visible"])
+    if isinstance(item.get("objectIds"), list):
+        result["objectIds"] = [sid for sid in item["objectIds"] if isinstance(sid, str) and sid]
+    for key in point_keys:
+        point = item[key]
+        xyz = {axis: float(point[axis]) for axis in "xyz"}
+        if not all(math.isfinite(v) for v in xyz.values()):
+            raise ValueError("Non-finite measurement coordinates")
+        result[key] = {**xyz, "label": str(point.get("label") or key.upper())}
+    value = float(item["distance" if kind == "distance" else "value"])
+    if not math.isfinite(value) or value < (-180 if kind == "dihedral" else 0):
+        raise ValueError("Invalid measurement value")
+    if kind == "distance":
+        result["distance"] = value
+    elif value <= 180:
+        result["value"] = value
+        if "distance" in item:
+            result["distance"] = 0
+    else:
+        raise ValueError("Invalid measurement angle")
+    return result
+
+
 def validate_session_payload(raw: Any) -> dict[str, Any]:
     """Validate and normalize a decoded Workbench .eumbra JSON payload."""
     if not isinstance(raw, dict):
@@ -192,30 +225,9 @@ def validate_session_payload(raw: Any) -> dict[str, Any]:
         for m in raw_measurements:
             if not isinstance(m, dict):
                 continue
-            pt_a = m.get("a")
-            pt_b = m.get("b")
-            if not isinstance(pt_a, dict) or not isinstance(pt_b, dict):
-                continue
             try:
-                norm_measurements.append(
-                    {
-                        **({"name": str(m["name"])} if m.get("name") else {}),
-                        "a": {
-                            "x": float(pt_a["x"]),
-                            "y": float(pt_a["y"]),
-                            "z": float(pt_a["z"]),
-                            "label": str(pt_a.get("label") or "A"),
-                        },
-                        "b": {
-                            "x": float(pt_b["x"]),
-                            "y": float(pt_b["y"]),
-                            "z": float(pt_b["z"]),
-                            "label": str(pt_b.get("label") or "B"),
-                        },
-                        "distance": float(m["distance"]),
-                    }
-                )
-            except (KeyError, TypeError, ValueError):
+                norm_measurements.append(_normalize_measurement(m))
+            except (KeyError, TypeError, ValueError, OverflowError):
                 continue
 
     raw_cam = raw.get("camera_view")
