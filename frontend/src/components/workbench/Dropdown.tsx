@@ -7,11 +7,14 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
+import { Check, ChevronRight } from "lucide-react";
 
 export interface DropdownItem {
   id?: string;
   label?: string;
   shortcut?: string;
+  /** When defined, the row reserves a check column and shows a check mark if true. */
+  checked?: boolean;
   swatch?: string;
   disabled?: boolean;
   danger?: boolean;
@@ -159,17 +162,17 @@ export default function Dropdown({
                 maxHeight: coords.maxHeight,
                 zIndex: 9999,
               }}
-              className="min-w-[215px] overflow-y-auto border border-[#4a3b31] bg-[#201a16] py-1 shadow-2xl"
+              className="min-w-[215px] overflow-y-auto border border-line-strong bg-raised py-1 rounded-lg shadow-lg shadow-black/40"
             >
               {items.map((item, idx) => {
                 if (item.divider) {
-                  return <div key={`div-${idx}`} className="my-1 border-t border-[#362b24]" />;
+                  return <div key={`div-${idx}`} className="my-1 border-t border-line" />;
                 }
                 if (item.header) {
                   return (
                     <div
                       key={`hdr-${idx}`}
-                      className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#7c6d62]"
+                      className="px-2.5 py-1 text-[10px] font-medium text-ink-3"
                     >
                       {item.header}
                     </div>
@@ -206,15 +209,18 @@ export default function Dropdown({
                     }}
                     className={`flex w-full items-center justify-between gap-3 px-2.5 py-1 text-left text-[12px] transition ${
                       item.disabled
-                        ? "cursor-not-allowed text-[#7c6d62]/60"
+                        ? "cursor-not-allowed text-ink-3/60"
                         : item.danger
-                          ? "text-[#e06c58] hover:bg-[#3a1814] hover:text-[#f2eae4]"
+                          ? "text-danger hover:bg-danger-wash hover:text-ink"
                           : isSubOpen
-                            ? "bg-[#2b231e] text-[#f2eae4]"
-                            : "text-[#f2eae4] hover:bg-[#2b231e] hover:text-[#f2eae4]"
+                            ? "bg-lift text-ink"
+                            : "text-ink hover:bg-lift hover:text-ink"
                     }`}
                   >
                     <span className="flex items-center gap-2 min-w-0">
+                      {item.checked !== undefined && (
+                        <Check aria-hidden="true" className={`h-3 w-3 shrink-0 ${item.checked ? "text-copper" : "invisible"}`} />
+                      )}
                       {item.swatch && (
                         <span
                           className="h-2.5 w-2.5 shrink-0 rounded-sm border border-white/25"
@@ -224,10 +230,10 @@ export default function Dropdown({
                       <span className="truncate">{item.label}</span>
                     </span>
                     {hasChildren ? (
-                      <span className="text-[10px] text-[#b0a195]">▸</span>
+                      <ChevronRight aria-hidden="true" className="h-3 w-3 text-ink-3" />
                     ) : (
                       item.shortcut && (
-                        <span className="font-mono text-[10px] text-[#7c6d62]">
+                        <span className="rounded border border-line px-1 font-mono text-[10px] leading-4 text-ink-3">
                           {item.shortcut}
                         </span>
                       )
@@ -248,7 +254,7 @@ export default function Dropdown({
                   maxHeight: subCoords.maxHeight,
                   zIndex: 10000,
                 }}
-                className="min-w-[195px] overflow-y-auto border border-[#4a3b31] bg-[#201a16] py-1 shadow-2xl"
+                className="min-w-[195px] overflow-y-auto border border-line-strong bg-raised py-1 rounded-lg shadow-lg shadow-black/40"
               >
                 {activeSubItems.map((sub, sIdx) => (
                   <button
@@ -261,7 +267,7 @@ export default function Dropdown({
                       setActiveSubIdx(null);
                       sub.onClick?.();
                     }}
-                    className="flex w-full items-center justify-between gap-3 px-2.5 py-1 text-left text-[12px] text-[#f2eae4] transition hover:bg-[#2b231e] hover:text-[#f2eae4] disabled:cursor-not-allowed disabled:text-[#7c6d62]/60"
+                    className="flex w-full items-center justify-between gap-3 px-2.5 py-1 text-left text-[12px] text-ink transition hover:bg-lift hover:text-ink disabled:cursor-not-allowed disabled:text-ink-3/60"
                   >
                     <span className="flex items-center gap-2 min-w-0">
                       {sub.swatch && (
@@ -273,7 +279,7 @@ export default function Dropdown({
                       <span className="truncate font-mono text-[11px]">{sub.label}</span>
                     </span>
                     {sub.shortcut && (
-                      <span className="font-mono text-[10px] text-[#7c6d62]">{sub.shortcut}</span>
+                      <span className="font-mono text-[10px] text-ink-3">{sub.shortcut}</span>
                     )}
                   </button>
                 ))}

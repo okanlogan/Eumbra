@@ -1,4 +1,5 @@
 import { memo, useMemo, useState } from "react";
+import { Download } from "lucide-react";
 import { exportChartToPath } from "../../lib/api";
 import { atomLabel, interactionCsv, INTERACTION_LIMIT } from "../../lib/interactions";
 import { measurementLabel, measurementObjectIds, type DistanceMeasurement, type MeasureKind } from "../../lib/measurements";
@@ -102,7 +103,7 @@ function Results({ result, analysis }: { result: ResultSet; analysis: WorkbenchA
   return <>
     <div className="ia-row">
       <strong>{pairs.length.toLocaleString()} pairs</strong>
-      <button disabled={!pairs.length} onClick={() => void download(result).catch(analysis.report)}>CSV ↓</button>
+      <button className="inline-flex items-center gap-1" disabled={!pairs.length} onClick={() => void download(result).catch(analysis.report)}><Download className="h-3 w-3" aria-hidden="true" />CSV</button>
       <button onClick={() => void analysis.run(kind, [], {}, true)}>Clear</button>
     </div>
     {kind === "hbonds" && <p>— indicates a heavy-atom candidate without a measured hydrogen angle.</p>}

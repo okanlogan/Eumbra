@@ -79,7 +79,7 @@ function ObjectsPanel({
   onZoomSelection,
 }: ObjectsPanelProps) {
   const pillCls =
-    "border border-[#362b24] bg-[#201a16] px-1.5 py-0.5 text-[10px] font-bold text-[#b0a195] hover:border-[#c68b59] hover:bg-[#2b231e] hover:text-[#f2eae4]";
+    "rounded border border-line bg-raised px-1.5 py-0.5 text-[10px] font-medium text-ink-2 hover:border-copper hover:bg-lift hover:text-ink";
 
   const selectionList = Object.values(selections).filter((s) => s.residues.length > 0);
 
@@ -87,13 +87,13 @@ function ObjectsPanel({
     <section
       data-testid="objects-panel"
       style={{ height }}
-      className="flex shrink-0 flex-col border-b border-[#362b24] bg-[#161210]"
+      className="flex shrink-0 flex-col border-b border-line bg-panel"
     >
-      <div className="flex items-center justify-between border-b border-[#362b24] bg-[#120e0c] px-2.5 py-1.5">
-        <span className="text-[11px] font-bold uppercase tracking-wider text-[#b0a195]">
+      <div className="flex items-center justify-between border-b border-line bg-well px-2.5 py-1.5">
+        <span className="text-[11px] font-medium text-ink-2">
           Objects
         </span>
-        <span className="text-[10px] text-[#7c6d62]">{objects.length} loaded</span>
+        <span className="text-[10px] text-ink-3">{objects.length} loaded</span>
       </div>
 
       {superposeState.active && (
@@ -108,9 +108,9 @@ function ObjectsPanel({
         />
       )}
 
-      <div className="flex-1 overflow-y-auto divide-y divide-[#29201b]">
+      <div className="flex-1 overflow-y-auto divide-y divide-line-soft">
         {objects.length === 0 && (
-          <div className="px-3 py-4 text-center text-[11px] text-[#7c6d62]">
+          <div className="px-3 py-4 text-center text-[11px] text-ink-3">
             No structures loaded. Drop a file or click Open File.
           </div>
         )}
@@ -145,12 +145,12 @@ function ObjectsPanel({
               onClick: () => onAction(s.session_id, "remove_solvent"),
             },
             {
-              label: "Delete Chain...",
+              label: "Delete Chain…",
               disabled: !s.editable || uniqueChains.length < 2,
               onClick: () => onAction(s.session_id, "delete_chain"),
             },
             {
-              label: "Rename / Swap Chains...",
+              label: "Rename / Swap Chains…",
               disabled: !s.editable,
               onClick: () => onAction(s.session_id, "rename_chain"),
             },
@@ -171,7 +171,7 @@ function ObjectsPanel({
               onClick: () => onAction(s.session_id, "compute_sasa"),
             },
             { divider: true },
-            { label: "Save As...", onClick: () => onAction(s.session_id, "save_as") },
+            { label: "Save As…", onClick: () => onAction(s.session_id, "save_as") },
             { label: "Close Object", danger: true, onClick: () => onAction(s.session_id, "close") },
           ];
 
@@ -243,8 +243,8 @@ function ObjectsPanel({
               onClick={() => onSelectActive(s.session_id)}
               className={`cursor-pointer px-2 py-1 text-[11px] transition-colors ${
                 isActive
-                  ? "bg-[#2b231e] border-l-[3px] border-l-[#c68b59] ring-1 ring-inset ring-[#c68b59]/25"
-                  : "border-l-[3px] border-l-transparent hover:bg-[#201a16]"
+                  ? "bg-lift border-l-[3px] border-l-copper ring-1 ring-inset ring-copper/25"
+                  : "border-l-[3px] border-l-transparent hover:bg-raised"
               }`}
             >
               <div className="flex items-center justify-between gap-1">
@@ -256,7 +256,7 @@ function ObjectsPanel({
                       e.stopPropagation();
                       onToggleVisible(s.session_id);
                     }}
-                    className={obj.visible ? "text-emerald-400 hover:text-emerald-300" : "text-[#7c6d62] hover:text-[#b0a195]"}
+                    className={obj.visible ? "text-ok hover:text-ink" : "text-ink-3 hover:text-ink-2"}
                   >
                     {obj.visible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
                   </button>
@@ -266,20 +266,20 @@ function ObjectsPanel({
                     title={`Object color (${obj.baseColor})`}
                   />
                   <span
-                    className={`truncate font-mono text-[12px] font-semibold ${
-                      isActive ? "text-[#f2eae4]" : "text-[#b0a195]"
+                    className={`truncate font-mono text-[12px] font-medium ${
+                      isActive ? "text-ink" : "text-ink-2"
                     }`}
                     title={s.name}
                   >
                     {s.name}
                   </span>
                   {s.edited && (
-                    <span className="border border-amber-500/40 bg-amber-500/15 px-1 text-[9px] text-amber-300">
+                    <span className="border border-warn/30 bg-warn/10 px-1 text-[10px] text-warn">
                       edited
                     </span>
                   )}
                   {!s.editable && (
-                    <span className="border border-[#4a3b31] bg-[#201a16] px-1 text-[9px] text-[#b0a195]">
+                    <span className="border border-line-strong bg-raised px-1 text-[10px] text-ink-2">
                       view-only
                     </span>
                   )}
@@ -296,7 +296,7 @@ function ObjectsPanel({
                   <Dropdown title="Color" trigger="C" items={colorItems} align="right" triggerClassName={pillCls} />
                 </div>
               </div>
-              <div className="pl-5 text-[10px] leading-tight text-[#7c6d62]">
+              <div className="pl-5 text-[10px] leading-tight text-ink-3">
                 {s.editable
                   ? `${uniqueChains.length} ch${
                       uniqueChainIds.length > 0 && uniqueChainIds.length <= 8
@@ -312,13 +312,13 @@ function ObjectsPanel({
         {selectionList.map((sel) => (
           <div
             key={`sel-${sel.name}`}
-            className="flex items-center justify-between bg-[#120e0c] px-2 py-1 text-[11px]"
+            className="flex items-center justify-between bg-well px-2 py-1 text-[11px]"
           >
             <div className="flex items-center gap-1.5 min-w-0">
               <button
                 type="button"
                 onClick={() => onToggleSelectionVisible(sel.name)}
-                className={sel.visible ? "text-[#d9a06c]" : "text-[#7c6d62]"}
+                className={sel.visible ? "text-copper-hi" : "text-ink-3"}
                 title="Toggle selection highlight"
               >
                 {sel.visible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
@@ -326,17 +326,17 @@ function ObjectsPanel({
               <button
                 type="button"
                 onClick={() => onZoomSelection(sel.name)}
-                className="truncate font-mono font-semibold text-[#e6b88a] hover:underline"
+                className="truncate font-mono font-medium text-copper-soft hover:underline"
                 title={`Click to zoom (${sel.expr})`}
               >
                 ({sel.name})
               </button>
-              <span className="text-[10px] text-[#7c6d62]">{sel.residues.length} res</span>
+              <span className="text-[10px] text-ink-3">{sel.residues.length} res</span>
             </div>
             <button
               type="button"
               onClick={() => onDeleteSelection(sel.name)}
-              className="text-[#7c6d62] hover:text-[#e06c58]"
+              className="text-ink-3 hover:text-danger"
               title="Clear selection"
             >
               <Trash2 className="h-3 w-3" />

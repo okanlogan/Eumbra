@@ -68,14 +68,14 @@ export default function Layout() {
   }, []);
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#0e0b0a] text-[#f2eae4]">
+    <div className="flex h-screen w-screen overflow-hidden bg-canvas text-ink">
       <aside
-        className={`flex shrink-0 flex-col border-r border-[#362b24] bg-[#161210] transition-all duration-150 ${
+        className={`flex shrink-0 flex-col border-r border-line bg-panel ${
           effectiveCollapsed ? "w-12" : "w-60"
         }`}
       >
         <div
-          className={`flex items-center border-b border-[#362b24] ${
+          className={`flex items-center border-b border-line ${
             effectiveCollapsed ? "justify-center py-3" : "justify-between px-4 py-3.5"
           }`}
         >
@@ -90,8 +90,8 @@ export default function Layout() {
             />
             {!effectiveCollapsed && (
               <div>
-                <div className="text-sm font-bold tracking-tight text-[#f2eae4]">Eumbra</div>
-                <div className="text-[10px] font-medium text-[#b0a195]">Bioinformatics Suite</div>
+                <div className="text-sm font-semibold text-ink">Eumbra</div>
+                <div className="text-[10px] font-medium text-ink-2">Bioinformatics Suite</div>
               </div>
             )}
           </div>
@@ -101,7 +101,7 @@ export default function Layout() {
               type="button"
               onClick={toggleSidebar}
               title="Collapse sidebar"
-              className="text-[#b0a195] hover:text-[#f2eae4]"
+              className="text-ink-2 hover:text-ink"
             >
               <PanelLeftClose className="h-4 w-4" />
             </button>
@@ -122,8 +122,8 @@ export default function Layout() {
                     effectiveCollapsed ? "justify-center px-0 py-2" : "justify-between px-2.5 py-2"
                   } text-xs font-medium transition-colors ${
                     isActive
-                      ? "bg-[#c68b59]/[0.18] text-[#e6b88a] border-l-2 border-l-[#c68b59]"
-                      : "text-[#b0a195] hover:bg-[#2b231e] hover:text-[#f2eae4]"
+                      ? "bg-copper/[0.18] text-copper-soft border-l-2 border-l-copper"
+                      : "text-ink-2 hover:bg-lift hover:text-ink"
                   }`
                 }
               >
@@ -132,7 +132,7 @@ export default function Layout() {
                   {!effectiveCollapsed && <span>{item.label}</span>}
                 </span>
                 {!effectiveCollapsed && item.soon && (
-                  <span className="bg-[#201a16] px-1.5 py-0.5 text-[9px] font-semibold uppercase text-[#7c6d62]">
+                  <span className="bg-raised px-1.5 py-0.5 text-[10px] font-medium text-ink-3">
                     Soon
                   </span>
                 )}
@@ -141,7 +141,7 @@ export default function Layout() {
           })}
         </nav>
 
-        <div className="border-t border-[#362b24] p-2 text-[11px] text-[#b0a195]">
+        <div className="border-t border-line p-2 text-[11px] text-ink-2">
           {effectiveCollapsed ? (
             <div className="flex flex-col items-center gap-2">
               {isWorkbench && (
@@ -149,34 +149,34 @@ export default function Layout() {
                   type="button"
                   onClick={toggleSidebar}
                   title="Expand sidebar"
-                  className="text-[#b0a195] hover:text-[#f2eae4]"
+                  className="text-ink-2 hover:text-ink"
                 >
                   <PanelLeftOpen className="h-4 w-4" />
                 </button>
               )}
               <span
-                title={backendOk ? "Backend API Connected" : "Checking Backend..."}
-                className={`h-2 w-2 rounded-full ${backendOk ? "bg-emerald-400" : "bg-amber-400"}`}
+                title={backendOk ? "Backend API connected" : "Checking backend…"}
+                className={`h-2 w-2 rounded-full ${backendOk ? "bg-ok" : "bg-warn"}`}
               />
               <span
                 title={usalignOk ? "USalign Ready" : "USalign Not Found"}
-                className={`h-2 w-2 rounded-full ${usalignOk ? "bg-[#c68b59]" : "bg-[#e06c58]"}`}
+                className={`h-2 w-2 rounded-full ${usalignOk ? "bg-copper" : "bg-danger"}`}
               />
             </div>
           ) : (
             <div className="space-y-1.5 px-1.5 py-1">
               <div className="flex items-center justify-between">
                 <span className="flex items-center gap-1.5">
-                  <Cpu className="h-3.5 w-3.5 text-[#7c6d62]" />
+                  <Cpu className="h-3.5 w-3.5 text-ink-3" />
                   Backend API
                 </span>
-                <span className={`font-medium ${backendOk ? "text-emerald-400" : "text-amber-400"}`}>
-                  {backendOk ? "Connected" : "Checking..."}
+                <span className={`font-medium ${backendOk ? "text-ok" : "text-warn"}`}>
+                  {backendOk ? "Connected" : "Checking…"}
                 </span>
               </div>
               <div className="flex items-center justify-between">
                 <span>USalign Engine</span>
-                <span className={`font-medium ${usalignOk ? "text-emerald-400" : "text-[#e06c58]"}`}>
+                <span className={`font-medium ${usalignOk ? "text-ok" : "text-danger"}`}>
                   {usalignOk ? "Ready" : "Not Found"}
                 </span>
               </div>
@@ -185,7 +185,7 @@ export default function Layout() {
         </div>
       </aside>
 
-      <main className="relative flex-1 overflow-hidden bg-[#0e0b0a]">
+      <main className="relative flex-1 overflow-hidden bg-canvas">
         <div className={isWorkbench ? "h-full w-full" : "hidden"}>
           <WorkbenchPage isActive={isWorkbench} />
         </div>

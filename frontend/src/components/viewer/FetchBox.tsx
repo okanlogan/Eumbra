@@ -61,7 +61,7 @@ export default function FetchBox({ onLoaded, onError }: FetchBoxProps) {
   return (
     <form onSubmit={handleFetch} className="flex items-center gap-1" data-testid="fetch-form">
       <div className="relative">
-        <Globe className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-[#b0a195]" />
+        <Globe className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-ink-2" />
         <input
           type="text"
           data-testid="fetch-input"
@@ -69,7 +69,7 @@ export default function FetchBox({ onLoaded, onError }: FetchBoxProps) {
           onChange={(e) => setQuery(e.target.value)}
           placeholder="PDB / UniProt ID"
           title="4-char RCSB PDB ID (e.g. 8WWE) or UniProt ID (e.g. P00533)"
-          className="w-28 border border-[#362b24] bg-[#0e0b0a] py-1 pl-6 pr-1.5 text-[11px] text-[#f2eae4] placeholder:text-[#7c6d62] focus:border-[#c68b59] focus:outline-none"
+          className="w-28 rounded border border-line bg-canvas py-1 pl-6 pr-1.5 text-[11px] text-ink placeholder:text-ink-3 focus:border-copper focus:outline-none"
         />
       </div>
       <select
@@ -77,7 +77,7 @@ export default function FetchBox({ onLoaded, onError }: FetchBoxProps) {
         value={mode}
         onChange={(e) => setMode(e.target.value as FetchSourceMode)}
         title="Source & Assembly Mode"
-        className="border border-[#362b24] bg-[#0e0b0a] px-1.5 py-1 text-[10px] text-[#d6c8bd] focus:border-[#c68b59] focus:outline-none"
+        className="rounded border border-line bg-canvas px-1.5 py-1 text-[10px] text-ink focus:border-copper focus:outline-none"
       >
         <option value="auto">Auto (BioAsm 1)</option>
         <option value="rcsb_asm">RCSB: Bio Assembly 1</option>
@@ -89,7 +89,7 @@ export default function FetchBox({ onLoaded, onError }: FetchBoxProps) {
         value={fmt}
         onChange={(e) => setFmt(e.target.value as "cif" | "pdb")}
         title="Preferred Download Format"
-        className="border border-[#362b24] bg-[#0e0b0a] px-1 py-1 text-[10px] text-[#d6c8bd] focus:border-[#c68b59] focus:outline-none"
+        className="rounded border border-line bg-canvas px-1 py-1 text-[10px] text-ink focus:border-copper focus:outline-none"
       >
         <option value="cif">CIF</option>
         <option value="pdb">PDB</option>
@@ -98,7 +98,7 @@ export default function FetchBox({ onLoaded, onError }: FetchBoxProps) {
         type="submit"
         data-testid="fetch-submit-btn"
         disabled={loading || !query.trim()}
-        className="flex items-center gap-1 border border-[#362b24] bg-[#201a16] px-2.5 py-1 text-[11px] font-medium text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e] disabled:opacity-40"
+        className="flex items-center gap-1 rounded border border-line bg-raised px-2.5 py-1 text-[11px] font-medium text-ink hover:border-copper hover:bg-lift disabled:opacity-40"
       >
         {loading && <Loader2 className="h-3 w-3 animate-spin" />}
         Fetch

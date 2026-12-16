@@ -41,17 +41,17 @@ export default function StatusBar({
   const modeCls = (active: boolean) =>
     `flex items-center gap-1 border px-2 py-0.5 text-[11px] font-medium transition-colors ${
       active
-        ? "border-[#c68b59] bg-[#8c5a32]/40 text-[#f2eae4]"
-        : "border-[#362b24] bg-[#201a16] text-[#b0a195] hover:border-[#4a3b31] hover:text-[#f2eae4]"
+        ? "border-copper bg-copper-lo/40 text-ink"
+        : "border-line bg-raised text-ink-2 hover:border-line-strong hover:text-ink"
     }`;
 
   return (
-    <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-[#362b24] bg-[#120e0c] px-3 py-1 text-[11px] text-[#b0a195] select-none">
+    <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-well px-3 py-1 text-[11px] text-ink-2 select-none">
       <div className="flex items-center gap-3 font-mono text-[10px]">
         {counts ? (
           <span>
-            Atoms: <strong className="text-[#f2eae4]">{counts.atoms}</strong> • Res:{" "}
-            <strong className="text-[#f2eae4]">{counts.residues}</strong> • HOH:{" "}
+            Atoms: <strong className="text-ink">{counts.atoms}</strong> • Res:{" "}
+            <strong className="text-ink">{counts.residues}</strong> • HOH:{" "}
             <strong className="text-sky-300">{counts.waters}</strong> • Lig:{" "}
             <strong className="text-amber-300">{counts.ligands}</strong>
           </span>
@@ -59,7 +59,7 @@ export default function StatusBar({
           <span>Ready</span>
         )}
         {selectedCount > 0 && (
-          <span className="text-[#d9a06c]">• (sele): {selectedCount} res</span>
+          <span className="text-copper-hi">• (sele): {selectedCount} res</span>
         )}
       </div>
 
@@ -96,7 +96,7 @@ export default function StatusBar({
           <select
             aria-label="Measurement type"
             value={measureKind}
-            className="cursor-pointer border-l border-[#4a3b31] bg-transparent pl-1 [&>option]:bg-[#201a16]"
+            className="cursor-pointer border-l border-line-strong bg-transparent pl-1 [&>option]:bg-raised"
             onChange={(event) => {
               onMeasureKindChange(event.target.value as MeasureKind);
               onMouseModeChange("measure");
@@ -135,7 +135,7 @@ export default function StatusBar({
           <button
             type="button"
             onClick={onClearMeasurements}
-            className="border border-[#362b24] bg-[#201a16] px-1.5 py-0.5 text-[10px] text-[#d9a06c] hover:text-[#f2eae4]"
+            className="rounded border border-line bg-raised px-1.5 py-0.5 text-[10px] text-copper-hi hover:text-ink"
             title="Clear measurements"
           >
             <Crosshair className="inline h-3 w-3 mr-0.5" />
@@ -143,7 +143,7 @@ export default function StatusBar({
           </button>
         )}
 
-        <span className="mx-1 h-4 w-px bg-[#362b24]" />
+        <span className="mx-1 h-4 w-px bg-line" />
 
         <button
           type="button"

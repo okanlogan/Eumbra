@@ -252,23 +252,23 @@ export default function ChartsPanel({ results }: ChartsPanelProps) {
   if (okResults.length === 0) return null;
 
   return (
-    <section className="space-y-4 rounded-xl border border-[#362b24] bg-[#161210] p-5">
+    <section className="space-y-4 rounded-lg border border-line bg-panel p-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-sm font-semibold text-[#f2eae4]">Oligomeric Category Visualizations</h2>
-          <p className="text-xs text-[#b0a195]">
+          <h2 className="text-sm font-medium text-ink">Oligomeric Category Visualizations</h2>
+          <p className="text-xs text-ink-2">
             Compare quaternary assembly accuracy across oligomeric groups (high-res 3× export).
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <div className="flex rounded-lg bg-[#0e0b0a] p-1 text-xs">
+          <div className="flex rounded-lg bg-canvas p-1 text-xs">
             <button
               type="button"
               onClick={() => setBoxMetric("complex_tm")}
               disabled={!hasTm}
               title={hasTm ? undefined : "No TM-scores in this run (USalign unavailable or TM-score not selected)"}
               className={`rounded px-2.5 py-1 font-medium ${
-                boxMetric === "complex_tm" ? "bg-[#8c5a32] text-[#f2eae4]" : "text-[#b0a195]"
+                boxMetric === "complex_tm" ? "bg-copper-lo text-ink" : "text-ink-2"
               }`}
             >
               TM-Score Box
@@ -277,7 +277,7 @@ export default function ChartsPanel({ results }: ChartsPanelProps) {
               type="button"
               onClick={() => setBoxMetric("complex_rmsd")}
               className={`rounded px-2.5 py-1 font-medium ${
-                boxMetric === "complex_rmsd" ? "bg-[#8c5a32] text-[#f2eae4]" : "text-[#b0a195]"
+                boxMetric === "complex_rmsd" ? "bg-copper-lo text-ink" : "text-ink-2"
               }`}
             >
               RMSD Box
@@ -287,90 +287,90 @@ export default function ChartsPanel({ results }: ChartsPanelProps) {
       </div>
 
       {exportMsg && (
-        <div className="rounded-lg border border-[#362b24] bg-[#201a16] px-3 py-1.5 text-xs text-emerald-300">
+        <div className="rounded-lg border border-line bg-raised px-3 py-1.5 text-xs text-ok">
           {exportMsg}
         </div>
       )}
 
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
-        <div className="rounded-xl border border-[#362b24] bg-[#120e0c] p-3">
+        <div className="rounded-lg border border-line bg-well p-3">
           <div ref={boxRef} className="h-[340px] w-full" />
           <div className="mt-2 flex justify-end gap-2">
             <button
               type="button"
               onClick={() => handleSaveChart(boxRef.current, `eumbra_${boxMetric}_boxplot`, "png")}
-              className="flex items-center gap-1 rounded border border-[#362b24] bg-[#201a16] px-2.5 py-1 text-xs text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+              className="flex items-center gap-1 rounded border border-line bg-raised px-2.5 py-1 text-xs text-ink hover:border-copper hover:bg-lift"
             >
-              <FileImage className="h-3.5 w-3.5 text-[#c68b59]" /> PNG
+              <FileImage className="h-3.5 w-3.5 text-copper" /> PNG
             </button>
             <button
               type="button"
               onClick={() => handleSaveChart(boxRef.current, `eumbra_${boxMetric}_boxplot`, "svg")}
-              className="flex items-center gap-1 rounded border border-[#362b24] bg-[#201a16] px-2.5 py-1 text-xs text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+              className="flex items-center gap-1 rounded border border-line bg-raised px-2.5 py-1 text-xs text-ink hover:border-copper hover:bg-lift"
             >
-              <Download className="h-3.5 w-3.5 text-teal-400" /> SVG
+              <Download className="h-3.5 w-3.5 text-ink-3" /> SVG
             </button>
             <button
               type="button"
               onClick={() => handleSaveChart(boxRef.current, `eumbra_${boxMetric}_boxplot`, "pdf")}
-              className="flex items-center gap-1 rounded border border-[#362b24] bg-[#201a16] px-2.5 py-1 text-xs text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+              className="flex items-center gap-1 rounded border border-line bg-raised px-2.5 py-1 text-xs text-ink hover:border-copper hover:bg-lift"
             >
-              <Download className="h-3.5 w-3.5 text-[#d9a06c]" /> PDF
+              <Download className="h-3.5 w-3.5 text-copper-hi" /> PDF
             </button>
           </div>
         </div>
 
-        <div className="rounded-xl border border-[#362b24] bg-[#120e0c] p-3">
+        <div className="rounded-lg border border-line bg-well p-3">
           <div ref={barRef} className="h-[340px] w-full" />
           <div className="mt-2 flex justify-end gap-2">
             <button
               type="button"
               onClick={() => handleSaveChart(barRef.current, "eumbra_tm_comparison_bar", "png")}
-              className="flex items-center gap-1 rounded border border-[#362b24] bg-[#201a16] px-2.5 py-1 text-xs text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+              className="flex items-center gap-1 rounded border border-line bg-raised px-2.5 py-1 text-xs text-ink hover:border-copper hover:bg-lift"
             >
-              <FileImage className="h-3.5 w-3.5 text-[#c68b59]" /> PNG
+              <FileImage className="h-3.5 w-3.5 text-copper" /> PNG
             </button>
             <button
               type="button"
               onClick={() => handleSaveChart(barRef.current, "eumbra_tm_comparison_bar", "svg")}
-              className="flex items-center gap-1 rounded border border-[#362b24] bg-[#201a16] px-2.5 py-1 text-xs text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+              className="flex items-center gap-1 rounded border border-line bg-raised px-2.5 py-1 text-xs text-ink hover:border-copper hover:bg-lift"
             >
-              <Download className="h-3.5 w-3.5 text-teal-400" /> SVG
+              <Download className="h-3.5 w-3.5 text-ink-3" /> SVG
             </button>
             <button
               type="button"
               onClick={() => handleSaveChart(barRef.current, "eumbra_tm_comparison_bar", "pdf")}
-              className="flex items-center gap-1 rounded border border-[#362b24] bg-[#201a16] px-2.5 py-1 text-xs text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+              className="flex items-center gap-1 rounded border border-line bg-raised px-2.5 py-1 text-xs text-ink hover:border-copper hover:bg-lift"
             >
-              <Download className="h-3.5 w-3.5 text-[#d9a06c]" /> PDF
+              <Download className="h-3.5 w-3.5 text-copper-hi" /> PDF
             </button>
           </div>
         </div>
       </div>
 
-      <div className="rounded-xl border border-[#362b24] bg-[#120e0c] p-3">
+      <div className="rounded-lg border border-line bg-well p-3">
         <div ref={scatterRef} className="h-[360px] w-full" />
         <div className="mt-2 flex justify-end gap-2">
           <button
             type="button"
             onClick={() => handleSaveChart(scatterRef.current, "eumbra_tm_vs_rmsd_scatter", "png")}
-            className="flex items-center gap-1 rounded border border-[#362b24] bg-[#201a16] px-2.5 py-1 text-xs text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+            className="flex items-center gap-1 rounded border border-line bg-raised px-2.5 py-1 text-xs text-ink hover:border-copper hover:bg-lift"
           >
-            <FileImage className="h-3.5 w-3.5 text-[#c68b59]" /> PNG
+            <FileImage className="h-3.5 w-3.5 text-copper" /> PNG
           </button>
           <button
             type="button"
             onClick={() => handleSaveChart(scatterRef.current, "eumbra_tm_vs_rmsd_scatter", "svg")}
-            className="flex items-center gap-1 rounded border border-[#362b24] bg-[#201a16] px-2.5 py-1 text-xs text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+            className="flex items-center gap-1 rounded border border-line bg-raised px-2.5 py-1 text-xs text-ink hover:border-copper hover:bg-lift"
           >
-            <Download className="h-3.5 w-3.5 text-teal-400" /> SVG
+            <Download className="h-3.5 w-3.5 text-ink-3" /> SVG
           </button>
           <button
             type="button"
             onClick={() => handleSaveChart(scatterRef.current, "eumbra_tm_vs_rmsd_scatter", "pdf")}
-            className="flex items-center gap-1 rounded border border-[#362b24] bg-[#201a16] px-2.5 py-1 text-xs text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+            className="flex items-center gap-1 rounded border border-line bg-raised px-2.5 py-1 text-xs text-ink hover:border-copper hover:bg-lift"
           >
-            <Download className="h-3.5 w-3.5 text-[#d9a06c]" /> PDF
+            <Download className="h-3.5 w-3.5 text-copper-hi" /> PDF
           </button>
         </div>
       </div>

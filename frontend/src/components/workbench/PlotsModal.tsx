@@ -1133,16 +1133,16 @@ export default function PlotsModal({
       data-testid="plots-modal"
       className={
         standalone
-          ? "flex h-screen w-screen flex-col bg-[#161210] text-[#f2eae4]"
-          : `fixed z-50 flex flex-col border border-[#362b24] bg-[#161210] text-[#f2eae4] shadow-2xl ${
+          ? "flex h-screen w-screen flex-col bg-panel text-ink"
+          : `fixed z-50 flex flex-col rounded-lg border border-line bg-panel text-ink shadow-lg shadow-black/40 ${
               expanded ? "inset-0" : "inset-4"
             }`
       }
     >
       {/* Header */}
-      <div className="flex items-center justify-between border-b border-[#362b24] bg-[#0e0b0a] px-4 py-2">
+      <div className="flex items-center justify-between border-b border-line bg-canvas px-4 py-2">
         <div className="flex items-center gap-3 min-w-0">
-          <span className="text-xs font-bold uppercase tracking-wider text-[#c68b59]">
+          <span className="text-xs font-medium text-copper">
             Fovea Plots
           </span>
           {availableSessions && availableSessions.length > 0 && onSelectSession ? (
@@ -1150,7 +1150,7 @@ export default function PlotsModal({
               data-testid="plots-session-select"
               value={sessionId}
               onChange={(e) => onSelectSession(e.target.value)}
-              className="border border-[#362b24] bg-[#201a16] px-2 py-0.5 font-mono text-xs text-[#f2eae4] focus:border-[#c68b59] focus:outline-none"
+              className="rounded border border-line bg-raised px-2 py-0.5 font-mono text-xs text-ink focus:border-copper focus:outline-none"
             >
               {availableSessions.map((s) => (
                 <option key={s.session_id} value={s.session_id}>
@@ -1159,7 +1159,7 @@ export default function PlotsModal({
               ))}
             </select>
           ) : (
-            <span className="truncate font-mono text-xs text-[#f2eae4]">
+            <span className="truncate font-mono text-xs text-ink">
               {sessionName || "No Object"}
             </span>
           )}
@@ -1169,7 +1169,7 @@ export default function PlotsModal({
             type="button"
             onClick={() => setRefresh(v => v + 1)}
             title="Recompute plot"
-            className="border border-[#362b24] bg-[#201a16] p-1.5 text-[#b0a195] hover:border-[#c68b59] hover:text-[#f2eae4]"
+            className="rounded border border-line bg-raised p-1.5 text-ink-2 hover:border-copper hover:text-ink"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
           </button>
@@ -1178,7 +1178,7 @@ export default function PlotsModal({
               type="button"
               onClick={() => setExpanded((v) => !v)}
               title={expanded ? "Restore modal size" : "Fill viewport"}
-              className="border border-[#362b24] bg-[#201a16] p-1.5 text-[#b0a195] hover:border-[#c68b59] hover:text-[#f2eae4]"
+              className="rounded border border-line bg-raised p-1.5 text-ink-2 hover:border-copper hover:text-ink"
             >
               {expanded ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
             </button>
@@ -1187,7 +1187,7 @@ export default function PlotsModal({
             type="button"
             onClick={onClose}
             title={standalone ? "Close Plots Window" : "Close Plots"}
-            className="border border-[#362b24] bg-[#201a16] p-1.5 text-[#b0a195] hover:border-[#b84a39] hover:bg-[#3a1814] hover:text-[#f2eae4]"
+            className="rounded border border-line bg-raised p-1.5 text-ink-2 hover:border-danger-line hover:bg-danger-wash hover:text-ink"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -1195,7 +1195,7 @@ export default function PlotsModal({
       </div>
 
       {/* Tabs & Export Row */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#362b24] bg-[#161210] px-4 py-1.5 text-[11px]">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-panel px-4 py-1.5 text-[11px]">
         <div className="flex items-center gap-1">
           {(
             [
@@ -1211,8 +1211,8 @@ export default function PlotsModal({
               onClick={() => onChangeTab(id)}
               className={`border px-3 py-1 font-medium transition ${
                 activeTab === id
-                  ? "border-[#c68b59] bg-[#8c5a32] text-[#f2eae4]"
-                  : "border-[#362b24] bg-[#201a16] text-[#b0a195] hover:bg-[#2b231e] hover:text-[#f2eae4]"
+                  ? "border-copper bg-copper-lo text-ink"
+                  : "border-line bg-raised text-ink-2 hover:bg-lift hover:text-ink"
               }`}
             >
               {label}
@@ -1227,51 +1227,51 @@ export default function PlotsModal({
             disabled={!exportEnabled}
             onClick={() => void handleExportAllPngs()}
             title="Export Ramachandran 2D, Ramachandran 3D, Contact Map, and Residue Profiles (3× PNG)"
-            className="flex items-center gap-1.5 border border-[#c68b59]/60 bg-[#c68b59]/[0.18] px-2.5 py-1 text-[10px] font-semibold text-[#f2eae4] hover:bg-[#8c5a32] disabled:opacity-40"
+            className="flex items-center gap-1.5 border border-copper/60 bg-copper/[0.18] px-2.5 py-1 text-[10px] font-medium text-ink hover:bg-copper-lo disabled:opacity-40"
           >
-            <Images className="h-3.5 w-3.5 text-[#d9a06c]" />
-            {exportingAll ? "Exporting 4 PNGs..." : "Export All PNGs"}
+            <Images className="h-3.5 w-3.5 text-copper-hi" />
+            {exportingAll ? "Exporting 4 PNGs…" : "Export All PNGs"}
           </button>
           <button
             type="button"
             disabled={!exportEnabled}
             onClick={() => void handleExport("png")}
-            className="flex items-center gap-1 border border-[#362b24] bg-[#201a16] px-2 py-1 text-[10px] text-[#f2eae4] hover:border-[#c68b59] disabled:opacity-40"
+            className="flex items-center gap-1 rounded border border-line bg-raised px-2 py-1 text-[10px] text-ink hover:border-copper disabled:opacity-40"
           >
-            <FileImage className="h-3 w-3 text-[#c68b59]" /> PNG (3×)
+            <FileImage className="h-3 w-3 text-copper" /> PNG (3×)
           </button>
           <button
             type="button"
             disabled={!exportEnabled}
             onClick={() => void handleExport("svg")}
-            className="flex items-center gap-1 border border-[#362b24] bg-[#201a16] px-2 py-1 text-[10px] text-[#f2eae4] hover:border-[#c68b59] disabled:opacity-40"
+            className="flex items-center gap-1 rounded border border-line bg-raised px-2 py-1 text-[10px] text-ink hover:border-copper disabled:opacity-40"
           >
-            <Download className="h-3 w-3 text-[#d9a06c]" /> SVG
+            <Download className="h-3 w-3 text-copper-hi" /> SVG
           </button>
           <button
             type="button"
             disabled={!exportEnabled}
             onClick={() => void handleExport("csv")}
-            className="flex items-center gap-1 border border-[#362b24] bg-[#201a16] px-2 py-1 text-[10px] text-[#f2eae4] hover:border-emerald-500 disabled:opacity-40"
+            className="flex items-center gap-1 rounded border border-line bg-raised px-2 py-1 text-[10px] text-ink hover:border-copper disabled:opacity-40"
           >
-            <FileSpreadsheet className="h-3 w-3 text-emerald-400" /> CSV
+            <FileSpreadsheet className="h-3 w-3 text-ink-3" /> CSV
           </button>
         </div>
       </div>
 
       {!editable ? (
-        <div className="flex flex-1 items-center justify-center p-6 text-center text-xs text-[#b0a195]">
+        <div className="flex flex-1 items-center justify-center p-6 text-center text-xs text-ink-2">
           Load an editable PDB or mmCIF protein structure to compute Ramachandran, Contact Map, and Residue Profiles.
         </div>
       ) : (
         <div className="flex flex-1 min-h-0 flex-col p-3 gap-2.5 overflow-hidden">
           {errMsg && (
-            <div className="shrink-0 border border-[#b84a39]/60 bg-[#3a1814] px-3 py-1.5 text-xs text-[#f2eae4]">
+            <div className="shrink-0 border border-danger-line/60 bg-danger-wash px-3 py-1.5 text-xs text-ink">
               {errMsg}
             </div>
           )}
           {exportMsg && (
-            <div className="shrink-0 border border-emerald-500/40 bg-emerald-950/40 px-3 py-1.5 text-xs text-emerald-300">
+            <div className="shrink-0 border border-ok/30 bg-ok/10 px-3 py-1.5 text-xs text-ok">
               {exportMsg}
             </div>
           )}
@@ -1280,15 +1280,15 @@ export default function PlotsModal({
           <div className={activeTab === "ramachandran" ? "contents" : "hidden"}>
               <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 text-[11px]">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <div className="flex border border-[#362b24] bg-[#0e0b0a]">
+                  <div className="flex rounded border border-line bg-canvas">
                     <button
                       type="button"
                       data-testid="rama-view-2d"
                       onClick={() => setRamaViewMode("2d")}
                       className={`px-2.5 py-0.5 font-medium ${
                         ramaViewMode === "2d"
-                          ? "bg-[#8c5a32] text-[#f2eae4]"
-                          : "bg-[#201a16] text-[#b0a195] hover:text-[#f2eae4]"
+                          ? "bg-copper-lo text-ink"
+                          : "bg-raised text-ink-2 hover:text-ink"
                       }`}
                     >
                       2D Scatter
@@ -1299,15 +1299,15 @@ export default function PlotsModal({
                       onClick={() => setRamaViewMode("3d")}
                       className={`flex items-center gap-1 px-2.5 py-0.5 font-medium ${
                         ramaViewMode === "3d"
-                          ? "bg-[#8c5a32] text-[#f2eae4]"
-                          : "bg-[#201a16] text-[#b0a195] hover:text-[#f2eae4]"
+                          ? "bg-copper-lo text-ink"
+                          : "bg-raised text-ink-2 hover:text-ink"
                       }`}
                     >
                       <Box className="h-3 w-3" /> 3D Histogram
                     </button>
                   </div>
 
-                  <span className="mx-0.5 h-4 w-px bg-[#362b24]" />
+                  <span className="mx-0.5 h-4 w-px bg-line" />
 
                   {RAMA_CLASSES.map((cls) => (
                     <button
@@ -1316,8 +1316,8 @@ export default function PlotsModal({
                       onClick={() => setRamaClass(cls)}
                       className={`border px-2 py-0.5 ${
                         ramaClass === cls
-                          ? "border-[#c68b59] bg-[#c68b59]/[0.18] text-[#f2eae4]"
-                          : "border-[#362b24] bg-[#201a16] text-[#b0a195] hover:text-[#f2eae4]"
+                          ? "border-copper bg-copper/[0.18] text-ink"
+                          : "border-line bg-raised text-ink-2 hover:text-ink"
                       }`}
                     >
                       {cls}
@@ -1325,12 +1325,12 @@ export default function PlotsModal({
                   ))}
 
                   {ramaViewMode === "2d" && (
-                    <label className="ml-2 flex items-center gap-1 text-[#b0a195] cursor-pointer">
+                    <label className="ml-2 flex items-center gap-1 text-ink-2 cursor-pointer">
                       <input
                         type="checkbox"
                         checked={outliersOnly}
                         onChange={(e) => setOutliersOnly(e.target.checked)}
-                        className="accent-[#c68b59]"
+                        className="accent-copper"
                       />
                       Outliers only
                     </label>
@@ -1340,24 +1340,24 @@ export default function PlotsModal({
                 {ramaData && (
                   <div className="flex items-center gap-2 font-mono text-[11px]">
                     <span className="text-emerald-400">Fav {ramaData.favored_pct}%</span>
-                    <span className="text-[#d9a06c]">All {ramaData.allowed_pct}%</span>
-                    <span className="text-[#e06c58]">
+                    <span className="text-copper-hi">All {ramaData.allowed_pct}%</span>
+                    <span className="text-danger">
                       Out {ramaData.outlier_count} ({ramaData.outlier_pct}%)
                     </span>
                   </div>
                 )}
               </div>
 
-              <p className="text-[10px] text-[#b0a195]">{CONTOUR_NOTE}</p>
-              <div className="relative flex-1 min-h-[380px] w-full border border-[#362b24] bg-[#120e0c] p-1">
+              <p className="text-[10px] text-ink-2">{CONTOUR_NOTE}</p>
+              <div className="relative flex-1 min-h-[380px] w-full rounded border border-line bg-well p-1">
                 <PlotHost node={ramaDivRef} figure={ramaFigure} onClick={handleRamaClick}
                   onReady={onReady} onError={setErrMsg} />
               </div>
 
               {ramaData && ramaData.outliers.length > 0 && (
-                <div className="shrink-0 border border-[#362b24] bg-[#120e0c] p-2 text-[11px]">
-                  <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-[#d9a06c]">
-                    Outlier Residues (click to highlight & zoom in 3D)
+                <div className="shrink-0 rounded border border-line bg-well p-2 text-[11px]">
+                  <div className="mb-1 text-[10px] font-medium text-copper-hi">
+                    Outlier residues (click to highlight and zoom in 3D)
                   </div>
                   <div className="flex flex-wrap gap-1 max-h-20 overflow-y-auto">
                     {ramaData.outliers.map((o, idx) => (
@@ -1370,7 +1370,7 @@ export default function PlotsModal({
                             `Outlier: ${o.chain}:${o.resn}${o.seq}`
                           )
                         }
-                        className="border border-[#b84a39]/50 bg-[#3a1814]/70 px-1.5 py-0.5 font-mono text-[10px] text-[#f2eae4] hover:bg-[#9e3b2c]"
+                        className="border border-danger-line/50 bg-danger-wash/70 px-1.5 py-0.5 font-mono text-[10px] text-ink hover:bg-danger-fill"
                       >
                         {o.chain}:{o.resn}
                         {o.seq} ({o.phi.toFixed(0)}°, {o.psi.toFixed(0)}°)
@@ -1383,13 +1383,13 @@ export default function PlotsModal({
 
           {/* CONTACT MAP */}
           <div className={activeTab === "contact_map" ? "contents" : "hidden"}>
-              <div className="flex shrink-0 flex-wrap items-center gap-2.5 border border-[#362b24] bg-[#120e0c] px-2.5 py-2 text-[11px]">
-                <div className="flex border border-[#362b24]">
+              <div className="flex shrink-0 flex-wrap items-center gap-2.5 rounded border border-line bg-well px-2.5 py-2 text-[11px]">
+                <div className="flex border border-line">
                   <button
                     type="button"
                     onClick={() => setCmMode("distance")}
                     className={`px-2 py-0.5 ${
-                      cmMode === "distance" ? "bg-[#8c5a32] text-[#f2eae4]" : "bg-[#201a16] text-[#b0a195]"
+                      cmMode === "distance" ? "bg-copper-lo text-ink" : "bg-raised text-ink-2"
                     }`}
                   >
                     Distance Matrix
@@ -1398,14 +1398,14 @@ export default function PlotsModal({
                     type="button"
                     onClick={() => setCmMode("binary")}
                     className={`px-2 py-0.5 ${
-                      cmMode === "binary" ? "bg-[#8c5a32] text-[#f2eae4]" : "bg-[#201a16] text-[#b0a195]"
+                      cmMode === "binary" ? "bg-copper-lo text-ink" : "bg-raised text-ink-2"
                     }`}
                   >
                     Binary Contacts
                   </button>
                 </div>
 
-                <label className="flex items-center gap-1.5 text-[#b0a195]">
+                <label className="flex items-center gap-1.5 text-ink-2">
                   Cutoff:
                   <input
                     type="range"
@@ -1414,19 +1414,19 @@ export default function PlotsModal({
                     step={0.5}
                     value={cmCutoff}
                     onChange={(e) => onCutoffChange(Number(e.target.value))}
-                    className="w-24 accent-[#c68b59]"
+                    className="w-24 accent-copper"
                   />
-                  <span className="font-mono text-[#d9a06c]">{cmCutoff.toFixed(1)} Å</span>
+                  <span className="font-mono text-copper-hi">{cmCutoff.toFixed(1)} Å</span>
                 </label>
 
-                <div className="flex border border-[#362b24]">
+                <div className="flex border border-line">
                   {(["CA", "CB"] as const).map((a) => (
                     <button
                       key={a}
                       type="button"
                       onClick={() => setCmAtom(a)}
                       className={`px-2 py-0.5 font-mono ${
-                        cmAtom === a ? "bg-[#8c5a32] text-[#f2eae4]" : "bg-[#201a16] text-[#b0a195]"
+                        cmAtom === a ? "bg-copper-lo text-ink" : "bg-raised text-ink-2"
                       }`}
                     >
                       {a === "CA" ? "Cα" : "Cβ"}
@@ -1435,11 +1435,11 @@ export default function PlotsModal({
                 </div>
 
                 <div className="flex items-center gap-1">
-                  <span className="text-[#b0a195]">Chains:</span>
+                  <span className="text-ink-2">Chains:</span>
                   <select
                     value={cmChainA}
                     onChange={(e) => setCmChainA(e.target.value)}
-                    className="border border-[#362b24] bg-[#0e0b0a] px-1.5 py-0.5 font-mono text-[#f2eae4]"
+                    className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-ink"
                   >
                     <option value="">All</option>
                     {chainOptions.map((c) => (
@@ -1448,11 +1448,11 @@ export default function PlotsModal({
                       </option>
                     ))}
                   </select>
-                  <span className="text-[#7c6d62]">vs</span>
+                  <span className="text-ink-3">vs</span>
                   <select
                     value={cmChainB}
                     onChange={(e) => setCmChainB(e.target.value)}
-                    className="border border-[#362b24] bg-[#0e0b0a] px-1.5 py-0.5 font-mono text-[#f2eae4]"
+                    className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-ink"
                   >
                     <option value="">Same/All</option>
                     {chainOptions.map((c) => (
@@ -1464,11 +1464,11 @@ export default function PlotsModal({
                 </div>
               </div>
 
-              <div className="relative flex-1 min-h-[420px] w-full border border-[#362b24] bg-[#120e0c] p-1">
+              <div className="relative flex-1 min-h-[420px] w-full rounded border border-line bg-well p-1">
                 <PlotHost node={cmDivRef} figure={cmFigure} onClick={handleContactClick}
                   onReady={onReady} onError={setErrMsg} />
               </div>
-              <div className="shrink-0 text-[10px] text-[#b0a195]">
+              <div className="shrink-0 text-[10px] text-ink-2">
                 Click any contact pixel (i, j) to highlight both residues and draw their Å distance line in 3D.
                 {cmData?.sparse && " (Sparse mode active for >1,200 residues.)"}
               </div>
@@ -1477,10 +1477,10 @@ export default function PlotsModal({
           {/* RESIDUE PROFILES */}
           <div className={activeTab === "profiles" ? "contents" : "hidden"}>
               {profData && (
-                <div className="shrink-0 space-y-2 border border-[#362b24] bg-[#120e0c] px-2.5 py-2 text-[11px]">
+                <div className="shrink-0 space-y-2 rounded border border-line bg-well px-2.5 py-2 text-[11px]">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5">
-                      <span className="text-[#b0a195]">Per-Residue:</span>
+                      <span className="text-ink-2">Per-Residue:</span>
                       {(["auto", "bfactor", "plddt"] as const).map((m) => (
                         <button
                           key={m}
@@ -1488,8 +1488,8 @@ export default function PlotsModal({
                           onClick={() => setProfMetricOverride(m)}
                           className={`border px-2 py-0.5 text-[10px] ${
                             profMetricOverride === m
-                              ? "border-[#c68b59] bg-[#8c5a32] text-[#f2eae4]"
-                              : "border-[#362b24] bg-[#201a16] text-[#b0a195]"
+                              ? "border-copper bg-copper-lo text-ink"
+                              : "border-line bg-raised text-ink-2"
                           }`}
                         >
                           {m === "auto"
@@ -1502,7 +1502,7 @@ export default function PlotsModal({
                     </div>
 
                     <div className="flex items-center gap-1.5">
-                      <span className="text-[#b0a195]">Solvent:</span>
+                      <span className="text-ink-2">Solvent:</span>
                       {(["rsa", "sasa"] as const).map((s) => (
                         <button
                           key={s}
@@ -1510,14 +1510,14 @@ export default function PlotsModal({
                           onClick={() => setProfSurfaceMode(s)}
                           className={`border px-2 py-0.5 text-[10px] uppercase ${
                             profSurfaceMode === s
-                              ? "border-[#c68b59] bg-[#c68b59]/[0.18] text-[#f2eae4]"
-                              : "border-[#362b24] bg-[#201a16] text-[#b0a195]"
+                              ? "border-copper bg-copper/[0.18] text-ink"
+                              : "border-line bg-raised text-ink-2"
                           }`}
                         >
                           {s}
                         </button>
                       ))}
-                      <span className="ml-1 font-mono text-[10px] text-[#b0a195]">
+                      <span className="ml-1 font-mono text-[10px] text-ink-2">
                         Buried {profData.buried_count} / Exposed {profData.exposed_count}
                       </span>
                     </div>
@@ -1535,7 +1535,7 @@ export default function PlotsModal({
                           ["C", "Coil"],
                         ] as const
                       ).map(([code, label]) => (
-                        <span key={code} className="flex items-center gap-1 font-mono text-[#b0a195]">
+                        <span key={code} className="flex items-center gap-1 font-mono text-ink-2">
                           <span
                             className="inline-block h-2.5 w-2.5 border border-white/20"
                             style={{ backgroundColor: VMD_SS_COLORS[code] }}
@@ -1544,7 +1544,7 @@ export default function PlotsModal({
                         </span>
                       ))}
                     </div>
-                    <div className="flex h-2.5 w-full overflow-hidden border border-[#362b24]">
+                    <div className="flex h-2.5 w-full overflow-hidden border border-line">
                       {(["H", "G", "E", "T", "C"] as const).map((code) => {
                         const pct = profData.ss_summary.pct[code] ?? 0;
                         if (pct <= 0) return null;
@@ -1564,11 +1564,11 @@ export default function PlotsModal({
                 </div>
               )}
 
-              <div className="relative flex-1 min-h-[400px] w-full border border-[#362b24] bg-[#120e0c] p-1">
+              <div className="relative flex-1 min-h-[400px] w-full rounded border border-line bg-well p-1">
                 <PlotHost node={profDivRef} figure={profFigure} onClick={handleProfileClick}
                   onReady={onReady} onError={setErrMsg} />
                 {profData && !hasProfileRows(profData) && (
-                  <div role="status" className="absolute inset-0 grid place-items-center text-xs text-[#b0a195]">
+                  <div role="status" className="absolute inset-0 grid place-items-center text-xs text-ink-2">
                     No residue profile data for this structure.
                   </div>
                 )}

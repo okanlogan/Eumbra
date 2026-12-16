@@ -66,7 +66,7 @@ export default function MenuBar(props: MenuBarProps) {
   } = props;
 
   const menuBtnCls =
-    "px-2.5 py-1 text-[12px] font-medium text-[#b0a195] hover:bg-[#2b231e] hover:text-[#f2eae4]";
+    "px-2.5 py-1 text-[12px] font-medium text-ink-2 hover:bg-lift hover:text-ink";
 
   const recentChildren: DropdownItem[] =
     recentSessions.length > 0
@@ -79,8 +79,8 @@ export default function MenuBar(props: MenuBarProps) {
       : [{ label: "No recent sessions", disabled: true }];
 
   const fileItems: DropdownItem[] = [
-    { label: "Open Structure...", shortcut: "Ctrl+O", onClick: props.onOpenFile },
-    { label: "Open Session (.eumbra)...", onClick: props.onOpenSession },
+    { label: "Open Structure…", shortcut: "Ctrl+O", onClick: props.onOpenFile },
+    { label: "Open Session (.eumbra)…", onClick: props.onOpenSession },
     { label: "Recent Sessions", children: recentChildren },
     {
       label: "Save Session",
@@ -89,24 +89,24 @@ export default function MenuBar(props: MenuBarProps) {
       onClick: props.onSaveSession,
     },
     {
-      label: "Save Session As...",
+      label: "Save Session As…",
       shortcut: "Ctrl+Shift+S",
       disabled: !hasObjects,
       onClick: props.onSaveSessionAs,
     },
     { divider: true },
     {
-      label: "Save Structure As...",
+      label: "Save Structure As…",
       disabled: !hasActive,
       onClick: () => props.onSaveAs(),
     },
     {
-      label: "Export as mmCIF (.cif)...",
+      label: "Export as mmCIF (.cif)…",
       disabled: !hasActive || !editable,
       onClick: () => props.onSaveAs("cif"),
     },
     {
-      label: "Export as PDB (.pdb)...",
+      label: "Export as PDB (.pdb)…",
       disabled: !hasActive || !editable,
       onClick: () => props.onSaveAs("pdb"),
     },
@@ -116,7 +116,7 @@ export default function MenuBar(props: MenuBarProps) {
       onClick: props.onCropSelected,
     },
     { divider: true },
-    { label: "Run Script (.pml / .py / .tcl)...", onClick: props.onRunScript },
+    { label: "Run Script (.pml / .py / .tcl)…", onClick: props.onRunScript },
     { divider: true },
     { label: "Close Active Object", disabled: !hasActive, danger: true, onClick: props.onCloseActive },
   ];
@@ -158,8 +158,8 @@ export default function MenuBar(props: MenuBarProps) {
     },
     { divider: true },
     { header: "Chains & Residues" },
-    { label: "Delete Chain...", disabled: !editable, onClick: props.onPromptDeleteChain },
-    { label: "Rename / Swap Chains...", disabled: !editable, onClick: props.onPromptRenameChain },
+    { label: "Delete Chain…", disabled: !editable, onClick: props.onPromptDeleteChain },
+    { label: "Rename / Swap Chains…", disabled: !editable, onClick: props.onPromptRenameChain },
     {
       label: "Delete Selected Residues",
       disabled: !editable || !hasSelection,
@@ -181,17 +181,17 @@ export default function MenuBar(props: MenuBarProps) {
 
   const analysisItems: DropdownItem[] = [
     {
-      label: "Ramachandran Plot (φ / ψ)...",
+      label: "Ramachandran Plot (φ / ψ)…",
       disabled: !editable,
       onClick: () => props.onOpenPlot("ramachandran"),
     },
     {
-      label: "Contact Map / Distance Matrix...",
+      label: "Contact Map / Distance Matrix…",
       disabled: !editable,
       onClick: () => props.onOpenPlot("contact_map"),
     },
     {
-      label: "Residue Profiles (pLDDT / B / SASA / SS)...",
+      label: "Residue Profiles (pLDDT / B / SASA / SS)…",
       disabled: !editable,
       onClick: () => props.onOpenPlot("profiles"),
     },
@@ -214,12 +214,14 @@ export default function MenuBar(props: MenuBarProps) {
       onClick: props.onToggleSeq,
     },
     {
-      label: `${props.sequenceMode !== "chains" ? "✓ " : "   "}Sequence Mode → Residue Codes`,
+      label: "Sequence Mode → Residue Codes",
+      checked: props.sequenceMode !== "chains",
       disabled: !props.onSetSequenceMode,
       onClick: () => props.onSetSequenceMode?.("residues"),
     },
     {
-      label: `${props.sequenceMode === "chains" ? "✓ " : "   "}Sequence Mode → Chain Identifiers`,
+      label: "Sequence Mode → Chain Identifiers",
+      checked: props.sequenceMode === "chains",
       disabled: !props.onSetSequenceMode,
       onClick: () => props.onSetSequenceMode?.("chains"),
     },
@@ -242,12 +244,12 @@ export default function MenuBar(props: MenuBarProps) {
   ];
 
   const helpItems: DropdownItem[] = [
-    { label: "Command Reference (PDF)...", onClick: props.onDownloadCommandPdf },
+    { label: "Command Reference (PDF)…", onClick: props.onDownloadCommandPdf },
     { label: "Print Console Help", onClick: props.onShowConsoleHelp },
   ];
 
   return (
-    <div className="flex items-center border-b border-[#362b24] bg-[#120e0c] px-2 select-none">
+    <div className="flex items-center border-b border-line bg-well px-2 select-none">
       <Dropdown trigger="File" items={fileItems} triggerClassName={menuBtnCls} />
       <Dropdown trigger="Edit" items={editItems} triggerClassName={menuBtnCls} />
       <Dropdown trigger="Select" items={selectItems} triggerClassName={menuBtnCls} />

@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ExternalLink,
   PanelBottom,
+  Pin,
   Terminal,
   Trash2,
 } from "lucide-react";
@@ -153,8 +154,8 @@ function CommandConsole({
   };
 
   const outerClass = popout
-    ? "eumbra-console-surface flex h-screen w-screen flex-col overflow-hidden font-mono text-[11px] text-[#f2eae4]"
-    : "flex shrink-0 flex-col border-t border-[#362b24] bg-[#120e0c] font-mono text-[11px]";
+    ? "eumbra-console-surface flex h-screen w-screen flex-col overflow-hidden font-mono text-[11px] text-ink"
+    : "flex shrink-0 flex-col border-t border-line bg-well font-mono text-[11px]";
 
   const outerStyle: React.CSSProperties | undefined = popout ? undefined : { height };
 
@@ -166,15 +167,15 @@ function CommandConsole({
       className={outerClass}
     >
       <div
-        className={`flex items-center justify-between border-b px-2.5 py-1 text-[10px] text-[#b0a195] select-none ${
-          popout ? "eumbra-console-header" : "border-[#362b24] bg-[#161210]"
+        className={`flex items-center justify-between border-b px-2.5 py-1 text-[10px] text-ink-2 select-none ${
+          popout ? "eumbra-console-header" : "border-line bg-panel"
         }`}
       >
-        <span className="flex items-center gap-1.5 font-semibold uppercase tracking-wider">
-          <Terminal className="h-3 w-3 text-[#c68b59]" />
-          {popout ? "Eumbra — Command Console" : "Command Console"}
+        <span className="flex items-center gap-1.5 font-medium">
+          <Terminal className="h-3 w-3 text-copper" />
+          {popout ? "Eumbra — Command Console" : "Command console"}
           {popout && (
-            <span className="rounded bg-[#2b231e] px-1.5 py-0.5 text-[9px] font-medium text-[#d9a06c]">
+            <span className="rounded bg-lift px-1.5 py-0.5 text-[10px] font-medium text-copper-hi">
               Pop-Out
             </span>
           )}
@@ -185,7 +186,7 @@ function CommandConsole({
             type="button"
             data-testid="console-clear-btn"
             onClick={onClear}
-            className="flex items-center gap-1 hover:text-[#f2eae4]"
+            className="flex items-center gap-1 hover:text-ink"
             title="Clear console log"
           >
             <Trash2 className="h-3 w-3" />
@@ -200,13 +201,13 @@ function CommandConsole({
               onClick={onToggleOnTop}
               title="Always on Top"
               aria-label="Always on Top"
-              className={`flex h-5 w-6 items-center justify-center rounded border text-[11px] leading-none transition-colors ${
+              className={`flex h-5 w-6 items-center justify-center rounded border transition-colors ${
                 onTop
-                  ? "border-[#c68b59] bg-[#8c5a32]/45 opacity-100"
-                  : "border-transparent bg-transparent opacity-50 grayscale hover:border-[#c68b59]/60 hover:opacity-90 hover:grayscale-0"
+                  ? "border-copper bg-copper-lo/45 text-copper-soft"
+                  : "border-transparent bg-transparent text-ink-3 hover:border-copper/60 hover:text-ink"
               }`}
             >
-              <span aria-hidden="true">📌</span>
+              <Pin aria-hidden="true" className={`h-3 w-3 ${onTop ? "fill-current" : ""}`} />
             </button>
           )}
 
@@ -215,7 +216,7 @@ function CommandConsole({
               type="button"
               data-testid="console-detach-btn"
               onClick={onDetach}
-              className="flex items-center gap-1 hover:text-[#f2eae4]"
+              className="flex items-center gap-1 hover:text-ink"
               title="Pop out console into a separate OS window"
             >
               <ExternalLink className="h-3.5 w-3.5" />
@@ -227,10 +228,10 @@ function CommandConsole({
               type="button"
               data-testid="console-dock-btn"
               onClick={onDock}
-              className="flex items-center gap-1 rounded border border-[#362b24] bg-[#201a16] px-1.5 py-0.5 text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+              className="flex items-center gap-1 rounded border border-line bg-raised px-1.5 py-0.5 text-ink hover:border-copper hover:bg-lift"
               title="Dock console back into the main Eumbra window"
             >
-              <PanelBottom className="h-3 w-3 text-[#d9a06c]" />
+              <PanelBottom className="h-3 w-3 text-copper-hi" />
               <span>Dock</span>
             </button>
           )}
@@ -239,7 +240,7 @@ function CommandConsole({
             <button
               type="button"
               onClick={onCollapse}
-              className="hover:text-[#f2eae4]"
+              className="hover:text-ink"
               title="Collapse console"
             >
               <ChevronDown className="h-3.5 w-3.5" />
@@ -256,14 +257,14 @@ function CommandConsole({
         {logs.map((entry) => {
           const cls =
             entry.kind === "cmd"
-              ? "text-[#d9a06c]"
+              ? "text-copper-hi"
               : entry.kind === "ok"
-                ? "text-emerald-300"
+                ? "text-ok"
                 : entry.kind === "warn"
-                  ? "text-amber-300"
+                  ? "text-warn"
                   : entry.kind === "err"
-                    ? "text-[#e06c58]"
-                    : "text-[#f2eae4]";
+                    ? "text-danger"
+                    : "text-ink";
           return (
             <div key={entry.id} className={`whitespace-pre-wrap leading-4 ${cls}`}>
               {entry.text}
@@ -275,10 +276,10 @@ function CommandConsole({
       <form
         onSubmit={handleSubmit}
         className={`flex items-center border-t px-2.5 ${
-          popout ? "eumbra-console-input" : "border-[#362b24] bg-[#0e0b0a]"
+          popout ? "eumbra-console-input" : "border-line bg-canvas"
         }`}
       >
-        <span className="mr-2 font-bold text-[#c68b59] select-none">Eumbra &gt;</span>
+        <span className="mr-2 font-medium text-copper select-none">Eumbra &gt;</span>
         <input
           ref={inputRef}
           data-testid="console-input"
@@ -289,7 +290,7 @@ function CommandConsole({
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
           placeholder="fetch 6PYU | select ligand | save lig.pdb, sele | preset ligand | pwd | Tab to autocomplete"
-          className="flex-1 bg-transparent py-1.5 text-[11px] text-[#f2eae4] placeholder:text-[#7c6d62] focus:outline-none"
+          className="flex-1 bg-transparent py-1.5 text-[11px] text-ink placeholder:text-ink-3 focus:outline-none"
         />
       </form>
     </div>

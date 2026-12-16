@@ -1,19 +1,78 @@
 @import "tailwindcss";
 
+/* Eumbra palette: Dark Espresso / Raw Umber. Surfaces step up from canvas; text uses three roles
+   (ink, ink-2, ink-3); copper is the single chrome accent. Status tones are muted to sit inside the
+   umber ramp. Scientific encodings (pLDDT, B-factor, interaction overlays, Plotly palettes, metric
+   series colours) are defined where they are used and are intentionally not tokens. */
+@theme static {
+  --color-canvas: #0e0b0a;
+  --color-well: #120e0c;
+  --color-panel: #161210;
+  --color-raised: #201a16;
+  --color-lift: #2b231e;
+  --color-line-soft: #29201b;
+  --color-line: #362b24;
+  --color-line-strong: #4a3b31;
+
+  --color-ink: #f2eae4;
+  --color-ink-2: #b0a195;
+  --color-ink-3: #8a7b70;
+
+  --color-copper: #c68b59;
+  --color-copper-hi: #d9a06c;
+  --color-copper-soft: #e6b88a;
+  --color-copper-md: #9e6639;
+  --color-copper-lo: #8c5a32;
+
+  --color-ok: #7dbb8f;
+  --color-warn: #d8b25e;
+  --color-info: #8db5c9;
+  --color-danger: #e06c58;
+  --color-danger-line: #b84a39;
+  --color-danger-fill: #9e3b2c;
+  --color-danger-wash: #3a1814;
+
+  --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Mono", "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+}
+
 :root {
   color-scheme: dark;
 }
 
 @layer base {
   body {
-    font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
-    background-color: #0e0b0a;
-    color: #f2eae4;
+    font-family: var(--font-sans);
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
   }
 
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
+
+  /* One stroke weight for every lucide icon. */
+  svg.lucide {
+    stroke-width: 1.5;
+  }
+
+  /* Keyboard focus stays visible and inside the palette. */
+  :where(button, a, input, select, textarea, summary, [tabindex]):focus-visible {
+    outline: 1px solid var(--color-copper);
+    outline-offset: 1px;
+  }
+}
+
+/* Signature: scientific readouts. Tabular mono figure, the unit in muted ink. */
+@utility readout {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+@utility unit {
+  color: var(--color-ink-3);
+  font-weight: 400;
+  margin-left: 2px;
 }
 
 ::-webkit-scrollbar {
@@ -22,16 +81,16 @@
 }
 
 ::-webkit-scrollbar-track {
-  background: #120e0c;
+  background: var(--color-well);
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #362b24;
+  background: var(--color-line);
   border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #4a3b31;
+  background: var(--color-line-strong);
 }
 
 /* ---- Pop-out console: solid Eumbra dark surface. The see-through effect comes from the native

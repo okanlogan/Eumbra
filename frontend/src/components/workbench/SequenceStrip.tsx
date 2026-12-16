@@ -260,7 +260,7 @@ const SequenceStrip = memo(function SequenceStrip({
   };
 
   const modeToggle = onChangeSequenceMode ? (
-    <span className="inline-flex overflow-hidden rounded border border-[#362b24]" data-testid="seq-mode-toggle">
+    <span className="inline-flex overflow-hidden rounded border border-line" data-testid="seq-mode-toggle">
       {(["residues", "chains"] as SequenceMode[]).map((m) => (
         <button
           key={m}
@@ -268,8 +268,8 @@ const SequenceStrip = memo(function SequenceStrip({
           data-testid={`seq-mode-${m}`}
           onClick={() => onChangeSequenceMode(m)}
           title={m === "residues" ? "Show residue codes" : "Show PyMOL-style chain identifiers"}
-          className={`px-1.5 py-0.5 text-[10px] font-semibold ${
-            sequenceMode === m ? "bg-[#8c5a32] text-[#f2eae4]" : "bg-[#201a16] text-[#b0a195] hover:text-[#f2eae4]"
+          className={`px-1.5 py-0.5 text-[10px] font-medium ${
+            sequenceMode === m ? "bg-copper-lo text-ink" : "bg-raised text-ink-2 hover:text-ink"
           }`}
         >
           {m === "residues" ? "Residues" : "Chains"}
@@ -282,7 +282,7 @@ const SequenceStrip = memo(function SequenceStrip({
     return (
       <div
         data-testid="seq-strip"
-        className="border-b border-[#362b24] bg-[#120e0c] px-3 py-1.5 font-mono text-[11px] text-[#7c6d62]"
+        className="border-b border-line bg-well px-3 py-1.5 font-mono text-[11px] text-ink-3"
       >
         SEQ — Load a PDB/mmCIF structure to inspect chains and select residues.
       </div>
@@ -296,9 +296,9 @@ const SequenceStrip = memo(function SequenceStrip({
       onScroll={handleStripScroll}
       onMouseUp={() => setDragState(null)}
       onMouseLeave={() => setDragState(null)}
-      className="max-h-[132px] overflow-auto border-b border-[#362b24] bg-[#120e0c] px-3 py-1.5 font-mono text-[11px] select-none"
+      className="max-h-[132px] overflow-auto border-b border-line bg-well px-3 py-1.5 font-mono text-[11px] select-none"
     >
-      <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-[10px] text-[#7c6d62]">
+      <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-[10px] text-ink-3">
         <div className="flex items-center gap-1.5">
           <span>SEQ:</span>
           {modeToggle}
@@ -313,7 +313,7 @@ const SequenceStrip = memo(function SequenceStrip({
               value={activeSessionId}
               onChange={(e) => onSelectObject(e.target.value)}
               title="Switch active object sequence"
-              className="border border-[#362b24] bg-[#201a16] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#f2eae4] focus:border-[#c68b59] focus:outline-none"
+              className="rounded border border-line bg-raised px-1.5 py-0.5 font-mono text-[10px] font-medium text-ink focus:border-copper focus:outline-none"
             >
               {objects.map((o) => (
                 <option key={o.sessionId} value={o.sessionId}>
@@ -322,9 +322,9 @@ const SequenceStrip = memo(function SequenceStrip({
               ))}
             </select>
           ) : (
-            <span className="font-semibold text-[#f2eae4]">{objectName}</span>
+            <span className="font-medium text-ink">{objectName}</span>
           )}
-          <span className="text-[#7c6d62]">
+          <span className="text-ink-3">
             {sequenceMode === "chains"
               ? "(click chain to toggle / Shift+click range / right-click menu / Esc or Clear to reset)"
               : "(click or drag to toggle / Shift+click range / Esc or Clear to reset)"}
@@ -333,7 +333,7 @@ const SequenceStrip = memo(function SequenceStrip({
 
         {selectedResidues.length > 0 && (
           <div className="flex items-center gap-1.5">
-            <span className="text-[#d9a06c] font-semibold">
+            <span className="text-copper-hi font-medium">
               {selectedResidues.length} residue(s) in (sele)
             </span>
             <button
@@ -341,7 +341,7 @@ const SequenceStrip = memo(function SequenceStrip({
               disabled={!editable}
               onClick={onDeleteSelected}
               title="Delete selected residues (Del)"
-              className="border border-[#b84a39]/60 bg-[#3a1814] px-1.5 py-0.5 text-[10px] font-semibold text-[#f2eae4] hover:bg-[#9e3b2c] disabled:opacity-40"
+              className="border border-danger-line/60 bg-danger-wash px-1.5 py-0.5 text-[10px] font-medium text-ink hover:bg-danger-fill disabled:opacity-40"
             >
               Delete Selected
             </button>
@@ -350,7 +350,7 @@ const SequenceStrip = memo(function SequenceStrip({
               disabled={!editable}
               onClick={onCropSelected}
               title="Copy selected residues into a new object (keeps parent intact)"
-              className="border border-[#362b24] bg-[#201a16] px-1.5 py-0.5 text-[10px] font-medium text-[#f2eae4] hover:border-[#c68b59] disabled:opacity-40"
+              className="rounded border border-line bg-raised px-1.5 py-0.5 text-[10px] font-medium text-ink hover:border-copper disabled:opacity-40"
             >
               Copy to Object
             </button>
@@ -358,7 +358,7 @@ const SequenceStrip = memo(function SequenceStrip({
               type="button"
               onClick={onClearSelection}
               title="Clear selection (Esc)"
-              className="border border-[#362b24] bg-[#201a16] px-1.5 py-0.5 text-[10px] text-[#b0a195] hover:border-[#c68b59] hover:text-[#f2eae4]"
+              className="rounded border border-line bg-raised px-1.5 py-0.5 text-[10px] text-ink-2 hover:border-copper hover:text-ink"
             >
               Clear
             </button>
@@ -368,12 +368,12 @@ const SequenceStrip = memo(function SequenceStrip({
 
       {sequenceMode === "chains" ? (
         uniqueChains.length === 0 ? (
-          <div className="py-1 text-[10px] text-[#7c6d62]" data-testid="seq-chain-tokens">
+          <div className="py-1 text-[10px] text-ink-3" data-testid="seq-chain-tokens">
             No chains in {objectName}.
           </div>
         ) : (
           <div className="flex flex-wrap items-center gap-1 py-0.5" data-testid="seq-chain-tokens">
-            <span className="mr-1 text-[11px] font-bold text-[#b0a195]">/{objectName}//</span>
+            <span className="mr-1 text-[11px] font-medium text-ink-2">/{objectName}//</span>
             {uniqueChains.map((ch) => {
               const color = getPymolChainColor(ch.name, colorByChain ? paletteIndex : 0);
               const isSel = selectedChains.includes(ch.name);
@@ -388,8 +388,8 @@ const SequenceStrip = memo(function SequenceStrip({
                   title={`Chain ${ch.name}: ${poly} residue(s)${other ? ` + ${other} het/water` : ""} — click to toggle selection, right-click for actions`}
                   onMouseDown={(e) => e.button === 0 && handleChainClick(e, ch.name)}
                   onContextMenu={(e) => handleChainContext(e, ch.name)}
-                  className={`min-w-[26px] rounded border px-1.5 py-0.5 text-center text-[11px] font-bold leading-4 ${
-                    isSel ? "border-[#f2eae4] text-[#0e0b0a]" : "border-transparent text-[#0e0b0a] opacity-85 hover:opacity-100"
+                  className={`min-w-[26px] rounded border px-1.5 py-0.5 text-center text-[11px] font-medium leading-4 ${
+                    isSel ? "border-ink text-canvas" : "border-transparent text-canvas opacity-85 hover:opacity-100"
                   }`}
                   style={{ backgroundColor: color, boxShadow: isSel ? "0 0 0 2px rgba(242,234,228,0.55)" : undefined }}
                 >
@@ -401,10 +401,10 @@ const SequenceStrip = memo(function SequenceStrip({
               <div
                 data-testid="seq-chain-menu"
                 onMouseDown={(e) => e.stopPropagation()}
-                className="fixed z-50 min-w-[200px] rounded border border-[#362b24] bg-[#161210] py-1 font-sans text-[11px] text-[#f2eae4] shadow-xl"
+                className="fixed z-50 min-w-[200px] rounded-lg border border-line bg-panel py-1 font-sans text-[11px] text-ink shadow-lg shadow-black/40"
                 style={{ left: chainMenu.x, top: chainMenu.y }}
               >
-                <div className="px-3 pb-1 text-[10px] text-[#7c6d62]">Chain {chainMenu.chains.join(", ")}</div>
+                <div className="px-3 pb-1 text-[10px] text-ink-3">Chain {chainMenu.chains.join(", ")}</div>
                 {(
                   [
                     ["rename", "Rename / Swap Chains…", !editable],
@@ -424,7 +424,7 @@ const SequenceStrip = memo(function SequenceStrip({
                       setChainMenu(null);
                       onChainAction(action, target);
                     }}
-                    className="block w-full px-3 py-1 text-left hover:bg-[#8c5a32] disabled:opacity-40 disabled:hover:bg-transparent"
+                    className="block w-full px-3 py-1 text-left hover:bg-copper-lo disabled:opacity-40 disabled:hover:bg-transparent"
                   >
                     {label}
                   </button>
@@ -434,7 +434,7 @@ const SequenceStrip = memo(function SequenceStrip({
           </div>
         )
       ) : uniqueChains.length === 0 ? (
-        <div className="py-1 text-[10px] text-[#7c6d62]">
+        <div className="py-1 text-[10px] text-ink-3">
           No polymer sequence rows in {objectName} (view-only format).
         </div>
       ) : (
@@ -460,7 +460,7 @@ const SequenceStrip = memo(function SequenceStrip({
             return (
               <div key={ch.name} data-seq-chain={ch.name} className="flex items-start gap-2 whitespace-nowrap">
                 <span
-                  className="inline-block w-14 shrink-0 pt-3 text-[11px] font-bold"
+                  className="inline-block w-14 shrink-0 pt-3 text-[11px] font-medium"
                   style={{
                     color: colorByChain
                       ? getPymolChainColor(ch.name, paletteIndex)
@@ -472,7 +472,7 @@ const SequenceStrip = memo(function SequenceStrip({
                 <div className="inline-flex flex-col" style={trackStyle}>
                   <div style={offsetStyle}>
                     {/* Ruler */}
-                    <div className="flex text-[9px] leading-none text-[#7c6d62]">
+                    <div className="flex text-[10px] leading-none text-ink-3">
                       {visibleResidues.map((res, localIdx) => {
                         const idx = startIdx + localIdx;
                         const showNum = idx === 0 || (res.seq % 10 === 0 && !res.water);
@@ -493,12 +493,12 @@ const SequenceStrip = memo(function SequenceStrip({
                         const idx = startIdx + localIdx;
                         const isSel = selectedSet.has(keyStr(ch.name, res.seq, res.icode));
                         const cls = isSel
-                          ? "bg-[#8c5a32] text-[#f2eae4]"
+                          ? "bg-copper-lo text-ink"
                           : res.water
-                            ? "text-sky-400/70 hover:bg-[#2b231e]"
+                            ? "text-sky-400/70 hover:bg-lift"
                             : res.het
-                              ? "text-amber-300 hover:bg-[#2b231e]"
-                              : "text-[#f2eae4] hover:bg-[#2b231e]";
+                              ? "text-amber-300 hover:bg-lift"
+                              : "text-ink hover:bg-lift";
                         return (
                           <span
                             key={`${ch.name}-${res.seq}-${res.icode}-${idx}`}

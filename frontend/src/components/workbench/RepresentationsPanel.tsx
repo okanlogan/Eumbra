@@ -102,7 +102,7 @@ function SolidColorSwatch({
         // A native picker popup can blur the window mid-drag; only an in-page focus move commits.
         if (draft !== null && document.hasFocus()) commit(draft);
       }}
-      className="h-6 w-6 shrink-0 cursor-pointer border border-[#362b24] bg-transparent p-0"
+      className="h-6 w-6 shrink-0 cursor-pointer border border-line bg-transparent p-0"
     />
   );
 }
@@ -123,10 +123,10 @@ export default memo(function RepresentationsPanel({
   return (
     <section
       data-testid="reps-panel"
-      className="flex flex-1 min-h-0 flex-col overflow-hidden bg-[#161210]"
+      className="flex flex-1 min-h-0 flex-col overflow-hidden bg-panel"
     >
-      <div className="flex items-center justify-between border-b border-[#362b24] bg-[#120e0c] px-2.5 py-1.5">
-        <span className="text-[11px] font-bold uppercase tracking-wider text-[#b0a195]">
+      <div className="flex items-center justify-between border-b border-line bg-well px-2.5 py-1.5">
+        <span className="text-[11px] font-medium text-ink-2">
           Representations
         </span>
         {activeObject && (
@@ -135,17 +135,17 @@ export default memo(function RepresentationsPanel({
               type="button"
               onClick={onResetStyle}
               title="Reset to default style"
-              className="flex items-center gap-1 border border-[#362b24] bg-[#201a16] px-1.5 py-0.5 text-[10px] font-medium text-[#b0a195] hover:border-[#c68b59] hover:text-[#f2eae4]"
+              className="flex items-center gap-1 rounded border border-line bg-raised px-1.5 py-0.5 text-[10px] font-medium text-ink-2 hover:border-copper hover:text-ink"
             >
-              <RotateCcw className="h-2.5 w-2.5" />
+              <RotateCcw className="h-3 w-3" />
               Reset Style
             </button>
             <button
               type="button"
               onClick={onAddLayer}
-              className="flex items-center gap-1 border border-[#362b24] bg-[#201a16] px-1.5 py-0.5 text-[10px] font-semibold text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+              className="flex items-center gap-1 rounded border border-line bg-raised px-1.5 py-0.5 text-[10px] font-medium text-ink hover:border-copper hover:bg-lift"
             >
-              <Plus className="h-3 w-3 text-[#c68b59]" />
+              <Plus className="h-3 w-3 text-copper" />
               Create Rep
             </button>
           </div>
@@ -153,7 +153,7 @@ export default memo(function RepresentationsPanel({
       </div>
 
       {!activeObject ? (
-        <div className="p-3 text-center text-[11px] text-[#7c6d62]">
+        <div className="p-3 text-center text-[11px] text-ink-3">
           Select an object above to configure representation layers.
         </div>
       ) : (
@@ -164,7 +164,7 @@ export default memo(function RepresentationsPanel({
             return (
               <div
                 key={layer.id}
-                className="border border-[#362b24] bg-[#201a16] p-2 space-y-1.5 text-[11px]"
+                className="rounded border border-line bg-raised p-2 space-y-1.5 text-[11px]"
               >
                 <div className="flex items-center justify-between gap-2">
                   <label className="flex items-center gap-1.5 cursor-pointer select-none">
@@ -178,9 +178,9 @@ export default memo(function RepresentationsPanel({
                           : "Enable representation"
                       }
                       onChange={(e) => onUpdateLayer(layer.id, { visible: e.target.checked })}
-                      className="h-3.5 w-3.5 accent-[#c68b59] disabled:opacity-50"
+                      className="h-3.5 w-3.5 accent-copper disabled:opacity-50"
                     />
-                    <span className="font-semibold uppercase text-[10px] text-[#f2eae4]">
+                    <span className="font-medium uppercase text-[10px] text-ink">
                       {layer.method.replace("_", " & ")} • {layer.colorMethod}
                     </span>
                     {layer.colorMethod === "solid" && (
@@ -196,7 +196,7 @@ export default memo(function RepresentationsPanel({
                     disabled={isOnlyLayer}
                     onClick={() => onDeleteLayer(layer.id)}
                     title={isOnlyLayer ? "Cannot delete last representation" : "Delete layer"}
-                    className="text-[#b0a195] hover:text-[#e06c58] disabled:cursor-not-allowed disabled:opacity-30"
+                    className="text-ink-2 hover:text-danger disabled:cursor-not-allowed disabled:opacity-30"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
@@ -213,14 +213,14 @@ export default memo(function RepresentationsPanel({
                         value={layer.selection}
                         onChange={(e) => onUpdateLayer(layer.id, { selection: e.target.value })}
                         placeholder="Selection (e.g. protein, chain A, hetatm, sele)"
-                        className={`w-full border bg-[#0e0b0a] px-2 py-1 font-mono text-[11px] text-[#f2eae4] placeholder:text-[#7c6d62] focus:outline-none ${
+                        className={`w-full border bg-canvas px-2 py-1 font-mono text-[11px] text-ink placeholder:text-ink-3 focus:outline-none ${
                           check.ok
-                            ? "border-[#362b24] focus:border-[#c68b59]"
-                            : "border-[#b84a39] focus:border-[#e06c58]"
+                            ? "border-line focus:border-copper"
+                            : "border-danger-line focus:border-danger"
                         }`}
                       />
                       {!check.ok && (
-                        <div className="mt-0.5 text-[10px] text-[#e06c58]">{check.error}</div>
+                        <div className="mt-0.5 text-[10px] text-danger">{check.error}</div>
                       )}
                     </div>
                   );
@@ -233,7 +233,7 @@ export default memo(function RepresentationsPanel({
                     onChange={(e) =>
                       onUpdateLayer(layer.id, { method: e.target.value as RepMethod })
                     }
-                    className="border border-[#362b24] bg-[#0e0b0a] px-1.5 py-1 text-[11px] text-[#f2eae4] focus:border-[#c68b59] focus:outline-none"
+                    className="rounded border border-line bg-canvas px-1.5 py-1 text-[11px] text-ink focus:border-copper focus:outline-none"
                   >
                     <option value="cartoon">Cartoon</option>
                     <option value="stick">Sticks</option>
@@ -249,7 +249,7 @@ export default memo(function RepresentationsPanel({
                     onChange={(e) =>
                       onUpdateLayer(layer.id, { colorMethod: e.target.value as ColorMethod })
                     }
-                    className="border border-[#362b24] bg-[#0e0b0a] px-1.5 py-1 text-[11px] text-[#f2eae4] focus:border-[#c68b59] focus:outline-none"
+                    className="rounded border border-line bg-canvas px-1.5 py-1 text-[11px] text-ink focus:border-copper focus:outline-none"
                   >
                     <option value="chain">By Chain (Vibrant)</option>
                     <option value="element">By Element (CHONPS)</option>
@@ -277,7 +277,7 @@ export default memo(function RepresentationsPanel({
                           }
                         }}
                         title="Pick Color from Standard Palette"
-                        className="flex-1 border border-[#362b24] bg-[#0e0b0a] px-1.5 py-1 font-mono text-[10px] text-[#f2eae4] focus:border-[#c68b59] focus:outline-none"
+                        className="flex-1 rounded border border-line bg-canvas px-1.5 py-1 font-mono text-[10px] text-ink focus:border-copper focus:outline-none"
                       >
                         {!namedMatch && (
                           <option value="__custom__">Custom ({effectiveHex})</option>

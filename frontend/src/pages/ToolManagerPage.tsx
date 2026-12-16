@@ -95,18 +95,18 @@ export default function ToolManagerPage() {
     <div className="mx-auto max-w-6xl space-y-6 p-6">
       <header className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-bold tracking-tight text-[#f2eae4] flex items-center gap-2">
-            <Wrench className="h-5 w-5 text-[#c68b59]" />
+          <h1 className="text-xl font-medium tracking-tight text-ink flex items-center gap-2">
+            <Wrench className="h-5 w-5 text-copper" />
             Modular Plugin &amp; Tool Manager
           </h1>
-          <p className="text-xs text-[#b0a195]">
+          <p className="text-xs text-ink-2">
             Auto-detects optional external binaries and stores custom executable paths in config.json.
           </p>
         </div>
         <button
           type="button"
           onClick={handleRedetect}
-          className="flex items-center gap-1.5 rounded-lg border border-[#362b24] bg-[#201a16] px-3.5 py-2 text-xs font-medium text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+          className="flex items-center gap-1.5 rounded-lg border border-line bg-raised px-3.5 py-2 text-xs font-medium text-ink hover:border-copper hover:bg-lift"
         >
           <RefreshCw className="h-3.5 w-3.5" />
           Re-detect All
@@ -116,104 +116,104 @@ export default function ToolManagerPage() {
       {/* Built-in calculation engines (no external binaries required) */}
       <section
         data-testid="builtin-engines"
-        className="rounded-xl border border-[#362b24] bg-[#161210] p-4"
+        className="rounded-lg border border-line bg-panel p-4"
       >
-        <h2 className="mb-3 text-xs font-semibold uppercase tracking-wider text-[#b0a195]">
-          Built-in Calculation Engines
+        <h2 className="mb-3 text-xs font-medium text-ink-2">
+          Built-in calculation engines
         </h2>
         <div className="grid grid-cols-1 gap-4 text-xs md:grid-cols-2">
-          <div className="rounded-lg border border-[#362b24] bg-[#201a16] px-4 py-3">
-            <div className="font-semibold text-[#f2eae4]">RMSD — Eumbra float64 Kabsch</div>
-            <div className="text-[#b0a195]">
+          <div className="rounded-lg border border-line bg-raised px-4 py-3">
+            <div className="font-medium text-ink">RMSD — Eumbra float64 Kabsch</div>
+            <div className="text-ink-2">
               Sequence-aligned Cα superposition in double precision. Always active; no PyMOL needed.
             </div>
           </div>
-          <div className="rounded-lg border border-[#362b24] bg-[#201a16] px-4 py-3">
-            <div className="font-semibold text-[#f2eae4]">SASA — built-in Shrake-Rupley</div>
-            <div className="text-[#b0a195]">
+          <div className="rounded-lg border border-line bg-raised px-4 py-3">
+            <div className="font-medium text-ink">SASA — built-in Shrake-Rupley</div>
+            <div className="text-ink-2">
               Per-chain, complex and interface (half-BSA) SASA. Always active; no VMD needed.
             </div>
           </div>
         </div>
-        <p className="mt-3 text-[11px] text-[#8a7b70]">
+        <p className="mt-3 text-[11px] text-ink-3">
           PyMOL and VMD below are optional and only used to run your own scripts (pymol_run, source / vmd_run).
         </p>
       </section>
 
       {message && (
-        <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-200">
+        <div className="rounded-lg border border-ok/30 bg-ok/10 px-4 py-2.5 text-xs text-ok">
           {message}
         </div>
       )}
       {errorMsg && (
-        <div className="rounded-xl border border-[#b84a39]/60 bg-[#3a1814] px-4 py-2.5 text-xs text-[#f2eae4]">
+        <div className="rounded-lg border border-danger-line/60 bg-danger-wash px-4 py-2.5 text-xs text-ink">
           {errorMsg}
         </div>
       )}
 
       {loading ? (
-        <div className="flex items-center gap-2 text-sm text-[#b0a195]">
-          <Loader2 className="h-4 w-4 animate-spin" /> Scanning tools...
+        <div className="flex items-center gap-2 text-sm text-ink-2">
+          <Loader2 className="h-4 w-4 animate-spin" /> Scanning tools…
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
           {tools.map((tool) => (
             <div
               key={tool.id}
-              className="flex flex-col justify-between rounded-xl border border-[#362b24] bg-[#161210] p-4"
+              className="flex flex-col justify-between rounded-lg border border-line bg-panel p-4"
             >
               <div className="space-y-2.5">
                 <div className="flex items-start justify-between gap-2">
                   <div>
-                    <div className="text-sm font-bold text-[#f2eae4]">{tool.display_name}</div>
-                    <div className="text-[11px] text-[#b0a195]">{tool.category}</div>
+                    <div className="text-sm font-medium text-ink">{tool.display_name}</div>
+                    <div className="text-[11px] text-ink-2">{tool.category}</div>
                   </div>
                   <div className="flex items-center gap-1.5">
                     {tool.coming_soon && (
-                      <span className="rounded bg-[#201a16] px-2 py-0.5 text-[10px] font-semibold uppercase text-amber-300">
+                      <span className="rounded bg-raised px-2 py-0.5 text-[10px] font-medium text-warn">
                         Phase {tool.phase} • Soon
                       </span>
                     )}
                     {tool.found ? (
-                      <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">
+                      <span className="inline-flex items-center gap-1 rounded bg-ok/10 px-2 py-0.5 text-[11px] font-medium text-ok">
                         <CheckCircle2 className="h-3 w-3" /> Detected
                       </span>
                     ) : (
-                      <span className="inline-flex items-center gap-1 rounded bg-[#201a16] px-2 py-0.5 text-[11px] font-medium text-[#b0a195]">
+                      <span className="inline-flex items-center gap-1 rounded bg-raised px-2 py-0.5 text-[11px] font-medium text-ink-2">
                         <XCircle className="h-3 w-3" /> Missing
                       </span>
                     )}
                   </div>
                 </div>
 
-                <p className="text-xs text-[#b0a195] leading-relaxed">{tool.description}</p>
+                <p className="text-xs text-ink-2 leading-relaxed">{tool.description}</p>
 
-                <div className="rounded-lg border border-[#29201b] bg-[#0e0b0a] p-2.5 text-[11px] space-y-1">
-                  <div className="truncate font-mono text-[#f2eae4]" title={tool.path}>
-                    <span className="text-[#7c6d62]">Path: </span>
+                <div className="rounded-lg border border-line-soft bg-canvas p-2.5 text-[11px] space-y-1">
+                  <div className="truncate font-mono text-ink" title={tool.path}>
+                    <span className="text-ink-3">Path: </span>
                     {tool.path || "—"}
                   </div>
-                  <div className="truncate text-[#b0a195]" title={tool.version}>
-                    <span className="text-[#7c6d62]">Version: </span>
+                  <div className="truncate text-ink-2" title={tool.version}>
+                    <span className="text-ink-3">Version: </span>
                     {tool.version || "—"}
                   </div>
                 </div>
               </div>
 
-              <div className="mt-4 flex flex-wrap items-center gap-2 pt-2 border-t border-[#29201b]">
+              <div className="mt-4 flex flex-wrap items-center gap-2 pt-2 border-t border-line-soft">
                 <button
                   type="button"
                   onClick={() => handleBrowsePath(tool.id)}
-                  className="flex items-center gap-1 rounded-lg border border-[#362b24] bg-[#201a16] px-2.5 py-1.5 text-xs font-medium text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+                  className="flex items-center gap-1 rounded-lg border border-line bg-raised px-2.5 py-1.5 text-xs font-medium text-ink hover:border-copper hover:bg-lift"
                 >
-                  <FolderSearch className="h-3.5 w-3.5 text-[#d9a06c]" />
-                  Browse...
+                  <FolderSearch className="h-3.5 w-3.5 text-copper-hi" />
+                  Browse…
                 </button>
                 {tool.path && tool.source === "config" && (
                   <button
                     type="button"
                     onClick={() => updateToolPath(tool.id, "")}
-                    className="rounded-lg border border-[#362b24] px-2.5 py-1.5 text-xs text-[#b0a195] hover:text-[#f2eae4]"
+                    className="rounded-lg border border-line px-2.5 py-1.5 text-xs text-ink-2 hover:text-ink"
                   >
                     Clear
                   </button>
@@ -223,7 +223,7 @@ export default function ToolManagerPage() {
                     type="button"
                     disabled={installingId === tool.id}
                     onClick={() => handleInstall(tool.id)}
-                    className="ml-auto flex items-center gap-1 rounded-lg bg-[#8c5a32] px-2.5 py-1.5 text-xs font-semibold text-[#f2eae4] hover:bg-[#9e6639] disabled:opacity-50"
+                    className="ml-auto flex items-center gap-1 rounded-lg bg-copper-lo px-2.5 py-1.5 text-xs font-medium text-ink hover:bg-copper-md disabled:opacity-50"
                   >
                     {installingId === tool.id ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />

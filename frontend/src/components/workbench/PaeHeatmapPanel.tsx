@@ -158,20 +158,20 @@ export default function PaeHeatmapPanel({
   return (
     <div
       data-testid="pae-panel"
-      className="flex w-[360px] shrink-0 flex-col border-l border-[#362b24] bg-[#161210]"
+      className="flex w-[360px] shrink-0 flex-col border-l border-line bg-panel"
     >
-      <div className="flex items-center justify-between border-b border-[#362b24] bg-[#120e0c] px-2.5 py-1.5">
+      <div className="flex items-center justify-between border-b border-line bg-well px-2.5 py-1.5">
         <div className="min-w-0">
-          <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#f2eae4]">
-            <span>PAE Heatmap</span>
+          <div className="flex items-center gap-1.5 text-[11px] font-medium text-ink">
+            <span>PAE heatmap</span>
             {paeData && (
-              <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[9px] text-emerald-300">
+              <span className="rounded bg-ok/10 px-1.5 py-0.5 font-mono text-[10px] text-ok">
                 {paeData.schema.toUpperCase()} · {paeData.length}×{paeData.length}
               </span>
             )}
           </div>
           {sourceLabel && (
-            <div className="truncate text-[10px] text-[#7c6d62]">{sourceLabel}</div>
+            <div className="truncate text-[10px] text-ink-3">{sourceLabel}</div>
           )}
         </div>
         <div className="flex items-center gap-1">
@@ -179,16 +179,16 @@ export default function PaeHeatmapPanel({
             type="button"
             disabled={busy}
             onClick={() => fileRef.current?.click()}
-            className="flex items-center gap-1 border border-[#362b24] bg-[#201a16] px-2 py-0.5 text-[10px] font-medium text-[#f2eae4] hover:border-[#c68b59]"
+            className="flex items-center gap-1 rounded border border-line bg-raised px-2 py-0.5 text-[10px] font-medium text-ink hover:border-copper"
           >
-            <FolderOpen className="h-3 w-3 text-[#d9a06c]" />
+            <FolderOpen className="h-3 w-3 text-copper-hi" />
             Load .json
           </button>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close PAE panel"
-            className="p-0.5 text-[#b0a195] hover:text-[#f2eae4]"
+            className="p-0.5 text-ink-2 hover:text-ink"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -196,53 +196,53 @@ export default function PaeHeatmapPanel({
       </div>
 
       {mismatchMsg && (
-        <div className="flex items-start gap-1.5 border-b border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[10px] text-amber-200">
-          <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-amber-400" />
+        <div className="flex items-start gap-1.5 border-b border-warn/30 bg-warn/10 px-2.5 py-1.5 text-[10px] text-warn">
+          <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-warn" />
           <span>{mismatchMsg}</span>
         </div>
       )}
 
       {!paeData ? (
-        <div className="flex flex-1 flex-col items-center justify-center p-5 text-center text-xs text-[#b0a195] space-y-3">
+        <div className="flex flex-1 flex-col items-center justify-center p-5 text-center text-xs text-ink-2 space-y-3">
           <p>
-            Load an AlphaFold2, ColabFold, or AlphaFold3 <code className="text-[#d9a06c]">.json</code> PAE file,
+            Load an AlphaFold2, ColabFold, or AlphaFold3 <code className="text-copper-hi">.json</code> PAE file,
             or fetch a UniProt ID from AlphaFold DB.
           </p>
           <button
             type="button"
             disabled={busy}
             onClick={() => fileRef.current?.click()}
-            className="rounded border border-[#362b24] bg-[#201a16] px-3 py-1.5 text-xs font-medium text-[#f2eae4] hover:border-[#c68b59]"
+            className="rounded border border-line bg-raised px-3 py-1.5 text-xs font-medium text-ink hover:border-copper"
           >
             Select PAE .json File
           </button>
         </div>
       ) : (
         <div className="flex flex-1 flex-col min-h-0 p-2">
-          <div className="mb-1.5 flex items-center justify-between text-[10px] text-[#b0a195]">
+          <div className="mb-1.5 flex items-center justify-between text-[10px] text-ink-2">
             <span>
-              Mean PAE: <strong className="text-[#f2eae4]">{paeData.mean_pae.toFixed(2)} Å</strong> · Max:{" "}
-              <strong className="text-[#f2eae4]">{paeData.max_pae.toFixed(1)} Å</strong>
+              Mean PAE: <strong className="text-ink">{paeData.mean_pae.toFixed(2)} Å</strong> · Max:{" "}
+              <strong className="text-ink">{paeData.max_pae.toFixed(1)} Å</strong>
             </span>
             <div className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => void handleExport("png")}
-                className="inline-flex items-center gap-0.5 border border-[#362b24] bg-[#201a16] px-1.5 py-0.5 text-[9px] text-[#f2eae4] hover:border-[#c68b59]"
+                className="inline-flex items-center gap-0.5 rounded border border-line bg-raised px-1.5 py-0.5 text-[10px] text-ink hover:border-copper"
               >
-                <FileImage className="h-2.5 w-2.5" /> PNG
+                <FileImage className="h-3 w-3" /> PNG
               </button>
               <button
                 type="button"
                 onClick={() => void handleExport("svg")}
-                className="inline-flex items-center gap-0.5 border border-[#362b24] bg-[#201a16] px-1.5 py-0.5 text-[9px] text-[#f2eae4] hover:border-[#c68b59]"
+                className="inline-flex items-center gap-0.5 rounded border border-line bg-raised px-1.5 py-0.5 text-[10px] text-ink hover:border-copper"
               >
-                <Download className="h-2.5 w-2.5" /> SVG
+                <Download className="h-3 w-3" /> SVG
               </button>
             </div>
           </div>
           <div ref={plotRef} className="w-full flex-1 min-h-[290px]" />
-          <div className="mt-1 text-[10px] text-[#7c6d62]">
+          <div className="mt-1 text-[10px] text-ink-3">
             Click a cell in the heatmap to focus the scored residue in 3D.
           </div>
         </div>

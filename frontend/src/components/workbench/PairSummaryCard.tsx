@@ -1,6 +1,7 @@
 import { ChevronDown } from "lucide-react";
 import { fmtRmsd, fmtTm, type SuperposeViewState } from "../../lib/pairMetrics";
 import Dropdown, { type DropdownItem } from "./Dropdown";
+import { Readout } from "../Readout";
 
 export type PairCommandKind = "split_chains" | "rms_chains" | "ca_deviation";
 
@@ -33,7 +34,7 @@ function Segmented<T extends string>({
     <div
       data-testid={testId}
       title={title}
-      className={`inline-flex overflow-hidden rounded border border-[#362b24] ${disabled ? "opacity-40" : ""}`}
+      className={`inline-flex overflow-hidden rounded border border-line ${disabled ? "opacity-40" : ""}`}
     >
       {options.map((o) => {
         const active = o.value === value;
@@ -45,10 +46,10 @@ function Segmented<T extends string>({
             disabled={disabled}
             aria-pressed={active}
             onClick={() => !active && onChange?.(o.value)}
-            className={`px-2 py-0.5 text-[10px] font-semibold transition-colors ${
+            className={`px-2 py-0.5 text-[10px] font-medium transition-colors ${
               active
-                ? o.activeCls || "bg-[#8c5a32] text-[#f2eae4]"
-                : "bg-[#201a16] text-[#b0a195] hover:bg-[#2b231e] hover:text-[#f2eae4]"
+                ? o.activeCls || "bg-copper-lo text-ink"
+                : "bg-raised text-ink-2 hover:bg-lift hover:text-ink"
             } ${disabled ? "cursor-not-allowed" : ""}`}
           >
             {o.label}
@@ -78,14 +79,14 @@ function StatPill({
     <div
       data-testid={testId}
       title={title}
-      className="min-w-0 rounded border border-[#2f2520] bg-[#0e0b0a] px-1.5 py-1"
+      className="min-w-0 rounded border border-lift bg-canvas px-1.5 py-1"
     >
-      <div className="flex items-center gap-1 text-[9px] font-semibold uppercase tracking-wide text-[#7c6d62]">
+      <div className="flex items-center gap-1 text-[10px] font-medium text-ink-3">
         <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${accent}`} />
         <span className="truncate">{label}</span>
       </div>
-      <div className="truncate font-mono text-[13px] font-bold leading-tight text-[#f2eae4]">{value}</div>
-      {sub && <div className="truncate text-[9px] leading-tight text-[#7c6d62]">{sub}</div>}
+      <div className="truncate text-[13px] font-medium leading-tight text-ink"><Readout value={value} /></div>
+      {sub && <div className="truncate text-[10px] leading-tight text-ink-3">{sub}</div>}
     </div>
   );
 }
@@ -156,19 +157,19 @@ export default function PairSummaryCard({
   return (
     <div
       data-testid="pair-summary"
-      className="space-y-1.5 border-b border-[#362b24] bg-[#120e0c] px-2.5 py-2"
+      className="space-y-1.5 border-b border-line bg-well px-2.5 py-2"
       title={state.info}
     >
       <div className="flex items-center justify-between gap-2">
         <div className="min-w-0 truncate text-[11px]">
-          <span className="font-mono font-bold text-[#e6b88a]">{m?.pdbId || "Pair"}</span>
-          {m?.category && <span className="text-[#7c6d62]"> · {m.category}</span>}
+          <span className="font-mono font-medium text-copper-soft">{m?.pdbId || "Pair"}</span>
+          {m?.category && <span className="text-ink-3"> · {m.category}</span>}
         </div>
         <Dropdown
           title="Pair actions"
           align="right"
           items={actions}
-          triggerClassName="inline-flex items-center gap-0.5 rounded border border-[#362b24] bg-[#201a16] px-1.5 py-0.5 text-[10px] font-semibold text-[#b0a195] hover:border-[#c68b59] hover:text-[#f2eae4]"
+          triggerClassName="inline-flex items-center gap-0.5 rounded border border-line bg-raised px-1.5 py-0.5 text-[10px] font-medium text-ink-2 hover:border-copper hover:text-ink"
           trigger={
             <span data-testid="pair-actions" className="inline-flex items-center gap-0.5">
               Actions <ChevronDown className="h-3 w-3" />
@@ -221,7 +222,7 @@ export default function PairSummaryCard({
           ]}
         />
         <div className="flex items-center gap-1">
-          <span className="text-[10px] text-[#7c6d62]">Align</span>
+          <span className="text-[10px] text-ink-3">Align</span>
           <Segmented
             testId="superpose-frame-toggle"
             value={state.frame}
@@ -241,7 +242,7 @@ export default function PairSummaryCard({
             <span
               data-testid="pair-maps-diverge"
               title={`TM and RMSD chain mappings differ — the two frames place chains differently.\n${mapTitle}`}
-              className="rounded border border-amber-500/50 bg-amber-500/15 px-1 text-[9px] font-bold text-amber-300"
+              className="rounded border border-warn/30 bg-warn/10 px-1 text-[10px] font-medium text-warn"
             >
               maps ≠
             </span>
@@ -254,7 +255,7 @@ export default function PairSummaryCard({
           data-testid="pair-chain-select"
           value={state.chainIdx}
           onChange={(e) => onChainIdxChange(Number(e.target.value))}
-          className="w-full border border-[#362b24] bg-[#0e0b0a] px-1.5 py-0.5 font-mono text-[11px] text-[#f2eae4] focus:border-[#c68b59] focus:outline-none"
+          className="w-full rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink focus:border-copper focus:outline-none"
         >
           {state.chains.map((cp, idx) => (
             <option key={`${cp.model_chain}-${cp.native_chain}`} value={idx}>

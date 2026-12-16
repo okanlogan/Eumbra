@@ -2370,7 +2370,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
 
       // Default: treat as PyMOL .pml macro
       const pml = await readPmlScript(scriptPath);
-      appendLog("ok", `Executing ${pml.name} (${pml.commands.length} command(s))...`);
+      appendLog("ok", `Executing ${pml.name} (${pml.commands.length} command(s))…`);
       for (const cmdLine of pml.commands) {
         await execSingleRef.current(cmdLine, 0);
         await new Promise((r) => window.setTimeout(r, 30));
@@ -3992,7 +3992,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           "--wb-objects-h": `${effectiveObjectsHeight}px`,
         } as React.CSSProperties
       }
-      className="flex h-full w-full flex-col overflow-hidden bg-[#161210] text-[#f2eae4]"
+      className="flex h-full w-full flex-col overflow-hidden bg-panel text-ink"
     >
       <MenuBar
         sequenceMode={sequenceMode}
@@ -4104,13 +4104,13 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       />
 
       {/* Compact Toolbar */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-[#362b24] bg-[#161210] px-3 py-1.5 text-[11px]">
+      <div className="flex flex-wrap items-center gap-2 border-b border-line bg-panel px-3 py-1.5 text-[11px]">
         <button
           type="button"
           onClick={handleOpenPicker}
-          className="flex items-center gap-1 border border-[#362b24] bg-[#201a16] px-2.5 py-1 font-medium text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+          className="flex items-center gap-1 rounded border border-line bg-raised px-2.5 py-1 font-medium text-ink hover:border-copper hover:bg-lift"
         >
-          <FolderOpen className="h-3.5 w-3.5 text-[#d9a06c]" />
+          <FolderOpen className="h-3.5 w-3.5 text-copper-hi" />
           Open File
         </button>
 
@@ -4142,16 +4142,16 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           onError={(msg) => msg && appendLog("err", msg)}
         />
 
-        <span className="mx-1 h-4 w-px bg-[#362b24]" />
+        <span className="mx-1 h-4 w-px bg-line" />
 
         <button
           type="button"
           disabled={!activeObject}
           onClick={() => handleSaveAs()}
-          className="flex items-center gap-1 border border-[#362b24] bg-[#201a16] px-2.5 py-1 font-medium text-[#f2eae4] hover:border-emerald-500 hover:bg-[#2b231e] disabled:opacity-40"
+          className="flex items-center gap-1 rounded border border-line bg-raised px-2.5 py-1 font-medium text-ink hover:border-copper hover:bg-lift disabled:opacity-40"
         >
-          <Save className="h-3.5 w-3.5 text-emerald-400" />
-          Save As...
+          <Save className="h-3.5 w-3.5 text-ink-2" />
+          Save As…
         </button>
 
         <button
@@ -4164,7 +4164,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
               ? `Undo: ${historyMeta.undoLabel} (Ctrl+Z)`
               : "Undo (Ctrl+Z)"
           }
-          className="flex items-center justify-center border border-[#362b24] bg-[#201a16] p-1.5 text-[#b0a195] hover:border-[#4a3b31] hover:text-[#f2eae4] disabled:opacity-35"
+          className="flex items-center justify-center rounded border border-line bg-raised p-1.5 text-ink-2 hover:border-line-strong hover:text-ink disabled:opacity-35"
         >
           <Undo2 className="h-3.5 w-3.5" />
         </button>
@@ -4179,19 +4179,19 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
               ? `Redo: ${historyMeta.redoLabel} (Ctrl+Y / Ctrl+Shift+Z)`
               : "Redo (Ctrl+Y / Ctrl+Shift+Z)"
           }
-          className="flex items-center justify-center border border-[#362b24] bg-[#201a16] p-1.5 text-[#b0a195] hover:border-[#4a3b31] hover:text-[#f2eae4] disabled:opacity-35"
+          className="flex items-center justify-center rounded border border-line bg-raised p-1.5 text-ink-2 hover:border-line-strong hover:text-ink disabled:opacity-35"
         >
           <Redo2 className="h-3.5 w-3.5" />
         </button>
 
-        <span className="mx-1 h-4 w-px bg-[#362b24]" />
+        <span className="mx-1 h-4 w-px bg-line" />
 
         {/* Compact 1-click Visual Presets */}
         <div className="flex items-center gap-1" title="1-Click Visual Preset">
-          <span className="text-[10px] font-semibold uppercase tracking-wider text-[#7c6d62]">
+          <span className="text-[10px] font-medium text-ink-3">
             Preset
           </span>
-          <div className="flex border border-[#362b24] bg-[#0e0b0a]">
+          <div className="flex rounded border border-line bg-canvas">
             {PRESET_OPTIONS.map((p) => (
               <button
                 key={p.id}
@@ -4200,8 +4200,8 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                 onClick={() => applyVisualPreset(p.id)}
                 className={`px-2 py-0.5 text-[10px] font-medium transition ${
                   activePreset === p.id
-                    ? "bg-[#8c5a32] text-[#f2eae4]"
-                    : "text-[#b0a195] hover:bg-[#2b231e] hover:text-[#f2eae4]"
+                    ? "bg-copper-lo text-ink"
+                    : "text-ink-2 hover:bg-lift hover:text-ink"
                 }`}
               >
                 {p.label}
@@ -4218,8 +4218,8 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           title="Color active structure by AlphaFold pLDDT confidence score (B-factor)"
           className={`flex items-center gap-1 border px-2.5 py-1 font-medium transition disabled:opacity-40 ${
             isPlddtActive
-              ? "border-[#0053D6] bg-[#0053D6]/30 text-[#f2eae4]"
-              : "border-[#362b24] bg-[#201a16] text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+              ? "border-[#0053D6] bg-[#0053D6]/30 text-ink"
+              : "border-line bg-raised text-ink hover:border-copper hover:bg-lift"
           }`}
         >
           <Palette className="h-3.5 w-3.5 text-[#65CBF3]" />
@@ -4238,11 +4238,11 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           }
           className={`flex items-center gap-1 border px-2.5 py-1 font-medium transition disabled:opacity-40 ${
             isThermalActive
-              ? "border-[#e06c58] bg-[#e06c58]/20 text-[#f2eae4]"
-              : "border-[#362b24] bg-[#201a16] text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+              ? "border-danger bg-danger/20 text-ink"
+              : "border-line bg-raised text-ink hover:border-copper hover:bg-lift"
           }`}
         >
-          <Palette className="h-3.5 w-3.5 text-[#e06c58]" />
+          <Palette className="h-3.5 w-3.5 text-danger" />
           B-Factor (Thermal)
         </button>
 
@@ -4253,11 +4253,11 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           title="Open AlphaFold PAE (Predicted Aligned Error) 2D Heatmap panel"
           className={`flex items-center gap-1 border px-2.5 py-1 font-medium transition ${
             paeOpen
-              ? "border-emerald-500 bg-emerald-600/25 text-[#f2eae4]"
-              : "border-[#362b24] bg-[#201a16] text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+              ? "border-copper bg-copper/[0.18] text-ink"
+              : "border-line bg-raised text-ink hover:border-copper hover:bg-lift"
           }`}
         >
-          <Grid3X3 className="h-3.5 w-3.5 text-emerald-400" />
+          <Grid3X3 className="h-3.5 w-3.5 text-ink-2" />
           PAE
         </button>
 
@@ -4273,11 +4273,11 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           title="Plot interactive per-residue Cα deviation (Å) between two loaded structures"
           className={`flex items-center gap-1 border px-2.5 py-1 font-medium transition disabled:opacity-40 ${
             caDevOpen
-              ? "border-[#c68b59] bg-[#8c5a32] text-[#f2eae4]"
-              : "border-[#362b24] bg-[#201a16] text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+              ? "border-copper bg-copper-lo text-ink"
+              : "border-line bg-raised text-ink hover:border-copper hover:bg-lift"
           }`}
         >
-          <Activity className="h-3.5 w-3.5 text-[#d9a06c]" />
+          <Activity className="h-3.5 w-3.5 text-copper-hi" />
           Cα Dev
         </button>
 
@@ -4289,11 +4289,11 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           title="Open Eumbra — Fovea Plots window (Ramachandran, Contact Map & Residue Profiles)"
           className={`flex items-center gap-1 border px-2.5 py-1 font-medium transition disabled:opacity-40 ${
             plotsOpen
-              ? "border-[#c68b59] bg-[#8c5a32] text-[#f2eae4]"
-              : "border-[#362b24] bg-[#201a16] text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e]"
+              ? "border-copper bg-copper-lo text-ink"
+              : "border-line bg-raised text-ink hover:border-copper hover:bg-lift"
           }`}
         >
-          <BarChart3 className="h-3.5 w-3.5 text-[#c68b59]" />
+          <BarChart3 className="h-3.5 w-3.5 text-copper" />
           Fovea Plots
         </button>
 
@@ -4331,15 +4331,15 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           data-testid="workbench-toast"
           className={`flex items-center justify-between border-b px-3 py-1 text-[11px] font-medium ${
             toast.kind === "err"
-              ? "border-[#b84a39] bg-[#3a1814] text-[#f2eae4]"
-              : "border-[#c68b59]/60 bg-[#2b231e] text-[#f2eae4]"
+              ? "border-danger-line bg-danger-wash text-ink"
+              : "border-copper/60 bg-lift text-ink"
           }`}
         >
           <span>{toast.text}</span>
           <button
             type="button"
             onClick={() => setToast(null)}
-            className="ml-3 text-[10px] text-[#b0a195] hover:text-[#f2eae4]"
+            className="ml-3 text-[10px] text-ink-2 hover:text-ink"
           >
             Dismiss
           </button>
@@ -4493,27 +4493,27 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
               {isPlddtActive && plddtSummary && plddtSummary.residue_count > 0 && (
                 <div
                   data-testid="plddt-legend-overlay"
-                  className="pointer-events-auto absolute bottom-3 right-3 z-20 w-56 rounded-lg border border-[#362b24] bg-[#120e0c]/90 p-2.5 text-[10px] shadow-xl backdrop-blur-sm"
+                  className="pointer-events-auto absolute bottom-3 right-3 z-20 w-56 rounded-lg border border-line bg-well/95 p-2.5 text-[10px] shadow-lg shadow-black/40"
                 >
                   <div className="mb-1.5 flex items-center justify-between">
-                    <span className="font-bold uppercase tracking-wider text-[#f2eae4]">
+                    <span className="font-medium text-ink">
                       AlphaFold pLDDT
                     </span>
-                    <span className="font-mono font-bold text-[#65CBF3]">
+                    <span className="font-mono font-medium text-[#65CBF3]">
                       Mean {plddtSummary.mean_plddt.toFixed(1)}
                     </span>
                   </div>
                   {plddtOnExperimental && (
                     <div
                       data-testid="plddt-experimental-notice"
-                      className="mb-1.5 rounded border border-amber-500/40 bg-amber-500/10 p-1.5 text-[10px] leading-snug text-amber-100"
+                      className="mb-1.5 rounded border border-warn/30 bg-warn/10 p-1.5 text-[10px] leading-snug text-ink"
                     >
                       Looks experimental{activeBfactor?.method ? ` (${activeBfactor.method})` : ""}: these are thermal
                       B-factors ({activeBfactor?.min}–{activeBfactor?.max} Å²) mapped onto the pLDDT scale.
                       <button
                         type="button"
                         onClick={handleToggleThermal}
-                        className="ml-1 font-semibold text-amber-300 underline hover:text-amber-200"
+                        className="ml-1 font-medium text-warn underline hover:text-ink"
                       >
                         Use B-Factor (Thermal)
                       </button>
@@ -4524,14 +4524,14 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                       const st = plddtSummary.bins[bin.key];
                       return (
                         <div key={bin.key} className="flex items-center justify-between gap-2">
-                          <span className="flex items-center gap-1.5 text-[#d6c8bd]">
+                          <span className="flex items-center gap-1.5 text-ink">
                             <span
                               className="inline-block h-2.5 w-2.5 rounded-sm border border-white/20"
                               style={{ backgroundColor: bin.color }}
                             />
                             {bin.label}
                           </span>
-                          <span className="font-mono tabular-nums text-[#b0a195]">
+                          <span className="font-mono tabular-nums text-ink-2">
                             {st.pct.toFixed(0)}%
                           </span>
                         </div>
@@ -4545,19 +4545,19 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
               {isThermalActive && activeBfactor && activeBfactor.min !== null && (
                 <div
                   data-testid="bfactor-thermal-legend"
-                  className="pointer-events-auto absolute bottom-3 right-3 z-20 w-56 rounded-lg border border-[#362b24] bg-[#120e0c]/90 p-2.5 text-[10px] shadow-xl backdrop-blur-sm"
+                  className="pointer-events-auto absolute bottom-3 right-3 z-20 w-56 rounded-lg border border-line bg-well/95 p-2.5 text-[10px] shadow-lg shadow-black/40"
                 >
                   <div className="mb-1.5 flex items-center justify-between">
-                    <span className="font-bold uppercase tracking-wider text-[#f2eae4]">B-Factor (Thermal)</span>
-                    <span className="font-mono text-[#b0a195]">Å²</span>
+                    <span className="font-medium text-ink">B-factor (thermal)</span>
+                    <span className="font-mono text-ink-2">Å²</span>
                   </div>
                   <div className="h-2.5 w-full rounded-sm border border-white/20 bg-gradient-to-r from-[#0000ff] via-white to-[#ff0000]" />
-                  <div className="mt-1 flex justify-between font-mono tabular-nums text-[#b0a195]">
+                  <div className="mt-1 flex justify-between font-mono tabular-nums text-ink-2">
                     <span>≤{activeBfactor.p05 ?? activeBfactor.min}</span>
                     <span>mean {activeBfactor.mean}</span>
                     <span>≥{activeBfactor.p95 ?? activeBfactor.max}</span>
                   </div>
-                  <div className="mt-1 text-[#8a7b70]">Blue = rigid, red = mobile (5th–95th percentile of Cα B).</div>
+                  <div className="mt-1 text-ink-3">Blue = rigid, red = mobile (5th–95th percentile of Cα B).</div>
                 </div>
               )}
             <PaeHeatmapPanel
@@ -4613,7 +4613,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                     setConsoleHeight
                   )
                 }
-                className="h-1 shrink-0 cursor-row-resize bg-[#362b24] hover:bg-[#c68b59] transition-colors"
+                className="h-1 shrink-0 cursor-row-resize bg-line hover:bg-copper transition-colors"
               />
               <CommandConsole
                 height="var(--wb-console-h)"
@@ -4655,13 +4655,13 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
               setRightWidth
             )
           }
-          className="w-1 shrink-0 cursor-col-resize bg-[#362b24] hover:bg-[#c68b59] transition-colors"
+          className="w-1 shrink-0 cursor-col-resize bg-line hover:bg-copper transition-colors"
         />
 
         {/* Resizable Right Panel: Objects + Representations */}
         <aside
           style={{ width: "var(--wb-right-w)" }}
-          className="flex shrink-0 flex-col bg-[#161210] overflow-hidden"
+          className="flex shrink-0 flex-col bg-panel overflow-hidden"
         >
           <ObjectsPanel
             // The pair summary card gets its own room so the object list keeps the user's height.
@@ -4834,15 +4834,15 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                   : undefined
               )
             }
-            className="h-1 shrink-0 cursor-row-resize bg-[#362b24] hover:bg-[#c68b59] transition-colors"
+            className="h-1 shrink-0 cursor-row-resize bg-line hover:bg-copper transition-colors"
           />
 
-          <div className="flex shrink-0 border-b border-[#46372c] bg-[#1e1815] text-[11px]" role="group" aria-label="Object tools">
+          <div className="flex shrink-0 border-b border-line-strong bg-raised text-[11px]" role="group" aria-label="Object tools">
             {["Representations", "Interactions"].map((title, index) => (
               <button key={title} type="button" aria-pressed={analysis.open === Boolean(index)}
                 onClick={() => analysis.setOpen(Boolean(index))}
-                className={"flex-1 border-b-2 py-1.5 hover:text-[#efbf93] " +
-                  (analysis.open === Boolean(index) ? "border-[#c68b59] text-[#edb98a]" : "border-transparent text-[#bdaea2]")}>
+                className={"flex-1 border-b-2 py-1.5 hover:text-copper-soft " +
+                  (analysis.open === Boolean(index) ? "border-copper text-copper-soft" : "border-transparent text-ink-2")}>
                 {title}
               </button>
             ))}
@@ -5032,15 +5032,15 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           <div
             className={`${
               modal.kind === "rename_chains" ? "w-[420px] max-w-[95vw]" : "w-80"
-            } border border-[#4a3b31] bg-[#201a16] p-4 shadow-2xl space-y-3 text-xs`}
+            } border border-line-strong bg-raised p-4 rounded-lg shadow-lg shadow-black/40 space-y-3 text-xs`}
           >
             {modal.kind === "delete_chain" && (
               <>
-                <div className="font-bold text-[#f2eae4]">Delete Chain</div>
+                <div className="font-medium text-ink">Delete Chain</div>
                 <select
                   value={modal.chosen}
                   onChange={(e) => setModal({ ...modal, chosen: e.target.value })}
-                  className="w-full border border-[#362b24] bg-[#0e0b0a] px-2 py-1.5 text-[#f2eae4] focus:border-[#c68b59] focus:outline-none"
+                  className="w-full rounded border border-line bg-canvas px-2 py-1.5 text-ink focus:border-copper focus:outline-none"
                 >
                   {(objects.find((o) => o.session.session_id === modal.sid)?.session.chains || []).map(
                     (c) => (
@@ -5054,7 +5054,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                   <button
                     type="button"
                     onClick={() => setModal({ kind: "none" })}
-                    className="border border-[#362b24] bg-[#161210] px-3 py-1 text-[#b0a195] hover:text-[#f2eae4]"
+                    className="rounded border border-line bg-panel px-3 py-1 text-ink-2 hover:text-ink"
                   >
                     Cancel
                   </button>
@@ -5065,7 +5065,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                       setModal({ kind: "none" });
                       runEditOp(sid, { op: "delete_chains", chains: [chosen] }, `Deleted chain ${chosen}`);
                     }}
-                    className="bg-[#9e3b2c] px-3 py-1 font-semibold text-[#f2eae4] hover:bg-[#b84a39]"
+                    className="bg-danger-fill px-3 py-1 font-medium text-ink hover:bg-danger-line"
                   >
                     Delete
                   </button>
@@ -5086,21 +5086,21 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
               return (
                 <>
                   <div className="flex items-center justify-between">
-                    <span className="font-bold text-[#f2eae4]">
+                    <span className="font-medium text-ink">
                       Rename / Swap Chains — {targetObj?.session.name || "Object"}
                     </span>
-                    <span className="text-[10px] text-[#7c6d62]">Atomic · Undoable</span>
+                    <span className="text-[10px] text-ink-3">Atomic · Undoable</span>
                   </div>
 
                   {chainNames.length >= 2 && (
-                    <div className="flex items-center gap-1.5 rounded border border-[#362b24] bg-[#161210] p-2">
-                      <span className="text-[10px] font-semibold uppercase tracking-wide text-[#b0a195]">
-                        Quick Swap
+                    <div className="flex items-center gap-1.5 rounded border border-line bg-panel p-2">
+                      <span className="text-[10px] font-medium text-ink-2">
+                        Quick swap
                       </span>
                       <select
                         value={modal.swapA}
                         onChange={(e) => setModal({ ...modal, swapA: e.target.value })}
-                        className="border border-[#362b24] bg-[#0e0b0a] px-1.5 py-0.5 font-mono text-[#f2eae4] focus:border-[#c68b59] focus:outline-none"
+                        className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-ink focus:border-copper focus:outline-none"
                       >
                         {chainNames.map((c) => (
                           <option key={c} value={c}>
@@ -5108,11 +5108,11 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                           </option>
                         ))}
                       </select>
-                      <span className="text-[#b0a195]">↔</span>
+                      <span className="text-ink-2">↔</span>
                       <select
                         value={modal.swapB}
                         onChange={(e) => setModal({ ...modal, swapB: e.target.value })}
-                        className="border border-[#362b24] bg-[#0e0b0a] px-1.5 py-0.5 font-mono text-[#f2eae4] focus:border-[#c68b59] focus:outline-none"
+                        className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-ink focus:border-copper focus:outline-none"
                       >
                         {chainNames.map((c) => (
                           <option key={c} value={c}>
@@ -5131,7 +5131,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                             error: undefined,
                           })
                         }
-                        className="ml-auto border border-[#362b24] bg-[#201a16] px-2 py-0.5 text-[11px] font-medium text-[#d9a06c] hover:border-[#c68b59] disabled:opacity-40"
+                        className="ml-auto rounded border border-line bg-raised px-2 py-0.5 text-[11px] font-medium text-copper-hi hover:border-copper disabled:opacity-40"
                       >
                         Swap ↔
                       </button>
@@ -5145,12 +5145,12 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                       return (
                         <div key={c} className="flex items-center gap-2">
                           <span
-                            className="inline-block min-w-[28px] rounded px-1.5 py-0.5 text-center font-mono text-[11px] font-bold text-[#0e0b0a]"
+                            className="inline-block min-w-[28px] rounded px-1.5 py-0.5 text-center font-mono text-[11px] font-medium text-canvas"
                             style={{ backgroundColor: getPymolChainColor(c, 0) }}
                           >
                             {c}
                           </span>
-                          <span className="text-[#7c6d62]">→</span>
+                          <span className="text-ink-3">→</span>
                           <input
                             type="text"
                             maxLength={c.length <= 1 ? 1 : 4}
@@ -5164,26 +5164,26 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                                 error: undefined,
                               })
                             }
-                            className={`w-16 border bg-[#0e0b0a] px-2 py-1 font-mono text-[#f2eae4] focus:outline-none ${
+                            className={`w-16 border bg-canvas px-2 py-1 font-mono text-ink focus:outline-none ${
                               err
-                                ? "border-[#b84a39] focus:border-[#e06c58]"
-                                : "border-[#362b24] focus:border-[#c68b59]"
+                                ? "border-danger-line focus:border-danger"
+                                : "border-line focus:border-copper"
                             }`}
                           />
-                          {err && <span className="text-[10px] text-[#e06c58]">{err}</span>}
+                          {err && <span className="text-[10px] text-danger">{err}</span>}
                         </div>
                       );
                     })}
                   </div>
 
                   {summary && (
-                    <div className="rounded border border-[#362b24] bg-[#161210] px-2.5 py-1.5 font-mono text-[11px] text-[#d9a06c]">
+                    <div className="rounded border border-line bg-panel px-2.5 py-1.5 font-mono text-[11px] text-copper-hi">
                       Pending: {summary}
                     </div>
                   )}
 
                   {modal.error && (
-                    <div className="rounded border border-[#b84a39] bg-[#3a1814] px-2.5 py-1.5 text-[11px] text-[#f2eae4]">
+                    <div className="rounded border border-danger-line bg-danger-wash px-2.5 py-1.5 text-[11px] text-ink">
                       {modal.error}
                     </div>
                   )}
@@ -5193,7 +5193,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                       type="button"
                       onClick={resetDraft}
                       disabled={modal.busy || !validation.changed}
-                      className="border border-[#362b24] bg-[#161210] px-2.5 py-1 text-[#b0a195] hover:text-[#f2eae4] disabled:opacity-40"
+                      className="rounded border border-line bg-panel px-2.5 py-1 text-ink-2 hover:text-ink disabled:opacity-40"
                     >
                       Reset
                     </button>
@@ -5202,7 +5202,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                         type="button"
                         onClick={() => setModal({ kind: "none" })}
                         disabled={modal.busy}
-                        className="border border-[#362b24] bg-[#161210] px-3 py-1 text-[#b0a195] hover:text-[#f2eae4] disabled:opacity-40"
+                        className="rounded border border-line bg-panel px-3 py-1 text-ink-2 hover:text-ink disabled:opacity-40"
                       >
                         Cancel
                       </button>
@@ -5211,7 +5211,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                         data-testid="rename-chains-apply"
                         disabled={!validation.ok || !validation.changed || modal.busy}
                         onClick={() => void handleRenameChains(modal.sid, validation.mapping)}
-                        className="bg-[#8c5a32] px-3 py-1 font-semibold text-[#f2eae4] hover:bg-[#9e6639] disabled:opacity-40"
+                        className="bg-copper-lo px-3 py-1 font-medium text-ink hover:bg-copper-md disabled:opacity-40"
                       >
                         {modal.busy ? "Applying…" : "Apply"}
                       </button>

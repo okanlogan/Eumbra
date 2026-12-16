@@ -10,9 +10,9 @@ const PANEL = 190; // px, square panel
 const PAD = 8;
 
 const BADGE: Record<SubunitTopology["status"], string> = {
-  topology_match: "border-emerald-500/50 bg-emerald-500/15 text-emerald-300",
-  chain_ids_swapped: "border-amber-500/50 bg-amber-500/15 text-amber-300",
-  quaternary_mismatch: "border-rose-500/50 bg-rose-500/15 text-rose-300",
+  topology_match: "border-ok/30 bg-ok/10 text-ok",
+  chain_ids_swapped: "border-warn/30 bg-warn/10 text-warn",
+  quaternary_mismatch: "border-danger/30 bg-danger/10 text-danger",
 };
 
 /**
@@ -83,7 +83,7 @@ export default function SubunitTopologyDiagram({
 
   const panel = (title: string, rows: Array<{ chain: string; x: number; y: number; mapped_to?: string | null; offset?: number | null }>, isModel: boolean) => (
     <div className="flex flex-col items-center">
-      <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-[#b0a195]">{title}</div>
+      <div className="mb-1 text-[10px] font-medium text-ink-2">{title}</div>
       <svg
         width={PANEL}
         height={PANEL}
@@ -91,7 +91,7 @@ export default function SubunitTopologyDiagram({
         role="img"
         aria-label={`${title} chain topology`}
         data-testid={`topology-${isModel ? "model" : "native"}`}
-        className="rounded border border-[#362b24] bg-[#0e0b0a]"
+        className="rounded border border-line bg-canvas"
       >
         {rows.map((r) => {
           const colorKey = isModel ? r.mapped_to || r.chain : r.chain;
@@ -127,32 +127,32 @@ export default function SubunitTopologyDiagram({
   );
 
   return (
-    <div className="w-fit max-w-[440px] rounded border border-[#362b24] bg-[#120e0c] p-2.5" data-testid="subunit-topology">
+    <div className="w-fit max-w-[440px] rounded border border-line bg-well p-2.5" data-testid="subunit-topology">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <span className="text-[11px] font-semibold uppercase tracking-wide text-[#b0a195]">Spatial Chain Topology</span>
+        <span className="text-[11px] font-medium text-ink-2">Spatial chain topology</span>
         <div className="flex items-center gap-1">
           <button
             type="button"
             title="Export Spatial Chain Topology as publication SVG"
             onClick={() => void handleExportTopology("svg")}
-            className="inline-flex items-center gap-0.5 rounded border border-[#362b24] bg-[#201a16] px-1.5 py-0.5 text-[9px] font-semibold text-[#b0a195] hover:border-[#c68b59] hover:text-[#f2eae4]"
+            className="inline-flex items-center gap-0.5 rounded border border-line bg-raised px-1.5 py-0.5 text-[10px] font-medium text-ink-2 hover:border-copper hover:text-ink"
           >
-            <Download className="h-2.5 w-2.5" /> SVG
+            <Download className="h-3 w-3" /> SVG
           </button>
           <button
             type="button"
             title="Export Spatial Chain Topology as high-res PNG (3×)"
             onClick={() => void handleExportTopology("png")}
-            className="inline-flex items-center gap-0.5 rounded border border-[#362b24] bg-[#201a16] px-1.5 py-0.5 text-[9px] font-semibold text-[#b0a195] hover:border-[#c68b59] hover:text-[#f2eae4]"
+            className="inline-flex items-center gap-0.5 rounded border border-line bg-raised px-1.5 py-0.5 text-[10px] font-medium text-ink-2 hover:border-copper hover:text-ink"
           >
-            <FileImage className="h-2.5 w-2.5" /> PNG
+            <FileImage className="h-3 w-3" /> PNG
           </button>
         </div>
       </div>
       <div className="mb-2">
         <span
           data-testid="topology-badge"
-          className={`inline-block rounded border px-2 py-0.5 text-[10px] font-semibold ${BADGE[topology.status]}`}
+          className={`inline-block rounded border px-2 py-0.5 text-[10px] font-medium ${BADGE[topology.status]}`}
           title={`Chains count as the same slot when their centroids are within ${topology.threshold.toFixed(1)} Å after complex superposition${
             topology.max_offset != null ? ` (largest offset ${topology.max_offset.toFixed(1)} Å)` : ""
           }${
@@ -166,13 +166,13 @@ export default function SubunitTopologyDiagram({
         </span>
       </div>
       {exportStatus && (
-        <div className="mb-1.5 text-[10px] text-emerald-300">{exportStatus}</div>
+        <div className="mb-1.5 text-[10px] text-ok">{exportStatus}</div>
       )}
       <div className="flex flex-wrap items-start justify-center gap-3">
         {panel("Native", topology.native_topology, false)}
         {panel("Model (superposed)", topology.model_topology, true)}
       </div>
-      <div className="mt-1.5 text-center text-[10px] text-[#7c6d62]">
+      <div className="mt-1.5 text-center text-[10px] text-ink-3">
         Chain centroids projected on the native&apos;s principal plane. Model subunits take the colour of the native chain they map to; an amber ring marks a swapped ID.
       </div>
     </div>

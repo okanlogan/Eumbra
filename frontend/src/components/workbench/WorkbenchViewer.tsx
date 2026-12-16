@@ -352,7 +352,7 @@ function contactColor({ kind, pair }: InteractionLine): string {
 
 const BG_MENU_CHOICES: Array<{ label: string; hex: string; swatchClass: string }> = [
   { label: "Black", hex: "#000000", swatchClass: "bg-black" },
-  { label: "Espresso", hex: "#0e0b0a", swatchClass: "bg-[#0e0b0a]" },
+  { label: "Espresso", hex: "#0e0b0a", swatchClass: "bg-canvas" },
   { label: "White", hex: "#ffffff", swatchClass: "bg-white" },
 ];
 
@@ -1892,9 +1892,9 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         {loadingMessage && (
           <div
             data-testid="viewer-loading-indicator"
-            className="pointer-events-none absolute top-3 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-full border border-[#c68b59]/60 bg-[#161210]/95 px-3.5 py-1.5 text-[11px] font-medium text-[#f2eae4] shadow-xl backdrop-blur-sm"
+            className="pointer-events-none absolute top-3 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-md border border-line bg-panel/95 px-3.5 py-1.5 text-[11px] font-medium text-ink shadow-lg shadow-black/40"
           >
-            <span className="h-3 w-3 animate-spin rounded-full border-2 border-[#c68b59] border-t-transparent" />
+            <span className="h-3 w-3 animate-spin rounded-full border-2 border-copper border-t-transparent" />
             <span>{loadingMessage}</span>
           </div>
         )}
@@ -1902,7 +1902,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
           <div
             data-testid="axis-gizmo"
             title="3D Orientation Axes (x=Red, y=Green, z=Blue)"
-            className="pointer-events-none absolute bottom-2.5 left-2.5 z-10 select-none rounded-md border border-[#4a3b31]/70 bg-[#120e0c]/55 p-0.5 shadow-md backdrop-blur-[1px]"
+            className="pointer-events-none absolute bottom-2.5 left-2.5 z-10 select-none rounded-md border border-line-strong/70 bg-well/55 p-0.5"
           >
             <canvas
               ref={axisCanvasRef}
@@ -1914,11 +1914,11 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         )}
         {objects.length === 0 && (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-            <div className="border border-[#362b24] bg-[#161210]/90 px-5 py-4 text-center text-xs text-[#b0a195]">
-              <div className="font-semibold text-[#f2eae4]">Eumbra — Fovea 3D Workbench</div>
-              <div className="mt-1 text-[#b0a195]">
+            <div className="rounded border border-line bg-panel/90 px-5 py-4 text-center text-xs text-ink-2">
+              <div className="font-medium text-ink">Eumbra — Fovea 3D Workbench</div>
+              <div className="mt-1 text-ink-2">
                 Drop a structure (.pdb, .cif, .gz, .sdf, .mol2, .gro) or `.eumbra` session, click{" "}
-                <span className="text-[#d9a06c]">Open File</span>, or fetch by PDB / UniProt ID.
+                <span className="text-copper-hi">Open File</span>, or fetch by PDB / UniProt ID.
               </div>
               {lastRecentSession && onResumeLastSession && (
                 <div className="pointer-events-auto mt-3 flex justify-center">
@@ -1927,7 +1927,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
                     data-testid="resume-last-session-btn"
                     onClick={onResumeLastSession}
                     title={lastRecentSession.path}
-                    className="border border-[#c68b59]/60 bg-[#2b231e] px-3 py-1.5 text-[11px] font-semibold text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#3a2e26]"
+                    className="border border-copper/60 bg-lift px-3 py-1.5 text-[11px] font-medium text-ink hover:border-copper hover:bg-line"
                   >
                     Resume Last Session ({lastRecentSession.name})
                   </button>
@@ -1952,7 +1952,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
             onMouseUp={(e) => e.stopPropagation()}
             onDragOver={(e) => e.stopPropagation()}
             onDrop={(e) => e.stopPropagation()}
-            className="fixed z-50 min-w-[208px] select-none border border-[#4a3b31] bg-[#201a16] py-1 text-[11px] text-[#f2eae4] shadow-2xl"
+            className="fixed z-50 min-w-[208px] select-none border border-line-strong bg-raised py-1 text-[11px] text-ink rounded-lg shadow-lg shadow-black/40"
           >
             <button
               type="button"
@@ -1960,7 +1960,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
                 performOrient();
                 setCtxMenu(null);
               }}
-              className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-[#2b231e]"
+              className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-lift"
             >
               <span>Orient (Visible)</span>
             </button>
@@ -1970,7 +1970,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
                 performZoom();
                 setCtxMenu(null);
               }}
-              className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-[#2b231e]"
+              className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-lift"
             >
               <span>Zoom (Visible)</span>
             </button>
@@ -1980,12 +1980,12 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
                 performResetView();
                 setCtxMenu(null);
               }}
-              className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-[#2b231e]"
+              className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-lift"
             >
               <span>Reset View</span>
             </button>
 
-            <div className="my-1 border-t border-[#362b24]" />
+            <div className="my-1 border-t border-line" />
 
             <button
               type="button"
@@ -1993,7 +1993,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
                 onShowAllObjects?.();
                 setCtxMenu(null);
               }}
-              className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-[#2b231e]"
+              className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-lift"
             >
               <span>Show All</span>
             </button>
@@ -2003,13 +2003,13 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
                 onHideAllObjects?.();
                 setCtxMenu(null);
               }}
-              className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-[#2b231e]"
+              className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-lift"
             >
               <span>Hide All</span>
             </button>
 
             <div className="px-3 py-1.5">
-              <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-[#7c6d62]">
+              <div className="mb-1 text-[10px] font-medium text-ink-3">
                 Background
               </div>
               <div className="flex items-center gap-1">
@@ -2025,12 +2025,12 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
                       }}
                       className={`flex flex-1 items-center justify-center gap-1 border px-1.5 py-0.5 text-[10px] transition ${
                         active
-                          ? "border-[#c68b59] bg-[#2b231e] text-[#f2eae4]"
-                          : "border-[#362b24] bg-[#161210] text-[#b0a195] hover:border-[#4a3b31] hover:text-[#f2eae4]"
+                          ? "border-copper bg-lift text-ink"
+                          : "border-line bg-panel text-ink-2 hover:border-line-strong hover:text-ink"
                       }`}
                     >
                       <span
-                        className={`inline-block h-2 w-2 border border-[#4a3b31] ${bg.swatchClass}`}
+                        className={`inline-block h-2 w-2 border border-line-strong ${bg.swatchClass}`}
                       />
                       <span>{bg.label}</span>
                     </button>
@@ -2039,7 +2039,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
               </div>
             </div>
 
-            <div className="my-1 border-t border-[#362b24]" />
+            <div className="my-1 border-t border-line" />
 
             <button
               type="button"
@@ -2047,12 +2047,12 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
                 setCtxMenu(null);
                 onSaveHighResPng?.();
               }}
-              className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-[#2b231e]"
+              className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-lift"
             >
               <span>Save PNG (High-Res)</span>
             </button>
 
-            <div className="my-1 border-t border-[#362b24]" />
+            <div className="my-1 border-t border-line" />
 
             <button
               type="button"
@@ -2060,7 +2060,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
                 setCtxMenu(null);
                 onDeleteAll?.();
               }}
-              className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[#e06c58] hover:bg-[#2f1814]"
+              className="flex w-full items-center justify-between px-3 py-1.5 text-left text-danger hover:bg-danger-wash"
             >
               <span>Delete All</span>
             </button>
@@ -2070,7 +2070,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
                 setCtxMenu(null);
                 onReinitialize?.();
               }}
-              className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[#e06c58] hover:bg-[#2f1814]"
+              className="flex w-full items-center justify-between px-3 py-1.5 text-left text-danger hover:bg-danger-wash"
             >
               <span>Reinitialize</span>
             </button>

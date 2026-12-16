@@ -121,15 +121,15 @@ export default function CaDeviationPanel({
   return (
     <div
       data-testid="ca-deviation-panel"
-      className="flex h-56 shrink-0 flex-col border-t border-[#362b24] bg-[#161210]"
+      className="flex h-56 shrink-0 flex-col border-t border-line bg-panel"
     >
-      <div className="flex items-center justify-between border-b border-[#362b24] bg-[#120e0c] px-3 py-1 text-[11px]">
+      <div className="flex items-center justify-between border-b border-line bg-well px-3 py-1 text-[11px]">
         <div className="flex items-center gap-2 min-w-0 truncate">
-          <span className="font-bold uppercase tracking-wider text-[#f2eae4]">
-            Per-Residue Cα Deviation
+          <span className="font-medium text-ink">
+            Per-residue Cα deviation
           </span>
           {data && (
-            <span className="text-[10px] text-[#b0a195]">
+            <span className="text-[10px] text-ink-2">
               {data.native_name} vs {data.model_name} · Mean {data.mean_deviation.toFixed(2)} Å · Max{" "}
               {data.max_deviation.toFixed(2)} Å · Click any point to focus residue
             </span>
@@ -141,16 +141,16 @@ export default function CaDeviationPanel({
               <button
                 type="button"
                 onClick={() => void handleExport("png")}
-                className="inline-flex items-center gap-0.5 border border-[#362b24] bg-[#201a16] px-1.5 py-0.5 text-[10px] text-[#f2eae4] hover:border-[#c68b59]"
+                className="inline-flex items-center gap-0.5 rounded border border-line bg-raised px-1.5 py-0.5 text-[10px] text-ink hover:border-copper"
               >
-                <FileImage className="h-2.5 w-2.5" /> PNG
+                <FileImage className="h-3 w-3" /> PNG
               </button>
               <button
                 type="button"
                 onClick={() => void handleExport("svg")}
-                className="inline-flex items-center gap-0.5 border border-[#362b24] bg-[#201a16] px-1.5 py-0.5 text-[10px] text-[#f2eae4] hover:border-[#c68b59]"
+                className="inline-flex items-center gap-0.5 rounded border border-line bg-raised px-1.5 py-0.5 text-[10px] text-ink hover:border-copper"
               >
-                <Download className="h-2.5 w-2.5" /> SVG
+                <Download className="h-3 w-3" /> SVG
               </button>
             </>
           )}
@@ -158,16 +158,16 @@ export default function CaDeviationPanel({
             type="button"
             disabled={loading}
             onClick={onRefresh}
-            className="inline-flex items-center gap-1 border border-[#362b24] bg-[#201a16] px-2 py-0.5 text-[10px] text-[#f2eae4] hover:border-[#c68b59] disabled:opacity-40"
+            className="inline-flex items-center gap-1 rounded border border-line bg-raised px-2 py-0.5 text-[10px] text-ink hover:border-copper disabled:opacity-40"
           >
-            <RefreshCw className={`h-2.5 w-2.5 ${loading ? "animate-spin" : ""}`} />
+            <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
             Refresh
           </button>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close C-alpha deviation plot"
-            className="p-0.5 text-[#b0a195] hover:text-[#f2eae4]"
+            className="p-0.5 text-ink-2 hover:text-ink"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -175,13 +175,13 @@ export default function CaDeviationPanel({
       </div>
 
       {errorMsg ? (
-        <div className="p-3 text-xs text-[#e06c58]">{errorMsg}</div>
+        <div className="p-3 text-xs text-danger">{errorMsg}</div>
       ) : loading && !data ? (
-        <div className="p-4 text-xs text-[#b0a195]">Computing per-residue Cα distances…</div>
+        <div className="p-4 text-xs text-ink-2">Computing per-residue Cα distances…</div>
       ) : data ? (
         <div ref={plotRef} className="w-full flex-1 min-h-0" />
       ) : (
-        <div className="p-4 text-xs text-[#7c6d62]">Load or superpose 2 structures to plot Cα deviation.</div>
+        <div className="p-4 text-xs text-ink-3">Load or superpose 2 structures to plot Cα deviation.</div>
       )}
     </div>
   );

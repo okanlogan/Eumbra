@@ -1,5 +1,6 @@
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { Readout } from "../components/Readout";
 import {
   AlertTriangle,
   ArrowUpDown,
@@ -140,12 +141,12 @@ function localStats(values: (number | null | undefined)[]): MetricStats | null {
 function StepBadge({ n, state }: { n: number; state: "todo" | "active" | "done" }) {
   const cls =
     state === "done"
-      ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
+      ? "bg-ok/10 text-ok border-ok/30"
       : state === "active"
-        ? "bg-[#c68b59]/25 text-[#f2eae4] border-[#c68b59]"
-        : "bg-[#201a16] text-[#7c6d62] border-[#362b24]";
+        ? "bg-copper/25 text-ink border-copper"
+        : "bg-raised text-ink-3 border-line";
   return (
-    <span className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full border text-[11px] font-bold ${cls}`}>
+    <span className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full border text-[11px] font-medium ${cls}`}>
       {state === "done" ? <CheckCircle2 className="h-3.5 w-3.5" /> : n}
     </span>
   );
@@ -167,13 +168,13 @@ function KpiCard({
   hint?: string;
 }) {
   return (
-    <div className="rounded-xl border border-[#362b24] bg-[#161210] p-3.5" title={hint}>
-      <div className="text-[11px] font-medium uppercase tracking-wider text-[#8a7b70]">{label}</div>
-      <div className={`mt-1 text-xl font-bold tabular-nums ${tone}`}>
-        {stats ? fmt(stats.mean, digits, unit) : "—"}
-        <span className="ml-1 text-[10px] font-normal text-[#7c6d62]">mean</span>
+    <div className="rounded-lg border border-line bg-panel p-4" title={hint}>
+      <div className="text-[11px] font-medium text-ink-3">{label}</div>
+      <div className={`mt-1 text-xl font-medium tabular-nums ${tone}`}>
+        <Readout value={stats ? fmt(stats.mean, digits, unit) : "—"} />
+        <span className="ml-1 text-[10px] font-normal text-ink-3">mean</span>
       </div>
-      <div className="mt-0.5 text-[11px] tabular-nums text-[#b0a195]">
+      <div className="mt-0.5 text-[11px] tabular-nums text-ink-2">
         {stats ? (
           <>
             median {fmt(stats.median, digits)} · σ {fmt(stats.std, digits)} · n={stats.n}
@@ -203,16 +204,16 @@ const BatchResultRow = memo(function BatchResultRow({
   const diverged = Boolean(row.mappings_diverge && rmsdMap && tmMap && rmsdMap !== tmMap);
   const tmBadge =
     row.complex_tm === null
-      ? "text-[#b0a195]"
+      ? "text-ink-2"
       : row.complex_tm >= 0.8
-        ? "text-emerald-400 font-semibold"
+        ? "text-ok font-medium"
         : row.complex_tm >= 0.5
-          ? "text-amber-300 font-semibold"
-          : "text-[#e06c58] font-semibold";
+          ? "text-warn font-medium"
+          : "text-danger font-medium";
   return (
     <>
-      <tr className="group border-b border-[#29201b] hover:bg-[#2b231e]/70">
-        <td className="sticky left-0 z-10 w-8 min-w-[32px] bg-[#161210] px-2 py-2 group-hover:bg-[#2b231e]">
+      <tr className="group border-b border-line-soft hover:bg-lift/70">
+        <td className="sticky left-0 z-10 w-8 min-w-[32px] bg-panel px-2 py-2 group-hover:bg-lift">
           {showPerChain && row.chains.length > 0 && (
             <button
               type="button"
@@ -222,7 +223,7 @@ const BatchResultRow = memo(function BatchResultRow({
                   [row.pair_id]: !prev[row.pair_id],
                 }))
               }
-              className="text-[#b0a195] hover:text-[#f2eae4]"
+              className="text-ink-2 hover:text-ink"
             >
               {isOpen ? (
                 <ChevronDown className="h-4 w-4" />
@@ -232,7 +233,7 @@ const BatchResultRow = memo(function BatchResultRow({
             </button>
           )}
         </td>
-        <td className="sticky left-8 z-10 min-w-[88px] whitespace-nowrap border-r border-[#362b24]/70 bg-[#161210] px-2 py-2 font-mono font-semibold text-[#f2eae4] group-hover:bg-[#2b231e]">
+        <td className="sticky left-8 z-10 min-w-[88px] whitespace-nowrap border-r border-line/70 bg-panel px-2 py-2 font-mono font-medium text-ink group-hover:bg-lift">
           <button
             type="button"
             onClick={() =>
@@ -240,17 +241,17 @@ const BatchResultRow = memo(function BatchResultRow({
                 `/?job_id=${encodeURIComponent(jobId)}&pair_id=${encodeURIComponent(row.pair_id)}&pdb_id=${encodeURIComponent(row.pdb_id)}`
               )
             }
-            className="hover:text-[#d9a06c] hover:underline"
+            className="hover:text-copper-hi hover:underline"
           >
             {row.pdb_id}
           </button>
         </td>
-        <td className="px-2 py-2 whitespace-nowrap tabular-nums text-[#b0a195]">
+        <td className="px-2 py-2 whitespace-nowrap tabular-nums text-ink-2">
           {row.chain_count}
         </td>
-        <td className="px-2 py-2 tabular-nums text-[#f2eae4]">
+        <td className="px-2 py-2 tabular-nums text-ink">
           {row.status === "error" ? (
-            <span className="text-[#e06c58]">Error</span>
+            <span className="text-danger">Error</span>
           ) : (
             <>
               <div className="whitespace-nowrap font-medium">
@@ -258,7 +259,7 @@ const BatchResultRow = memo(function BatchResultRow({
               </div>
               {showPerChain && row.per_chain_tm_list && (
                 <div
-                  className="max-w-[150px] truncate text-[10px] text-[#7c6d62]"
+                  className="max-w-[150px] truncate text-[10px] text-ink-3"
                   title={row.per_chain_tm_list}
                 >
                   {row.per_chain_tm_list}
@@ -271,18 +272,18 @@ const BatchResultRow = memo(function BatchResultRow({
           {row.complex_tm?.toFixed(3) ?? "—"}
         </td>
         <td
-          className="px-2 py-2 whitespace-nowrap tabular-nums font-semibold text-teal-300"
+          className="px-2 py-2 whitespace-nowrap tabular-nums font-medium text-teal-300"
           title={row.per_chain_lddt_list ? `Per-chain lDDT: ${row.per_chain_lddt_list}` : "Cα-lDDT"}
         >
           {row.complex_lddt != null ? row.complex_lddt.toFixed(3) : "—"}
         </td>
-        <td className="px-2 py-2 tabular-nums text-[#f2eae4]">
+        <td className="px-2 py-2 tabular-nums text-ink">
           <div className="whitespace-nowrap font-medium">
             {row.per_chain_rmsd_mean != null ? `${row.per_chain_rmsd_mean.toFixed(2)} Å` : "—"}
           </div>
           {showPerChain && row.per_chain_rmsd_list && (
             <div
-              className="max-w-[150px] truncate text-[10px] text-[#7c6d62]"
+              className="max-w-[150px] truncate text-[10px] text-ink-3"
               title={row.per_chain_rmsd_list}
             >
               {row.per_chain_rmsd_list}
@@ -292,13 +293,13 @@ const BatchResultRow = memo(function BatchResultRow({
         <td className="px-2 py-2 whitespace-nowrap tabular-nums text-sky-300 font-medium">
           {row.complex_rmsd !== null ? `${row.complex_rmsd.toFixed(2)} Å` : "—"}
         </td>
-        <td className="px-2 py-2 whitespace-nowrap tabular-nums text-[#b0a195]">
+        <td className="px-2 py-2 whitespace-nowrap tabular-nums text-ink-2">
           {row.native_complex_sasa !== null
             ? `${Math.round(row.native_complex_sasa)} / ${Math.round(row.model_complex_sasa ?? 0)}`
             : "—"}
         </td>
         <td
-          className="px-2 py-2 whitespace-nowrap tabular-nums text-[#b0a195]"
+          className="px-2 py-2 whitespace-nowrap tabular-nums text-ink-2"
           title="Interface buried surface area ΔSASA = (Σ SASA_chain − SASA_complex) / 2 for Native / Model"
         >
           {row.native_interface_sasa !== null
@@ -306,21 +307,21 @@ const BatchResultRow = memo(function BatchResultRow({
             : "—"}
         </td>
         <td
-          className="max-w-[180px] truncate px-2 py-2 font-mono text-[11px] text-[#b0a195]"
+          className="max-w-[180px] truncate px-2 py-2 font-mono text-[11px] text-ink-2"
           title={row.status === "error" ? row.error || "" : diverged ? `TM: ${tmMap} | RMSD: ${rmsdMap}` : tmMap}
         >
           {row.status === "error" ? (
-            <span className="text-[#e06c58]">{row.error}</span>
+            <span className="text-danger">{row.error}</span>
           ) : diverged ? (
             <div
               className="space-y-0.5 leading-tight"
               title="Quaternary mismatch: USalign's TM-maximizing chain permutation differs from the RMSD-minimizing permutation."
             >
               <div className="truncate">
-                <span className="text-emerald-400 font-semibold">TM:</span> {tmMap}
+                <span className="text-emerald-400 font-medium">TM:</span> {tmMap}
               </div>
               <div className="truncate">
-                <span className="text-sky-300 font-semibold">RMSD:</span> {rmsdMap}
+                <span className="text-sky-300 font-medium">RMSD:</span> {rmsdMap}
               </div>
             </div>
           ) : (
@@ -336,7 +337,7 @@ const BatchResultRow = memo(function BatchResultRow({
                   `/?job_id=${encodeURIComponent(jobId)}&pair_id=${encodeURIComponent(row.pair_id)}&pdb_id=${encodeURIComponent(row.pdb_id)}`
                 )
               }
-              className="inline-flex items-center gap-1 rounded bg-[#201a16] px-2 py-1 text-[11px] font-medium text-[#d9a06c] hover:bg-[#8c5a32] hover:text-[#f2eae4]"
+              className="inline-flex items-center gap-1 rounded bg-raised px-2 py-1 text-[11px] font-medium text-copper-hi hover:bg-copper-lo hover:text-ink"
             >
               <Box className="h-3 w-3" />
               View
@@ -345,7 +346,7 @@ const BatchResultRow = memo(function BatchResultRow({
         </td>
       </tr>
       {isOpen && showPerChain && (
-        <tr className="bg-[#0e0b0a]">
+        <tr className="bg-canvas">
           <td colSpan={12} className="px-4 py-3">
             <ExpandedPairDetail
               row={row}
@@ -764,8 +765,8 @@ export default function BatchAnalysisPage() {
   // Elapsed/ETA updates do not need to walk the table or create row elements.
   const tableRows = useMemo(() => groupedResults.map((group) => (
     <Fragment key={group.category}>
-      <tr className="border-y border-[#362b24] bg-[#201a16]">
-        <td colSpan={12} className="px-3 py-2 text-xs font-bold uppercase tracking-wider text-[#d9a06c]">
+      <tr className="border-y border-line bg-raised">
+        <td colSpan={12} className="px-3 py-2 text-xs font-medium text-copper-hi">
           {group.category} ({group.items.length})
         </td>
       </tr>
@@ -782,16 +783,16 @@ export default function BatchAnalysisPage() {
         />
       ))}
       {/* Category Averages Row */}
-      <tr className="border-b border-[#362b24] bg-[#120e0c] text-[11px] font-semibold text-[#b0a195]">
-        <td className="sticky left-0 z-10 w-8 min-w-[32px] bg-[#120e0c] px-2 py-2" />
-        <td className="sticky left-8 z-10 whitespace-nowrap border-r border-[#362b24]/70 bg-[#120e0c] px-2 py-2 text-[#7c6d62]">
+      <tr className="border-b border-line bg-well text-[11px] font-medium text-ink-2">
+        <td className="sticky left-0 z-10 w-8 min-w-[32px] bg-well px-2 py-2" />
+        <td className="sticky left-8 z-10 whitespace-nowrap border-r border-line/70 bg-well px-2 py-2 text-ink-3">
           Category Average
         </td>
         <td className="px-2 py-2" />
         <td className="px-2 py-2 whitespace-nowrap tabular-nums">
           {group.avgPerChainTm !== null ? group.avgPerChainTm.toFixed(3) : "—"}
         </td>
-        <td className="px-2 py-2 whitespace-nowrap tabular-nums text-[#d9a06c]">
+        <td className="px-2 py-2 whitespace-nowrap tabular-nums text-copper-hi">
           {group.avgComplexTm !== null ? group.avgComplexTm.toFixed(3) : "—"}
         </td>
         <td className="px-2 py-2 whitespace-nowrap tabular-nums text-teal-300">
@@ -851,9 +852,9 @@ export default function BatchAnalysisPage() {
   const step1State: "active" | "done" = preview?.pairs.length || job ? "done" : "active";
   const step2State: "todo" | "active" | "done" = job ? "done" : preview?.pairs.length ? "active" : "todo";
   const step3State: "todo" | "active" | "done" = job ? (running ? "active" : "done") : "todo";
-  const card = "rounded-xl border border-[#362b24] bg-[#161210]";
+  const card = "rounded-lg border border-line bg-panel";
   const btn =
-    "flex items-center gap-1.5 rounded-lg border border-[#362b24] bg-[#201a16] px-3 py-2 text-xs font-medium text-[#f2eae4] hover:border-[#c68b59] hover:bg-[#2b231e] disabled:opacity-50";
+    "flex items-center gap-1.5 rounded-lg border border-line bg-raised px-3 py-2 text-xs font-medium text-ink hover:border-copper hover:bg-lift disabled:opacity-50";
   const previewCategories = useMemo(() => {
     const m = new Map<string, number>();
     for (const p of preview?.pairs || []) m.set(p.category, (m.get(p.category) || 0) + 1);
@@ -869,8 +870,8 @@ export default function BatchAnalysisPage() {
     <div className="mx-auto max-w-[1440px] space-y-5 p-6">
       <header className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-bold tracking-tight text-[#f2eae4]">Structural Benchmark &amp; Batch Analysis</h1>
-          <p className="text-xs text-[#b0a195]">
+          <h1 className="text-xl font-medium tracking-tight text-ink">Structural Benchmark &amp; Batch Analysis</h1>
+          <p className="text-xs text-ink-2">
             Native vs Model pairing · USalign TM-score · float64 Kabsch RMSD · Cα-lDDT · Shrake-Rupley interface ΔSASA
           </p>
         </div>
@@ -886,28 +887,28 @@ export default function BatchAnalysisPage() {
                 type="button"
                 data-testid="batch-export-btn"
                 onClick={() => setExportMenuOpen((v) => !v)}
-                className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
+                className="flex items-center gap-1.5 rounded-md border border-line bg-raised px-3.5 py-2 text-xs font-medium text-ink transition-colors hover:bg-lift"
               >
                 <Download className="h-3.5 w-3.5" />
                 Export
                 <ChevronDown className="h-3.5 w-3.5" />
               </button>
               {exportMenuOpen && (
-                <div className="absolute right-0 z-30 mt-1.5 w-60 rounded-lg border border-[#362b24] bg-[#1b1512] py-1 text-xs shadow-2xl">
-                  <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#7c6d62]">Data</div>
+                <div className="absolute right-0 z-30 mt-1.5 w-60 rounded-lg border border-line bg-panel py-1 text-xs shadow-lg shadow-black/40">
+                  <div className="px-3 py-1 text-[10px] font-medium text-ink-3">Data</div>
                   {(
                     [
                       ["Excel Workbook", ".xlsx", () => void handleExport("xlsx")],
                       ["CSV Table", ".csv", () => void handleExport("csv")],
                     ] as Array<[string, string, () => void]>
                   ).map(([label, tag, fn]) => (
-                    <button key={label} type="button" onClick={fn} className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[#f2eae4] hover:bg-[#2b231e]">
+                    <button key={label} type="button" onClick={fn} className="flex w-full items-center justify-between px-3 py-1.5 text-left text-ink hover:bg-lift">
                       <span>{label}</span>
-                      <span className="font-mono text-[10px] text-emerald-400">{tag}</span>
+                      <span className="font-mono text-[10px] text-ink-3">{tag}</span>
                     </button>
                   ))}
-                  <div className="my-1 border-t border-[#362b24]" />
-                  <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#7c6d62]">Publication tables</div>
+                  <div className="my-1 border-t border-line" />
+                  <div className="px-3 py-1 text-[10px] font-medium text-ink-3">Publication tables</div>
                   {(
                     [
                       ["Copy Markdown Table", "clipboard", () => void handleExportText("markdown", "copy")],
@@ -916,17 +917,17 @@ export default function BatchAnalysisPage() {
                       ["Save LaTeX File", ".tex", () => void handleExportText("latex", "save")],
                     ] as Array<[string, string, () => void]>
                   ).map(([label, tag, fn]) => (
-                    <button key={label} type="button" onClick={fn} className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[#f2eae4] hover:bg-[#2b231e]">
+                    <button key={label} type="button" onClick={fn} className="flex w-full items-center justify-between px-3 py-1.5 text-left text-ink hover:bg-lift">
                       <span>{label}</span>
-                      <span className="font-mono text-[10px] text-[#b0a195]">{tag}</span>
+                      <span className="font-mono text-[10px] text-ink-2">{tag}</span>
                     </button>
                   ))}
-                  <div className="my-1 border-t border-[#362b24]" />
-                  <button type="button" onClick={scrollToCharts} className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[#f2eae4] hover:bg-[#2b231e]">
+                  <div className="my-1 border-t border-line" />
+                  <button type="button" onClick={scrollToCharts} className="flex w-full items-center justify-between px-3 py-1.5 text-left text-ink hover:bg-lift">
                     <span className="flex items-center gap-1.5">
-                      <ImageDown className="h-3.5 w-3.5 text-[#d9a06c]" /> Plots
+                      <ImageDown className="h-3.5 w-3.5 text-copper-hi" /> Plots
                     </span>
-                    <span className="font-mono text-[10px] text-[#b0a195]">SVG / PNG / PDF</span>
+                    <span className="font-mono text-[10px] text-ink-2">SVG / PNG / PDF</span>
                   </button>
                 </div>
               )}
@@ -946,8 +947,8 @@ export default function BatchAnalysisPage() {
         ).map(([n, label, state], i) => (
           <li key={n} className="flex items-center gap-2">
             <StepBadge n={n} state={state} />
-            <span className={state === "todo" ? "text-[#7c6d62]" : "text-[#f2eae4]"}>{label}</span>
-            {i < 2 && <span className="mx-1 h-px w-8 bg-[#362b24]" />}
+            <span className={state === "todo" ? "text-ink-3" : "text-ink"}>{label}</span>
+            {i < 2 && <span className="mx-1 h-px w-8 bg-line" />}
           </li>
         ))}
       </ol>
@@ -961,41 +962,41 @@ export default function BatchAnalysisPage() {
           }}
           onDragLeave={() => setDragOver(false)}
           onDrop={handleDrop}
-          className={`rounded-xl border-2 border-dashed p-5 transition ${
-            dragOver ? "border-[#c68b59] bg-[#c68b59]/[0.14]" : "border-[#362b24] bg-[#161210]"
+          className={`rounded-lg border-2 border-dashed p-5 transition ${
+            dragOver ? "border-copper bg-copper/[0.14]" : "border-line bg-panel"
           }`}
           data-testid="benchmark-step-dataset"
         >
           <div className="flex flex-col items-center justify-between gap-4 md:flex-row">
             <div className="flex items-center gap-3.5">
-              <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-[#c68b59]/[0.18] text-[#c68b59]">
+              <div className="flex h-11 w-11 items-center justify-center rounded-lg bg-copper/[0.18] text-copper">
                 {previewing ? <Loader2 className="h-5 w-5 animate-spin" /> : <Upload className="h-5 w-5" />}
               </div>
               <div>
-                <div className="text-sm font-semibold text-[#f2eae4]">
+                <div className="text-sm font-medium text-ink">
                   {previewing ? "Reading dataset and matching pairs…" : "1 · Drop an archive, folder or Native/Model pair"}
                 </div>
-                <div className="text-xs text-[#b0a195]">
+                <div className="text-xs text-ink-2">
                   {SUPPORTED_BATCH_FORMATS_TEXT} • {SUPPORTED_ARCHIVES_TEXT} (nested archives OK) • fold_/AF models matched by PDB ID
                 </div>
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <button type="button" disabled={previewing} onClick={handleChooseArchive} className={btn}>
-                <FileArchive className="h-3.5 w-3.5 text-amber-400" /> Archive
+                <FileArchive className="h-3.5 w-3.5 text-ink-3" /> Archive
               </button>
               <button type="button" disabled={previewing} onClick={handleChooseFolder} className={btn}>
-                <FolderOpen className="h-3.5 w-3.5 text-[#d9a06c]" /> Folder
+                <FolderOpen className="h-3.5 w-3.5 text-copper-hi" /> Folder
               </button>
               <button type="button" disabled={previewing} onClick={handleChooseTwoFiles} className={btn}>
-                <Files className="h-3.5 w-3.5 text-emerald-400" /> Files
+                <Files className="h-3.5 w-3.5 text-ink-3" /> Files
               </button>
               {sampleAvailable && (
                 <button
                   type="button"
                   disabled={previewing}
                   onClick={() => void loadPreview({ source_type: "sample" })}
-                  className="flex items-center gap-1.5 rounded-lg bg-[#8c5a32] px-3.5 py-2 text-xs font-semibold text-[#f2eae4] hover:bg-[#9e6639] disabled:opacity-50"
+                  className="flex items-center gap-1.5 rounded-lg bg-copper-lo px-3.5 py-2 text-xs font-medium text-ink hover:bg-copper-md disabled:opacity-50"
                 >
                   <Sparkles className="h-3.5 w-3.5" /> Sample (Part III.zip)
                 </button>
@@ -1006,24 +1007,24 @@ export default function BatchAnalysisPage() {
           {preview && (
             <div className="mt-4 space-y-3" data-testid="benchmark-preview">
               <div className="flex flex-wrap items-center gap-2 text-xs">
-                <span className="font-semibold text-[#f2eae4]">{preview.source_label}</span>
-                <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-emerald-300">{preview.pairs.length} matched pairs</span>
+                <span className="font-medium text-ink">{preview.source_label}</span>
+                <span className="rounded-full bg-ok/10 px-2 py-0.5 text-ok">{preview.pairs.length} matched pairs</span>
                 {preview.unpaired.length > 0 && (
-                  <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-amber-300">{preview.unpaired.length} unpaired</span>
+                  <span className="rounded-full bg-warn/10 px-2 py-0.5 text-warn">{preview.unpaired.length} unpaired</span>
                 )}
                 {preview.ignored.length > 0 && (
-                  <span className="rounded-full bg-[#362b24] px-2 py-0.5 text-[#b0a195]">{preview.ignored.length} ignored</span>
+                  <span className="rounded-full bg-line px-2 py-0.5 text-ink-2">{preview.ignored.length} ignored</span>
                 )}
                 {previewCategories.map(([cat, n]) => (
-                  <span key={cat} className="rounded border border-[#362b24] px-1.5 py-0.5 text-[11px] text-[#d9a06c]">
+                  <span key={cat} className="rounded border border-line px-1.5 py-0.5 text-[11px] text-copper-hi">
                     {cat} · {n}
                   </span>
                 ))}
               </div>
               {preview.pairs.length > 0 && (
-                <div className="max-h-56 overflow-auto rounded-lg border border-[#362b24] bg-[#0e0b0a]">
+                <div className="max-h-56 overflow-auto rounded-lg border border-line bg-canvas">
                   <table className="w-full text-left text-[11px]">
-                    <thead className="sticky top-0 bg-[#120e0c] text-[#8a7b70]">
+                    <thead className="sticky top-0 bg-well text-ink-3">
                       <tr>
                         <th className="px-3 py-1.5">Category</th>
                         <th className="px-3 py-1.5">PDB ID</th>
@@ -1033,11 +1034,11 @@ export default function BatchAnalysisPage() {
                     </thead>
                     <tbody>
                       {preview.pairs.map((p) => (
-                        <tr key={p.pair_id} className="border-t border-[#29201b]">
-                          <td className="px-3 py-1 text-[#d9a06c]">{p.category}</td>
-                          <td className="px-3 py-1 font-mono font-semibold text-[#f2eae4]">{p.pdb_id}</td>
-                          <td className="px-3 py-1 font-mono text-[#b0a195]" title={p.native_path}>{p.native}</td>
-                          <td className="px-3 py-1 font-mono text-[#b0a195]" title={p.model_path}>{p.model}</td>
+                        <tr key={p.pair_id} className="border-t border-line-soft">
+                          <td className="px-3 py-1 text-copper-hi">{p.category}</td>
+                          <td className="px-3 py-1 font-mono font-medium text-ink">{p.pdb_id}</td>
+                          <td className="px-3 py-1 font-mono text-ink-2" title={p.native_path}>{p.native}</td>
+                          <td className="px-3 py-1 font-mono text-ink-2" title={p.model_path}>{p.model}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -1045,16 +1046,16 @@ export default function BatchAnalysisPage() {
                 </div>
               )}
               {(preview.unpaired.length > 0 || preview.ignored.length > 0) && (
-                <details className="text-[11px] text-[#b0a195]">
-                  <summary className="cursor-pointer text-amber-200">Files that will not be analysed</summary>
+                <details className="text-[11px] text-ink-2">
+                  <summary className="cursor-pointer text-warn">Files that will not be analysed</summary>
                   {preview.unpaired.length > 0 && (
                     <div className="mt-1">
-                      <span className="text-amber-300">Unpaired:</span> {preview.unpaired.join(", ")}
+                      <span className="text-warn">Unpaired:</span> {preview.unpaired.join(", ")}
                     </div>
                   )}
                   {preview.ignored.length > 0 && (
                     <div className="mt-0.5">
-                      <span className="text-[#8a7b70]">Ignored (no coordinates / unsupported):</span> {preview.ignored.join(", ")}
+                      <span className="text-ink-3">Ignored (no coordinates / unsupported):</span> {preview.ignored.join(", ")}
                     </div>
                   )}
                 </details>
@@ -1104,7 +1105,7 @@ export default function BatchAnalysisPage() {
       {/* Step 2: metrics */}
       {!job && preview && preview.pairs.length > 0 && (
         <section className={`${card} space-y-3 p-5 text-xs`} data-testid="benchmark-step-metrics">
-          <div className="text-sm font-semibold text-[#f2eae4]">2 · Metrics &amp; alignment</div>
+          <div className="text-sm font-medium text-ink">2 · Metrics &amp; alignment</div>
           <div className="grid grid-cols-1 gap-2 md:grid-cols-2 lg:grid-cols-4">
             {METRIC_OPTIONS.map((m) => {
               const disabled = m.locked || (m.id === "tm" && usalignFound === false);
@@ -1113,20 +1114,20 @@ export default function BatchAnalysisPage() {
                 <label
                   key={m.id}
                   className={`flex cursor-pointer items-start gap-2 rounded-lg border px-3 py-2.5 ${
-                    checked && !disabled ? "border-[#c68b59]/70 bg-[#8c5a32]/15" : "border-[#362b24] bg-[#201a16]"
+                    checked && !disabled ? "border-copper/70 bg-copper-lo/15" : "border-line bg-raised"
                   } ${disabled ? "cursor-default opacity-70" : ""}`}
                   title={m.hint}
                 >
                   <input
                     type="checkbox"
-                    className="mt-0.5 h-3.5 w-3.5 accent-[#c68b59]"
+                    className="mt-0.5 h-3.5 w-3.5 accent-copper"
                     checked={checked && !(m.id === "tm" && usalignFound === false)}
                     disabled={disabled}
                     onChange={() => toggleMetric(m.id)}
                   />
                   <span>
-                    <span className="block font-semibold text-[#f2eae4]">{m.label}</span>
-                    <span className="block text-[11px] text-[#8a7b70]">
+                    <span className="block font-medium text-ink">{m.label}</span>
+                    <span className="block text-[11px] text-ink-3">
                       {m.id === "tm" && usalignFound === false ? "Bundled USalign binary unavailable" : m.hint}
                     </span>
                   </span>
@@ -1134,8 +1135,8 @@ export default function BatchAnalysisPage() {
               );
             })}
           </div>
-          <label className="flex items-center gap-2 text-[#d8cbc0]">
-            <input type="checkbox" className="h-3.5 w-3.5 accent-[#c68b59]" checked={showPerChain} onChange={(e) => setShowPerChain(e.target.checked)} />
+          <label className="flex items-center gap-2 text-ink">
+            <input type="checkbox" className="h-3.5 w-3.5 accent-copper" checked={showPerChain} onChange={(e) => setShowPerChain(e.target.checked)} />
             Per-chain breakdown (per-chain lists and expandable chain rows)
           </label>
           <button
@@ -1143,79 +1144,79 @@ export default function BatchAnalysisPage() {
             onClick={() => void runBenchmark()}
             disabled={busy}
             data-testid="benchmark-run-btn"
-            className="flex items-center gap-1.5 rounded-lg bg-[#8c5a32] px-4 py-2 font-semibold text-[#f2eae4] hover:bg-[#9e6639] disabled:opacity-50"
+            className="flex items-center gap-1.5 rounded-lg bg-copper-lo px-4 py-2 font-medium text-ink hover:bg-copper-md disabled:opacity-50"
           >
             <Play className="h-3.5 w-3.5" /> Run benchmark on {preview.pairs.length} pair{preview.pairs.length > 1 ? "s" : ""}
           </button>
         </section>
       )}
 
-      {pollNotice && <p role="status" className="text-xs text-amber-200">{pollNotice}</p>}
+      {pollNotice && <p role="status" className="text-xs text-warn">{pollNotice}</p>}
       {errorMsg && (
-        <div className="flex items-center gap-2 rounded-xl border border-[#b84a39]/60 bg-[#3a1814] px-4 py-3 text-xs text-[#f2eae4]">
-          <AlertTriangle className="h-4 w-4 shrink-0 text-[#e06c58]" />
+        <div className="flex items-center gap-2 rounded-lg border border-danger-line/60 bg-danger-wash px-4 py-3 text-xs text-ink">
+          <AlertTriangle className="h-4 w-4 shrink-0 text-danger" />
           <span>{errorMsg}</span>
         </div>
       )}
       {exportNote && (
-        <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-200">{exportNote}</div>
+        <div className="rounded-lg border border-ok/30 bg-ok/10 px-4 py-2.5 text-xs text-ok">{exportNote}</div>
       )}
 
       {/* Step 3: progress + dashboard */}
       {job && running && (
         <section className={`${card} space-y-2 p-4`} data-testid="benchmark-progress">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="flex items-center gap-2 font-medium text-[#f2eae4]">
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#c68b59]" />
+            <span className="flex items-center gap-2 font-medium text-ink">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-copper" />
               Analysing {job.source_label}
               {job.current_item ? ` • last: ${job.current_item}` : ""}
             </span>
-            <span className="flex items-center gap-3 tabular-nums text-[#b0a195]">
+            <span className="flex items-center gap-3 tabular-nums text-ink-2">
               <span>
                 {job.completed} / {job.total} ({progressPct}%)
               </span>
               <span>elapsed {fmtDuration(job.elapsed_sec)}</span>
               <span>ETA {fmtDuration(job.eta_sec)}</span>
-              <button type="button" onClick={() => void handleCancel()} className="flex items-center gap-1 rounded border border-[#b84a39]/60 px-2 py-0.5 text-[#e06c58] hover:bg-[#3a1814]">
+              <button type="button" onClick={() => void handleCancel()} className="flex items-center gap-1 rounded border border-danger-line/60 px-2 py-0.5 text-danger hover:bg-danger-wash">
                 <Square className="h-3 w-3" /> Cancel
               </button>
             </span>
           </div>
-          <div className="h-2 w-full overflow-hidden rounded-full bg-[#201a16]">
-            <div className="h-full bg-gradient-to-r from-[#8c5a32] to-[#d9a06c] transition-all duration-300" style={{ width: `${progressPct}%` }} />
+          <div className="h-2 w-full overflow-hidden rounded-sm bg-raised">
+            <div className="h-full w-full origin-left bg-copper transition-transform duration-300 ease-out" style={{ transform: `scaleX(${progressPct / 100})` }} />
           </div>
         </section>
       )}
 
       {job && (job.status === "cancelled" || job.status === "failed") && (
-        <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
+        <div className="rounded-lg border border-warn/30 bg-warn/10 px-4 py-2.5 text-xs text-warn">
           {job.status === "cancelled"
             ? `Run cancelled after ${job.completed} of ${job.total} pairs; results below cover the analysed pairs.`
             : `Run failed: ${job.error || "unknown error"}`}
         </div>
       )}
       {job && job.unpaired.length > 0 && (
-        <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
-          <span className="font-semibold">{job.unpaired.length} unpaired file(s):</span> {job.unpaired.slice(0, 6).join(", ")}
+        <div className="rounded-lg border border-warn/30 bg-warn/10 px-4 py-2.5 text-xs text-warn">
+          <span className="font-medium">{job.unpaired.length} unpaired file(s):</span> {job.unpaired.slice(0, 6).join(", ")}
           {job.unpaired.length > 6 ? "…" : ""}
         </div>
       )}
 
       {job && summary && job.results.length > 0 && (
         <section className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6" data-testid="benchmark-kpis">
-          <div className={`${card} p-3.5`}>
-            <div className="text-[11px] font-medium uppercase tracking-wider text-[#8a7b70]">Pairs</div>
-            <div className="mt-1 text-xl font-bold tabular-nums text-[#f2eae4]">
+          <div className={`${card} p-4`}>
+            <div className="text-[11px] font-medium text-ink-3">Pairs</div>
+            <div className="mt-1 text-xl font-medium tabular-nums text-ink">
               {summary.succeeded}
-              <span className="ml-1 text-xs font-normal text-[#b0a195]">/ {job.total} ok</span>
+              <span className="ml-1 text-xs font-normal text-ink-2">/ {job.total} ok</span>
             </div>
             <div className="mt-0.5 text-[11px] tabular-nums">
-              <span className={summary.failed ? "text-[#e06c58]" : "text-[#b0a195]"}>{summary.failed} failed</span>
-              <span className="text-[#7c6d62]"> · </span>
-              <span className="text-amber-300">{summary.with_warnings} with notes</span>
+              <span className={summary.failed ? "text-danger" : "text-ink-2"}>{summary.failed} failed</span>
+              <span className="text-ink-3"> · </span>
+              <span className="text-warn">{summary.with_warnings} with notes</span>
             </div>
           </div>
-          <KpiCard label="Complex TM-score" stats={summary.complex_tm} digits={3} tone="text-[#d9a06c]" />
+          <KpiCard label="Complex TM-score" stats={summary.complex_tm} digits={3} tone="text-copper-hi" />
           <KpiCard
             label="Complex RMSD"
             stats={summary.complex_rmsd}
@@ -1233,23 +1234,23 @@ export default function BatchAnalysisPage() {
             tone="text-violet-300"
             hint="Model − Native buried interface area (half-BSA). Negative = model buries less surface than the native."
           />
-          <div className={`${card} p-3.5`}>
-            <div className="text-[11px] font-medium uppercase tracking-wider text-[#8a7b70]">Correct topology</div>
-            <div className="mt-1 text-xl font-bold tabular-nums text-emerald-400">{tmPctGood !== null ? `${tmPctGood.toFixed(1)}%` : "—"}</div>
-            <div className="mt-0.5 text-[11px] text-[#b0a195]">{tmPctGood !== null ? "pairs with complex TM > 0.5" : "needs TM-score"}</div>
+          <div className={`${card} p-4`}>
+            <div className="text-[11px] font-medium text-ink-3">Correct topology</div>
+            <div className="mt-1 text-xl font-medium tabular-nums text-ok">{tmPctGood !== null ? `${tmPctGood.toFixed(1)}%` : "—"}</div>
+            <div className="mt-0.5 text-[11px] text-ink-2">{tmPctGood !== null ? "pairs with complex TM > 0.5" : "needs TM-score"}</div>
           </div>
         </section>
       )}
 
       {job && job.results.length > 0 && (
         <section className="flex flex-wrap items-center gap-2 text-xs" data-testid="benchmark-toolbar">
-          <div className="flex items-center gap-1.5 rounded-lg border border-[#362b24] bg-[#0e0b0a] px-2.5 py-1.5">
-            <Search className="h-3.5 w-3.5 text-[#7c6d62]" />
+          <div className="flex items-center gap-1.5 rounded-lg border border-line bg-canvas px-2.5 py-1.5">
+            <Search className="h-3.5 w-3.5 text-ink-3" />
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Search PDB ID, category, file, chain…"
-              className="w-56 bg-transparent text-[#f2eae4] placeholder:text-[#7c6d62] focus:outline-none"
+              className="w-56 bg-transparent text-ink placeholder:text-ink-3 focus:outline-none"
               aria-label="Search results"
             />
           </div>
@@ -1258,7 +1259,7 @@ export default function BatchAnalysisPage() {
               key={f}
               type="button"
               onClick={() => setStatusFilter(f)}
-              className={`rounded-lg px-2.5 py-1.5 capitalize ${statusFilter === f ? "bg-[#8c5a32] text-[#f2eae4]" : "border border-[#362b24] text-[#b0a195] hover:text-[#f2eae4]"}`}
+              className={`rounded-lg px-2.5 py-1.5 capitalize ${statusFilter === f ? "bg-copper-lo text-ink" : "border border-line text-ink-2 hover:text-ink"}`}
             >
               {f === "ok" ? "Succeeded" : f}
             </button>
@@ -1267,7 +1268,7 @@ export default function BatchAnalysisPage() {
             value={categoryFilter}
             onChange={(e) => setCategoryFilter(e.target.value)}
             aria-label="Filter by category"
-            className="rounded-lg border border-[#362b24] bg-[#0e0b0a] px-2 py-1.5 text-[#f2eae4]"
+            className="rounded-lg border border-line bg-canvas px-2 py-1.5 text-ink"
           >
             <option value="all">All categories</option>
             {categories.map((c) => (
@@ -1276,37 +1277,37 @@ export default function BatchAnalysisPage() {
               </option>
             ))}
           </select>
-          <label className="ml-1 flex items-center gap-1.5 text-[#b0a195]">
-            <input type="checkbox" className="h-3.5 w-3.5 accent-[#c68b59]" checked={showPerChain} onChange={(e) => setShowPerChain(e.target.checked)} />
+          <label className="ml-1 flex items-center gap-1.5 text-ink-2">
+            <input type="checkbox" className="h-3.5 w-3.5 accent-copper" checked={showPerChain} onChange={(e) => setShowPerChain(e.target.checked)} />
             Per-chain
           </label>
-          <span className="ml-auto text-[11px] text-[#8a7b70]">
+          <span className="ml-auto text-[11px] text-ink-3">
             {filteredResults.length} of {job.results.length} pairs
           </span>
         </section>
       )}
 
       {job && job.results.length > 0 && groupedResults.length === 0 && (
-        <div className={`${card} px-4 py-6 text-center text-xs text-[#8a7b70]`}>No pairs match the current search / filters.</div>
+        <div className={`${card} px-4 py-6 text-center text-xs text-ink-3`}>No pairs match the current search / filters.</div>
       )}
 
       {groupedResults.length > 0 && (
-        <section className="relative overflow-hidden rounded-xl border border-[#362b24] bg-[#161210]">
+        <section className="relative overflow-hidden rounded-lg border border-line bg-panel">
           {scrollEdge.left && (
-            <div aria-hidden className="pointer-events-none absolute inset-y-0 left-[120px] z-20 w-5 bg-gradient-to-r from-[#0e0b0a]/75 to-transparent" />
+            <div aria-hidden className="pointer-events-none absolute inset-y-0 left-[120px] z-20 w-5 bg-gradient-to-r from-canvas/75 to-transparent" />
           )}
           {scrollEdge.right && (
             <div
               aria-hidden
               title="Scroll horizontally to see remaining columns"
-              className="pointer-events-none absolute inset-y-0 right-0 z-20 w-7 bg-gradient-to-l from-[#0e0b0a]/95 to-transparent"
+              className="pointer-events-none absolute inset-y-0 right-0 z-20 w-7 bg-gradient-to-l from-canvas/95 to-transparent"
             />
           )}
           <div ref={tableScrollRef} onScroll={updateScrollEdge} className="overflow-x-auto">
             <table className="min-w-max w-full border-collapse text-left text-xs">
               <thead>
-                <tr className="border-b border-[#362b24] bg-[#120e0c] text-[#b0a195]">
-                  <th className="sticky left-0 z-10 w-8 min-w-[32px] bg-[#120e0c] px-2 py-2.5" />
+                <tr className="border-b border-line bg-well text-ink-2">
+                  <th className="sticky left-0 z-10 w-8 min-w-[32px] bg-well px-2 py-2.5" />
                   {(
                     [
                       ["pdb_id", "PDB ID"],
@@ -1325,18 +1326,18 @@ export default function BatchAnalysisPage() {
                       aria-sort={sortKey === key ? (sortAsc ? "ascending" : "descending") : "none"}
                       className={
                         key === "pdb_id"
-                          ? "sticky left-8 z-10 min-w-[88px] border-r border-[#362b24]/70 bg-[#120e0c] px-2 py-2.5 font-semibold whitespace-nowrap"
-                          : "px-2 py-2.5 font-semibold whitespace-nowrap"
+                          ? "sticky left-8 z-10 min-w-[88px] border-r border-line/70 bg-well px-2 py-2.5 font-medium whitespace-nowrap"
+                          : "px-2 py-2.5 font-medium whitespace-nowrap"
                       }
                     >
-                      <button type="button" onClick={() => toggleSort(key)} className={`inline-flex items-center gap-1 hover:text-[#f2eae4] ${sortKey === key ? "text-[#f2eae4]" : ""}`}>
+                      <button type="button" onClick={() => toggleSort(key)} className={`inline-flex items-center gap-1 hover:text-ink ${sortKey === key ? "text-ink" : ""}`}>
                         {label}
-                        <ArrowUpDown className={`h-3 w-3 ${sortKey === key ? "text-[#d9a06c]" : "text-[#7c6d62]"}`} />
+                        <ArrowUpDown className={`h-3 w-3 ${sortKey === key ? "text-copper-hi" : "text-ink-3"}`} />
                       </button>
                     </th>
                   ))}
-                  <th className="px-2 py-2.5 font-semibold whitespace-nowrap">Chain Mapping</th>
-                  <th className="px-2 py-2.5 text-right font-semibold whitespace-nowrap">3D</th>
+                  <th className="px-2 py-2.5 font-medium whitespace-nowrap">Chain Mapping</th>
+                  <th className="px-2 py-2.5 text-right font-medium whitespace-nowrap">3D</th>
                 </tr>
               </thead>
               <tbody>

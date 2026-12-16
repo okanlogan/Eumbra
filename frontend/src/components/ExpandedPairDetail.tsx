@@ -2,15 +2,16 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { Box, Download } from "lucide-react";
 import type { PairResult } from "../types/api";
 import SubunitTopologyDiagram from "./SubunitTopologyDiagram";
+import { Readout } from "./Readout";
 
 const f3 = (v: number | null | undefined) => (typeof v === "number" && Number.isFinite(v) ? v.toFixed(3) : "—");
 const f2 = (v: number | null | undefined) => (typeof v === "number" && Number.isFinite(v) ? v.toFixed(2) : "—");
 
 function Chip({ label, value, cls, title }: { label: string; value: string; cls: string; title?: string }) {
   return (
-    <span title={title} className="inline-flex items-baseline gap-1 rounded border border-[#362b24] bg-[#201a16] px-2 py-0.5 text-[11px]">
-      <span className="text-[10px] uppercase tracking-wide text-[#7c6d62]">{label}</span>
-      <strong className={`tabular-nums ${cls}`}>{value}</strong>
+    <span title={title} className="inline-flex items-baseline gap-1 rounded border border-line bg-raised px-2 py-0.5 text-[11px]">
+      <span className="text-[10px] text-ink-3">{label}</span>
+      <strong className={`font-medium ${cls}`}><Readout value={value} /></strong>
     </span>
   );
 }
@@ -76,18 +77,18 @@ export default function ExpandedPairDetail({
     ro.observe(scroller);
     return () => ro.disconnect();
   }, []);
-  const th = "whitespace-nowrap px-2 py-1 text-left text-[10px] font-semibold uppercase tracking-wide";
+  const th = "whitespace-nowrap px-2 py-1 text-left text-[10px] font-medium";
 
   return (
     <div
       ref={rootRef}
       style={fitWidth ? { width: fitWidth } : undefined}
-      className="sticky left-4 rounded-lg border border-[#362b24] bg-[#161210] p-3"
+      className="sticky left-4 rounded-lg border border-line bg-panel p-3"
       data-testid={`pair-detail-${row.pair_id}`}
     >
       <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="mr-1 font-mono text-[12px] font-bold text-[#e6b88a]">{row.pdb_id}</span>
+          <span className="mr-1 font-mono text-[12px] font-medium text-copper-soft">{row.pdb_id}</span>
           <Chip label="Complex TM" value={f3(row.complex_tm)} cls="text-emerald-400" title="USalign -mm 1 -ter 1, normalised by the native" />
           <Chip label="Complex lDDT" value={f3(row.complex_lddt)} cls="text-teal-300" title="Superposition-independent Cα-lDDT (thresholds 0.5/1/2/4 Å, 15 Å radius)" />
           <Chip
@@ -112,13 +113,13 @@ export default function ExpandedPairDetail({
           />
           {diverged ? (
             <span
-              className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-300"
+              className="rounded border border-warn/30 bg-warn/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-warn"
               title="USalign's TM-maximising chain permutation differs from the RMSD-minimising one."
             >
               TM {tmMap} ≠ RMSD {rmsdMap}
             </span>
           ) : (
-            <span className="font-mono text-[10px] text-[#7c6d62]" title="Chain mapping (TM and RMSD agree)">
+            <span className="font-mono text-[10px] text-ink-3" title="Chain mapping (TM and RMSD agree)">
               {tmMap}
             </span>
           )}
@@ -129,7 +130,7 @@ export default function ExpandedPairDetail({
             data-testid={`save-corrected-${row.pair_id}`}
             onClick={onSaveCorrected}
             title={`Relabel the model's chains to the native IDs using the RMSD-optimal mapping (${rmsdMap || "—"}); swaps handled atomically, coordinates and HETATMs unchanged.`}
-            className="inline-flex items-center gap-1 rounded border border-[#362b24] bg-[#201a16] px-2 py-1 font-medium text-[#f2eae4] hover:border-[#c68b59]"
+            className="inline-flex items-center gap-1 rounded border border-line bg-raised px-2 py-1 font-medium text-ink hover:border-copper"
           >
             <Download className="h-3 w-3" />
             Save *_corrected.pdb…
@@ -138,19 +139,19 @@ export default function ExpandedPairDetail({
             type="button"
             data-testid={`open-corrected-${row.pair_id}`}
             onClick={onOpenCorrected}
-            className="inline-flex items-center gap-1 rounded bg-[#8c5a32] px-2 py-1 font-semibold text-[#f2eae4] hover:bg-[#9e6639]"
+            className="inline-flex items-center gap-1 rounded bg-copper-lo px-2 py-1 font-medium text-ink hover:bg-copper-md"
           >
             <Box className="h-3 w-3" />
             Open Corrected in Fovea 3D
           </button>
         </div>
       </div>
-      {note && <div className="mb-2 text-[10px] text-emerald-300">{note}</div>}
+      {note && <div className="mb-2 text-[10px] text-ok">{note}</div>}
 
       <div className="flex flex-wrap items-start gap-3">
-        <div className="min-w-0 flex-[1_1_480px] overflow-x-auto rounded border border-[#362b24]">
+        <div className="min-w-0 flex-[1_1_480px] overflow-x-auto rounded border border-line">
           <table className="w-full text-xs tabular-nums" data-testid={`per-chain-table-${row.pair_id}`}>
-            <thead className="bg-[#120e0c] text-[#b0a195]">
+            <thead className="bg-well text-ink-2">
               <tr>
                 <th className={th}>Model</th>
                 <th className={`${th} text-emerald-400`}>{diverged ? "TM map" : "Native"}</th>
@@ -162,25 +163,25 @@ export default function ExpandedPairDetail({
                 <th className={th}>Pruned</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#29201b] whitespace-nowrap text-[#f2eae4]">
+            <tbody className="divide-y divide-line-soft whitespace-nowrap text-ink">
               {rows.map((r) => (
-                <tr key={r.model} className="hover:bg-[#201a16]">
-                  <td className="px-2 py-1 font-mono font-semibold">{r.model}</td>
+                <tr key={r.model} className="hover:bg-raised">
+                  <td className="px-2 py-1 font-mono font-medium">{r.model}</td>
                   <td className="px-2 py-1 font-mono">
                     → {r.tmNative}
-                    {r.auto && <span className="ml-1 rounded bg-amber-500/20 px-1 text-[9px] text-amber-300">auto</span>}
+                    {r.auto && <span className="ml-1 rounded bg-warn/10 px-1 text-[10px] text-warn">auto</span>}
                   </td>
-                  <td className="px-2 py-1 font-semibold text-emerald-400">{f3(r.tm)}</td>
-                  <td className="px-2 py-1 text-[#8a7b70]">{r.coreLen ? `${r.coreLen} res @ ${f2(r.coreRmsd)} Å` : "—"}</td>
+                  <td className="px-2 py-1 font-medium text-emerald-400">{f3(r.tm)}</td>
+                  <td className="px-2 py-1 text-ink-3">{r.coreLen ? `${r.coreLen} res @ ${f2(r.coreRmsd)} Å` : "—"}</td>
                   {diverged && (
-                    <td className={`px-2 py-1 font-mono ${r.rmsdNative !== r.tmNative ? "text-amber-300" : ""}`}>→ {r.rmsdNative}</td>
+                    <td className={`px-2 py-1 font-mono ${r.rmsdNative !== r.tmNative ? "text-warn" : ""}`}>→ {r.rmsdNative}</td>
                   )}
-                  <td className="px-2 py-1 font-semibold text-teal-300">{f3(r.lddt)}</td>
-                  <td className="px-2 py-1 font-semibold text-sky-300">{f2(r.rmsd)} Å</td>
-                  <td className="px-2 py-1 text-[#8a7b70]" title={`${r.prunedCa ?? "?"}/${r.alignedCa} Cα kept after 5-cycle pruning`}>
+                  <td className="px-2 py-1 font-medium text-teal-300">{f3(r.lddt)}</td>
+                  <td className="px-2 py-1 font-medium text-sky-300">{f2(r.rmsd)} Å</td>
+                  <td className="px-2 py-1 text-ink-3" title={`${r.prunedCa ?? "?"}/${r.alignedCa} Cα kept after 5-cycle pruning`}>
                     {r.pruned != null ? `${f2(r.pruned)} Å` : "—"}
                     {r.pruned != null && r.alignedCa ? (
-                      <span className="ml-1 text-[9px]">({Math.round((100 * (r.prunedCa || 0)) / r.alignedCa)}%)</span>
+                      <span className="ml-1 text-[10px]">({Math.round((100 * (r.prunedCa || 0)) / r.alignedCa)}%)</span>
                     ) : null}
                   </td>
                 </tr>
@@ -193,7 +194,7 @@ export default function ExpandedPairDetail({
             <SubunitTopologyDiagram topology={row.topology} pdbId={row.pdb_id} />
           </div>
         ) : (
-          <div className="text-[11px] text-[#7c6d62]">Topology schematic unavailable for this pair.</div>
+          <div className="text-[11px] text-ink-3">Topology schematic unavailable for this pair.</div>
         )}
       </div>
     </div>
