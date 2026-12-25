@@ -41,7 +41,7 @@ import {
 import { completeConsoleInput, CONSOLE_COMMAND_NAMES } from "./autocomplete";
 import { cameraMotionAngle, matchMorphAtoms, morphElapsed, morphFraction, nextTourLeg } from "./movie";
 import { applyMorphFrame, buildMorphPlan, fitRigid } from "./morph";
-import { atomLabel, createMassRequestTracker, formatInteractionSummary, formatMassPropertiesSummary, hbondBasis, interactionCsv, isTentativeHBond, INTERACTION_LIMIT, selectInteractionLines, type InteractionLine } from "./interactions";
+import { atomLabel, createMassRequestTracker, formatInteractionSummary, formatMassPropertiesSummary, hbondBasis, bridgeBasis, interactionCsv, isTentative, isTentativeHBond, INTERACTION_LIMIT, selectInteractionLines, type InteractionLine } from "./interactions";
 import { BFACTOR_ROYGB_GRADIENT, resolveActiveLegends, roygbHex } from "./colorLegend";
 import { applyCoulombToLayers, computeCoulombPotentials, coulombColor, hasPqrChargesInText, parsePqrAtoms } from "./coulomb";
 import { applySceneToObjects, getScene, isValidSceneName, removeScene, setScene } from "./scenes";
@@ -1938,6 +1938,8 @@ function testInteractionCommands(): void {
     p.options.overlap === 0.6 && p.options.exclude_14 === true);
   parses("saltbridges include_his=true cutoff=4", (p) =>
     p.type === "interactions" && !p.selections.length && p.options.include_his === true && p.options.cutoff === 4);
+  parses("saltbridges chain A include_unverified=on", (p) =>
+    p.type === "interactions" && p.selections[0] === "chain A" && p.options.include_unverified === true);
   check(parseSelectionExpr("protein").hetflag === false && parseSelectionExpr("ligand").hetflag === true,
     "protein/ligand scope uses complementary hetflag selectors");
   for (const bad of [
@@ -1945,7 +1947,7 @@ function testInteractionCommands(): void {
     "dihedral a,b,c", "get_dihedral", "get_dihedral a,b,c,d,e", "get_torsion",
     "hbonds cutoff=NaN", "hbonds cutoff=Infinity", "hbonds angle=181", "hbonds angle=-1",
     "hbonds h_distance=0", "hbonds acceptor_angle=181", "hbonds include_unverified=maybe",
-    "saltbridges include_unverified=on", "clashes h_distance=2", "hbonds chain A,,chain B", "hbonds clear cutoff=3", "hbonds unknown=2", "hbonds cutoff=0",
+    "saltbridges include_unverified=maybe", "clashes include_unverified=on", "clashes h_distance=2", "hbonds chain A,,chain B", "hbonds clear cutoff=3", "hbonds unknown=2", "hbonds cutoff=0",
     "clashes overlap=-.4", "clashes cutoff=3.5", "clashes overlap=.4 overlap=.6",
     "saltbridges a,b,c", "saltbridges include_his=maybe", "saltbridges cutoff=",
   ]) rejects(bad);
@@ -1958,7 +1960,7 @@ function testInteractionCommands(): void {
   check(completeConsoleInput("hbonds cut", 10, ctx).nextInput === "hbonds cutoff=", "interaction option completion");
   check(completeConsoleInput("measure an", 10, ctx).matches.includes("angle"), "measure angle completion");
   check(completeConsoleInput("measure tor", 11, ctx).matches.includes("torsion"), "measure torsion completion");
-  check(completeConsoleInput("salt_bridges inc", 16, ctx).nextInput === "salt_bridges include_his=", "salt_bridges option completion");
+  check(completeConsoleInput("salt_bridges include_h", 22, ctx).nextInput === "salt_bridges include_his=", "salt_bridges option completion");
   check(formatInteractionSummary("saltbridges", []) === "Salt bridges · 0 pairs", "empty saltbridges summary");
   const sbPair = {
     a: { sid: "s1", chain: "A", seq: 1, resname: "ASP", name: "OD1", x: 0, y: 0, z: 0 },
@@ -1966,15 +1968,33 @@ function testInteractionCommands(): void {
     distance: 3.0,
   };
   const sbText = formatInteractionSummary("saltbridges", [sbPair]);
-  check(sbText.startsWith("Salt bridges · 1 residue pair, 1 atom pair (") && sbText.includes("1 inter-chain") && sbText.includes("1 HIS") && sbText.includes("min 3.00 Å"),
+  check(sbText.startsWith("Salt bridges · 1 group pair, 1 residue pair, 1 atom contact (") && sbText.includes("1 inter-chain") && sbText.includes("1 HIS") && sbText.includes("min 3.00 Å"),
     `saltbridges summary format (got ${sbText})`);
   const bidentate = [sbPair, { ...sbPair, a: { ...sbPair.a, name: "OD2" } }, { ...sbPair, b: { ...sbPair.b, icode: "A" } }];
-  check(formatInteractionSummary("saltbridges", bidentate).startsWith("Salt bridges · 2 residue pairs, 3 atom pairs ("),
+  check(formatInteractionSummary("saltbridges", bidentate).startsWith("Salt bridges · 3 group pairs, 2 residue pairs, 3 atom contacts ("),
     "saltbridges summary counts unique residue pairs without a server summary");
   check(formatInteractionSummary("saltbridges", bidentate, {
-    count: 33, residue_pairs: 18, inter_chain: 3, intra_chain: 30, min_distance: 2.382, mean_distance: 3.224, his_pairs: 0,
-  }) === "Salt bridges · 18 residue pairs, 33 atom pairs (3 inter-chain, 30 intra-chain; min 2.38 Å, mean 3.22 Å)",
-    "saltbridges summary uses the server counts");
+    count: 18, residue_pairs: 18, atom_contacts: 33, inter_chain: 3, intra_chain: 15, min_distance: 2.382, mean_distance: 3.224,
+    his_pairs: 0, explicit: 0, standard: 17, ambiguous: 1, unverified: 0, salt_bridge: 9, n_o_bridge: 9, ion_pair: 0,
+    his_hidden: 2, unverified_hidden: 1,
+  }) === "Salt bridges · 18 group pairs, 18 residue pairs, 33 atom contacts (3 inter-chain, 15 intra-chain; 9 salt bridges; " +
+    "9 N–O bridges; charges: 17 standard, 1 ambiguous; min 2.38 Å, mean 3.22 Å)" +
+    " · 2 contacts with uncertain histidine charge not listed (include_his=on)" +
+    " · 1 contact with uncertain terminal or ligand charge not listed (include_unverified=on)",
+    "saltbridges summary uses the server counts and reports hidden contacts");
+  const bridge = {
+    ...sbPair, centroid_distance: 3.456789, atom_contacts: 2, geometry: "salt_bridge" as const, state: "ambiguous" as const,
+    a_group: "carboxylate", b_group: "imidazolium", assumptions: ["his_protonation"],
+  };
+  check(isTentative({ kind: "saltbridges", pair: bridge }) && !isTentative({ kind: "saltbridges", pair: { ...bridge, state: "standard" } }) &&
+    !isTentative({ kind: "clashes", pair: bridge }), "only uncertain bridges are drawn as tentative");
+  check(bridgeBasis(bridge).startsWith("Not a confirmed bridge") && bridgeBasis(bridge).includes("histidine protonation") &&
+    bridgeBasis(sbPair) === "", "bridge tooltip states the uncertainty");
+  const [sbHeader, sbRow] = interactionCsv("saltbridges", [bridge]).split("\r\n");
+  check(sbHeader.startsWith("acidic_session,acidic_atom,basic_session,basic_atom,distance_A,centroid_distance_A,") &&
+    sbHeader.split(",").length === sbRow.split(",").length &&
+    sbRow.endsWith("3,3.456789,salt_bridge,ambiguous,2,carboxylate,imidazolium,his_protonation"),
+    `saltbridges CSV keeps full precision, class and state (got ${sbRow})`);
   check(formatInteractionSummary("hbonds", [sbPair]).startsWith("H-bonds · 1 pair ("), "other summaries keep plain pair counts");
   const hbPair = (method: "explicit" | "calculated" | "candidate" | "unverified") => ({ ...sbPair, method, assumptions: [] });
   check(formatInteractionSummary("hbonds", [hbPair("explicit"), hbPair("calculated"), hbPair("candidate")])

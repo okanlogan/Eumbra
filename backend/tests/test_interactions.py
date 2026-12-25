@@ -161,12 +161,12 @@ def _atom_names(pairs):
 
 
 @pytest.mark.parametrize("resname", ["GLY", "ACT"])
-def test_salt_bridge_counts_both_terminal_carboxylate_oxygens(resname):
+def test_salt_bridge_measures_from_the_nearer_terminal_carboxylate_oxygens(resname):
     # The nearer oxygen is O. OXT alone would report 3.72 A, or miss the contact entirely.
     st = _structure(("O", resname, 1, 0), ("OXT", resname, 1, 0, 2.2), ("NZ", "LYS", 2, 3))
     pairs = _detect("saltbridges", st)
-    assert _atom_names(pairs) == [("O", "NZ"), ("OXT", "NZ")]
-    assert min(p["distance"] for p in pairs) == 3
+    assert _atom_names(pairs) == [("O", "NZ")]
+    assert pairs[0]["distance"] == 3 and pairs[0]["atom_contacts"] == 2
     assert summarize_interactions("saltbridges", pairs)["residue_pairs"] == 1
 
 
@@ -190,7 +190,8 @@ def test_salt_bridge_needs_two_residues():
 ])
 def test_salt_bridge_histidine_names(resname, name, expected):
     st = _structure((name, resname, 1, 0), ("OD2", "ASP", 2, 3))
-    assert not _detect("saltbridges", st)  # every histidine needs include_his
+    # Only a name that states the charged form is listed without include_his.
+    assert bool(_detect("saltbridges", st)) is (resname in ("HIP", "HSP"))
     pairs = _detect("saltbridges", st, include_his=True)
     assert bool(pairs) is expected
     assert summarize_interactions("saltbridges", pairs)["his_pairs"] == int(expected)
@@ -207,12 +208,12 @@ def test_salt_bridge_summary_counts_unique_residue_pairs():
                  ("NH1", "ARG", 2, 2.9), ("NH2", "ARG", 2, 2.9, 2.3)]
     pairs = _detect("saltbridges", _structure(*bidentate))
     summary = summarize_interactions("saltbridges", pairs)
-    assert (summary["count"], summary["residue_pairs"]) == (4, 1)
+    assert (summary["count"], summary["atom_contacts"], summary["residue_pairs"]) == (1, 4, 1)
     # Same residue number in another chain or with an insertion code is another residue.
     # LYS B2 reaches OD1 (3.0 A) and OD2 (3.72 A); LYS A2A reaches OD1 only.
     extra = _structure(*bidentate, ("NZ", "LYS", 2, -3, 0, 0, "B"), ("NZ", "LYS", 2, 0, -3, 0, "A", " ", "A"))
     summary = summarize_interactions("saltbridges", _detect("saltbridges", extra))
-    assert (summary["count"], summary["residue_pairs"]) == (7, 3)
+    assert (summary["count"], summary["atom_contacts"], summary["residue_pairs"]) == (3, 7, 3)
     assert (summary["acidic_residues"], summary["basic_residues"]) == (1, 3)
     assert summarize_interactions("saltbridges", [])["residue_pairs"] == 0
 

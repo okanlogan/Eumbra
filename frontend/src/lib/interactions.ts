@@ -1,4 +1,4 @@
-import type { HBondMethod, InteractionAtom, InteractionKind, InteractionPair, InteractionSummary, MassPropertiesResult } from "../types/api";
+import type { BridgeGeometry, ChargeState, HBondMethod, InteractionAtom, InteractionKind, InteractionPair, InteractionSummary, MassPropertiesResult } from "../types/api";
 
 export type InteractionLine = { kind: InteractionKind; pair: InteractionPair };
 export const INTERACTION_LIMIT = 750;
@@ -77,16 +77,62 @@ export function hbondBasis(pair: InteractionPair): string {
   return HBOND_METHODS[pair.method].detail + (notes.length ? `. Depends on: ${notes.join(", ")}` : "");
 }
 
+export const CHARGE_STATES: Record<ChargeState, { label: string; detail: string }> = {
+  explicit: { label: "explicit", detail: "Hydrogens, residue names, bonds or ligand formal charges in the file give both charges. Hydrogens may be modelled rather than experimentally observed" },
+  standard: { label: "standard", detail: "Usual charges at pH 7. The file does not show the protonation" },
+  ambiguous: { label: "ambiguous", detail: "Not a confirmed bridge: the protonation cannot be decided from the coordinates" },
+  unverified: { label: "unverified", detail: "Not a confirmed bridge: the ligand group only looks ionisable" },
+};
+
+export const BRIDGE_GEOMETRIES: Record<BridgeGeometry, { label: string; detail: string }> = {
+  salt_bridge: { label: "salt bridge", detail: "N···O and group centroids within 4 Å" },
+  n_o_bridge: { label: "N–O bridge", detail: "N···O within 4 Å, group centroids farther apart" },
+  ion_pair: { label: "ion pair", detail: "No N···O distance within 4 Å" },
+};
+
+const CHARGE_NOTES: Record<string, string> = {
+  his_protonation: "histidine protonation",
+  terminal_protonation: "N-terminal protonation",
+  hydrogens_incomplete: "hydrogens incomplete",
+  missing_atoms: "missing atoms, no centroid",
+  short_contact: "overlapping atoms",
+};
+
+/** Charge state, geometry and assumptions of a salt-bridge row in plain words, for tooltips. */
+export function bridgeBasis(pair: InteractionPair): string {
+  if (!pair.state) return "";
+  const parts = [CHARGE_STATES[pair.state].detail];
+  if (pair.geometry) {
+    const { label, detail } = BRIDGE_GEOMETRIES[pair.geometry];
+    parts.push(`${label}: ${detail}`);
+  }
+  if (pair.atom_contacts) parts.push(`${pair.atom_contacts} atom contact${pair.atom_contacts === 1 ? "" : "s"}`);
+  const notes = (pair.assumptions ?? []).map((a) => CHARGE_NOTES[a] ?? a);
+  if (notes.length) parts.push(`Note: ${notes.join(", ")}`);
+  return parts.join(". ");
+}
+
+/** Rows that are only possible interactions. They are drawn grey. */
+export function isTentative({ kind, pair }: InteractionLine): boolean {
+  return kind === "hbonds" ? isTentativeHBond(pair)
+    : kind === "saltbridges" && (pair.state === "ambiguous" || pair.state === "unverified");
+}
+
 export function interactionCsv(kind: InteractionKind, pairs: InteractionPair[]): string {
   const header = {
     hbonds: "donor_session,donor,acceptor_session,acceptor,distance_A,angle_deg,h_distance_A,method,assumptions,category",
     clashes: "session_a,atom_a,session_b,atom_b,distance_A,overlap_A,severity",
-    saltbridges: "acidic_session,acidic_atom,basic_session,basic_atom,distance_A",
+    saltbridges: "acidic_session,acidic_atom,basic_session,basic_atom,distance_A,centroid_distance_A,geometry,charge_state,atom_contacts,acidic_group,basic_group,assumptions",
   };
   const rows = [header[kind]];
-  for (const { a, b, distance, angle, overlap, severity, h_distance, method, assumptions, category } of pairs) {
-    const extra = kind === "hbonds" ? [angle, h_distance, method, assumptions?.join(";"), category] : kind === "clashes" ? [overlap, severity] : [];
-    rows.push([a.sid, atomLabel(a), b.sid, atomLabel(b), distance, ...extra].map(csvField).join(","));
+  for (const p of pairs) {
+    const notes = p.assumptions?.join(";");
+    const extra = {
+      hbonds: [p.angle, p.h_distance, p.method, notes, p.category],
+      clashes: [p.overlap, p.severity],
+      saltbridges: [p.centroid_distance, p.geometry, p.state, p.atom_contacts, p.a_group, p.b_group, notes],
+    };
+    rows.push([p.a.sid, atomLabel(p.a), p.b.sid, atomLabel(p.b), p.distance, ...extra[kind]].map(csvField).join(","));
   }
   return rows.join("\r\n") + "\r\n";
 }
@@ -112,12 +158,16 @@ export function formatInteractionSummary(
   const title = INTERACTION_TITLES[kind];
   const count = summary?.count ?? pairs.length;
   const quantity = (n: number, noun: string) => `${n.toLocaleString()} ${noun}${n === 1 ? "" : "s"}`;
-  const hidden = summary?.unverified_hidden
-    ? ` · ${quantity(summary.unverified_hidden, "contact")} with unknown residue chemistry not listed (include_unverified=on)`
-    : "";
+  const reason = kind === "saltbridges" ? "uncertain terminal or ligand charge" : "unknown residue chemistry";
+  const hidden = (summary?.his_hidden
+    ? ` · ${quantity(summary.his_hidden, "contact")} with uncertain histidine charge not listed (include_his=on)`
+    : "") + (summary?.unverified_hidden
+    ? ` · ${quantity(summary.unverified_hidden, "contact")} with ${reason} not listed (include_unverified=on)`
+    : "");
   if (!count) return `${title} · 0 pairs${hidden}`;
   const amount = kind === "saltbridges"
-    ? `${quantity(summary?.residue_pairs ?? countResiduePairs(pairs), "residue pair")}, ${quantity(count, "atom pair")}`
+    ? `${quantity(count, "group pair")}, ${quantity(summary?.residue_pairs ?? countResiduePairs(pairs), "residue pair")}, ` +
+      quantity(summary?.atom_contacts ?? pairs.reduce((n, p) => n + (p.atom_contacts ?? 1), 0), "atom contact")
     : quantity(count, "pair");
 
   const inter =
@@ -139,6 +189,14 @@ export function formatInteractionSummary(
     if (kind === "saltbridges") {
       const his = summary?.his_pairs ?? pairs.filter((p) => HIS_NAMES.has(p.b.resname)).length;
       if (his > 0) details.push(`${his} HIS`);
+      for (const shape of Object.keys(BRIDGE_GEOMETRIES) as BridgeGeometry[]) {
+        const n = summary?.[shape] ?? pairs.filter((p) => p.geometry === shape).length;
+        if (n > 0) details.push(quantity(n, BRIDGE_GEOMETRIES[shape].label));
+      }
+      const states = (Object.keys(CHARGE_STATES) as ChargeState[])
+        .map((state) => [summary?.[state] ?? pairs.filter((p) => p.state === state).length, CHARGE_STATES[state].label] as const)
+        .filter(([n]) => n > 0).map(([n, label]) => `${n} ${label}`);
+      if (states.length) details.push(`charges: ${states.join(", ")}`);
     } else if (kind === "hbonds") {
       for (const method of Object.keys(HBOND_METHODS) as HBondMethod[]) {
         const n = summary?.[method] ?? pairs.filter((p) => p.method === method).length;

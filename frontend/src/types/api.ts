@@ -559,6 +559,13 @@ export interface InteractionAtom extends AtomRef {
  */
 export type HBondMethod = "explicit" | "calculated" | "candidate" | "unverified";
 
+/**
+ * How well the charges of a salt bridge are established: shown by the file, usual state at pH 7,
+ * not decidable from the coordinates, or unknown ligand chemistry. Same codes as the backend and the CSV.
+ */
+export type ChargeState = "explicit" | "standard" | "ambiguous" | "unverified";
+export type BridgeGeometry = "salt_bridge" | "n_o_bridge" | "ion_pair";
+
 export interface InteractionPair {
   a: InteractionAtom;
   b: InteractionAtom;
@@ -569,6 +576,13 @@ export interface InteractionPair {
   method?: HBondMethod;
   assumptions?: string[];
   category?: string;
+  /** Salt bridges only: one row per pair of charged groups. `distance` is the shortest N···O distance. */
+  centroid_distance?: number | null;
+  atom_contacts?: number;
+  geometry?: BridgeGeometry | null;
+  state?: ChargeState;
+  a_group?: string;
+  b_group?: string;
   overlap?: number;
   severity?: "moderate" | "severe";
 }
@@ -608,9 +622,16 @@ export interface InteractionSummary {
   /** H-bonds that rest on an assumption such as a histidine tautomer. */
   assumed?: number;
   categories?: Record<string, number>;
-  /** Contacts left out because the residue chemistry is unknown. */
+  /** Contacts left out because the residue chemistry (or, for salt bridges, a charge) is unknown. */
   unverified_hidden?: number;
-  /** Salt bridges only: unique acidic/basic residue pairs. `count` is the number of atom pairs. */
+  /** Salt bridges only. `count` is the number of charged-group pairs, `residue_pairs` of residue pairs. */
+  his_hidden?: number;
+  atom_contacts?: number;
+  standard?: number;
+  ambiguous?: number;
+  salt_bridge?: number;
+  n_o_bridge?: number;
+  ion_pair?: number;
   residue_pairs?: number;
   his_pairs?: number;
   acidic_residues?: number;

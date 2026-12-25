@@ -133,8 +133,12 @@ const DIHEDRAL_HELP = [
   "  Signed torsion about atoms 2 and 3 in degrees. Bare command activates pick mode. Example: dihedral /A/9/C, /A/10/N, /A/10/CA, /A/10/C",
 ];
 const SALTBRIDGE_HELP = [
-  "Usage: saltbridges [<sel1> [, <sel2>]] [cutoff=4.0] [include_his=off] [inter_chain=off] | saltbridges clear",
-  "  Alias: salt_bridges. Find oppositely charged atom pairs within the cutoff in Å. Example: saltbridges chain A, chain B include_his=on",
+  "Usage: saltbridges [<sel1> [, <sel2>]] [cutoff=4.0] [include_his=off] [include_unverified=off] [inter_chain=off] | saltbridges clear",
+  "  Alias: salt_bridges. Find oppositely charged groups with an N···O distance within the cutoff in Å. Each pair of groups is listed once.",
+  "  Centroids of the charged atoms within 4 Å as well: salt bridge. Farther apart: N–O bridge.",
+  "  Charges are the usual ones at pH 7 unless hydrogens or residue names in the file say otherwise.",
+  "  Histidine of unknown protonation needs include_his=on. N-termini and unknown ligand groups need include_unverified=on.",
+  "  Example: saltbridges chain A, chain B include_his=on",
 ];
 
 const OPACITY_HELP = [
@@ -608,7 +612,7 @@ function parseInteractionCommand(kind: InteractionKind, rest: string): ParsedCom
       if (
         key === "inter_chain" ||
         (key === "exclude_14" && (kind === "clashes" || kind === "hbonds")) ||
-        (key === "include_unverified" && kind === "hbonds") ||
+        (key === "include_unverified" && kind !== "clashes") ||
         (key === "include_his" && kind === "saltbridges")
       ) {
         if (!/^(on|off|true|false|1|0)$/.test(raw)) throw new Error(`Use ${key}=on or ${key}=off`);

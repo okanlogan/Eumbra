@@ -455,7 +455,7 @@ def generate_command_reference_pdf(output_path: Path) -> Path:
             ("roll [x|y|z] [deg/s]", "Rotate the view continuously. roll stop ends it.", "roll y 30"),
             ("movie [scene1, scene2...]", "Fly the camera through saved scenes", "movie a, b seconds=3 loop=on"),
             ("morph <obj1>, <obj2>", "Morph between two aligned conformations", "morph open, closed loop=on"),
-            ("saltbridges [s1[, s2]]", "Oppositely charged atom pairs within 4 A. HIS is optional.", "saltbridges chain A, chain B"),
+            ("saltbridges [s1[, s2]]", "Oppositely charged groups with N-O within 4 A. HIS is optional.", "saltbridges chain A, chain B"),
             ("count_atoms / count_residues", "Print exact atom or residue counts for scene/object/sel", "count_atoms 2I0F | count_residues"),
             ("ramachandran", "Open interactive Ramachandran (phi/psi) plot & outlier sync", "ramachandran"),
             ("contactmap [cutoff]", "Open interactive CA/CB distance matrix & contact map", "contactmap 8.0"),

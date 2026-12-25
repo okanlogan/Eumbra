@@ -236,7 +236,7 @@ function buildCandidates(cmdRaw: string, hasCommaBefore: boolean, ctx: Autocompl
     const options = {
       hbonds: ["cutoff=", "angle=", "h_distance=", "acceptor_angle=", "exclude_14=", "include_unverified="],
       clashes: ["overlap=", "exclude_14="],
-      saltbridges: ["cutoff=", "include_his="],
+      saltbridges: ["cutoff=", "include_his=", "include_unverified="],
     };
     return dedupPreserve(["clear", "inter_chain=", ...options[key], ...baseDynamic, ...SELECTION_KEYWORDS]);
   }

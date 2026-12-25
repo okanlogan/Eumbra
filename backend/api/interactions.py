@@ -16,6 +16,7 @@ from ..core.interactions import (
     detect_interactions,
     summarize_interactions,
 )
+from ..core.saltbridges import options_needed
 
 
 class _AnalysisRoute(APIRoute):
@@ -87,6 +88,7 @@ class ClashRequest(ContactRequest):
 class SaltBridgeRequest(ContactRequest):
     cutoff: Annotated[float, Field(gt=0)] = 4.0
     include_his: bool = False
+    include_unverified: bool = False
 
 
 class InertiaRequest(_Request):
@@ -116,6 +118,15 @@ def _contacts(sid: str, req: ContactRequest, mode: str):
     scene = _scene(sids)
     left = scene.selection(sid, sel1)
     right = left if sel2 is None else scene.selection(sid, sel2)
+    if mode == "saltbridges":
+        # Pairs with an uncertain charge are counted even when they are not listed.
+        shown = {name for name in ("include_his", "include_unverified") if options.pop(name)}
+        found = detect_interactions(scene, mode, left, right, include_his=True, include_unverified=True, **options)
+        pairs = [p for p in found if options_needed(p) <= shown]
+        missing = [options_needed(p) - shown for p in found]
+        hidden = {"his_hidden": missing.count({"include_his"}),
+                  "unverified_hidden": sum("include_unverified" in m for m in missing)}
+        return {"pairs": pairs, "summary": {**summarize_interactions(mode, pairs), **hidden}}
     if mode != "hbonds":
         pairs = detect_interactions(scene, mode, left, right, **options)
         return {"pairs": pairs, "summary": summarize_interactions(mode, pairs)}

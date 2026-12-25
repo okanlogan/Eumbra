@@ -15,6 +15,7 @@ import numpy as np
 from .chemformats import covalent_radius, vdw_radius
 from .geometry import bond_angle, dihedral_angle, mass_properties
 from .hbonds import ACCEPTOR_ANGLE, H_DISTANCE, METHODS, MIN_DISTANCE, HBondModel
+from .saltbridges import CUTOFF as SALT_BRIDGE_CUTOFF, GEOMETRIES, STATES, find_salt_bridges
 
 
 def _blank(value: str) -> str:
@@ -182,10 +183,6 @@ _VDW = {"H": 1.20, "D": 1.20, "B": 1.92, "C": 1.70, "N": 1.55, "O": 1.52,
         "F": 1.47, "SI": 2.10, "P": 1.80, "S": 1.80, "CL": 1.75, "SE": 1.90,
         "BR": 1.85, "I": 1.98}
 _POLAR = {"N", "O", "S", "F"}
-_ACID = {"ASP": {"OD1", "OD2"}, "GLU": {"OE1", "OE2"}}
-# HIS plus the Amber/CHARMM names for its protonated form. HID/HIE/HSD/HSE are explicitly neutral.
-_HIS = {"HIS", "HIP", "HSP"}
-_BASE = {"LYS": {"NZ"}, "ARG": {"NH1", "NH2", "NE"}}
 
 
 @lru_cache(maxsize=128)
@@ -260,45 +257,24 @@ def _near_bond(graph, i, j, exclude_14):
     return exclude_14 and any(not graph[k].isdisjoint(graph[j]) for k in graph[i])
 
 
-def _acid(s: _Site) -> bool:
-    return s.name == "OXT" or s.name in _ACID.get(s.resname, ())
-
-
-def _base(s: _Site, include_his: bool) -> bool:
-    return (s.name in _BASE.get(s.resname, ())
-            or (include_his and s.resname == "HIS" and s.name in {"ND1", "NE2"}))
-
-
-def _salt_roles(sites: list[_Site], include_his: bool) -> tuple[list[bool], list[bool]]:
-    """Mark acidic and basic salt-bridge sites."""
-    terminal = {s.residue for s in sites if s.name == "OXT"}
-    # The PDB component HIP is phosphohistidine, while Amber uses HIP for protonated HIS.
-    phosphorylated = {s.residue for s in sites if s.element == "P"}
-    # Both oxygens of a terminal (or acetate-like) carboxylate share the charge.
-    acid = [_acid(s) or (s.name == "O" and s.residue in terminal) for s in sites]
-    base = [_base(s, False) or (include_his and s.resname in _HIS and s.name in {"ND1", "NE2"}
-                                and s.residue not in phosphorylated) for s in sites]
-    return acid, base
-
-
 def detect_interactions(scene: AtomScene, mode: str, left: np.ndarray, right: np.ndarray, *,
                         cutoff: float | None = None, angle: float = 120.0, overlap: float = 0.4,
                         inter_chain: bool = False, exclude_14: bool | None = None,
                         include_his: bool = False, h_distance: float = H_DISTANCE,
                         acceptor_angle: float = ACCEPTOR_ANGLE,
                         include_unverified: bool = False) -> list[dict]:
-    """Contacts between two atom masks. H-bond rows state how each hydrogen was obtained."""
+    """Contacts between two atom masks. H-bond rows state how each hydrogen was obtained.
+
+    Salt bridges are listed once per pair of charged groups, see `core.saltbridges`.
+    """
     sites = scene.sites
     if exclude_14 is None:
         exclude_14 = mode in ("hbonds", "clashes")
     if cutoff is None:
-        cutoff = 4.0 if mode == "saltbridges" else 3.5
+        cutoff = SALT_BRIDGE_CUTOFF if mode == "saltbridges" else 3.5
     if mode == "hbonds":
         eligible = np.array([s.element in _POLAR for s in sites])
-    elif mode == "saltbridges":
-        acid, base = _salt_roles(sites, include_his)
-        eligible = np.logical_or(acid, base)
-    elif mode == "clashes":
+    elif mode in ("clashes", "saltbridges"):
         eligible = np.ones(len(sites), dtype=bool)
     else:
         raise ValueError(f"Unsupported contact analysis: {mode}")
@@ -309,6 +285,14 @@ def detect_interactions(scene: AtomScene, mode: str, left: np.ndarray, right: np
     cov, vdw = np.array([_radii(s.element) for s in sites]).T
     radius = 2 * vdw.max() if mode == "clashes" else cutoff
     graph = _bond_graph(scene, cov)
+    if mode == "saltbridges":
+        def excluded(x, y):
+            a, b = sites[x], sites[y]
+            return (not _compatible(a, b) or (inter_chain and a.sid == b.sid and a.chain == b.chain)
+                    or _near_bond(graph, x, y, exclude_14))
+
+        return find_salt_bridges(scene, graph, left, right, cutoff=cutoff, excluded=excluded,
+                                 include_his=include_his, include_unverified=include_unverified)
     hbonds = HBondModel(scene, graph, angle=angle, h_distance=h_distance,
                         acceptor_angle=acceptor_angle) if mode == "hbonds" else None
     pairs = []
@@ -332,12 +316,6 @@ def detect_interactions(scene: AtomScene, mode: str, left: np.ndarray, right: np
             if mode == "clashes":
                 row.update(overlap=float(overlaps[k]),
                            severity="severe" if overlaps[k] >= 0.60 - 1e-12 else "moderate")
-            elif mode == "saltbridges":
-                if acid[y]:
-                    x, y, a, b = y, x, b, a
-                # A bridge joins two residues, so skip a side chain near its own carboxylate.
-                if not (acid[x] and base[y]) or a.residue == b.residue:
-                    continue
             else:
                 match = hbonds.match(int(x), int(y))
                 if match is None or (match.method == "unverified" and not include_unverified):
@@ -390,10 +368,15 @@ def summarize_interactions(mode: str, pairs: list[dict[str, Any]]) -> dict[str, 
         def _res_key(atom: dict[str, Any]):
             return (atom["sid"], atom["chain"], atom["seq"], atom.get("icode", ""))
 
+        states = Counter(p["state"] for p in pairs)
+        shapes = Counter(p["geometry"] for p in pairs)
+        summary.update({state: states[state] for state in STATES})
+        summary.update({shape: shapes[shape] for shape in GEOMETRIES})
         summary.update(
-            # One ASP-ARG bridge can hold up to four atom pairs.
+            # `count` is the number of group pairs. One ASP-ARG bridge can hold up to six atom contacts.
+            atom_contacts=sum(p["atom_contacts"] for p in pairs),
             residue_pairs=len({(_res_key(p["a"]), _res_key(p["b"])) for p in pairs}),
-            his_pairs=sum(1 for p in pairs if p["b"].get("resname") in _HIS),
+            his_pairs=sum(1 for p in pairs if p["b_group"] == "imidazolium"),
             acidic_residues=len({_res_key(p["a"]) for p in pairs}),
             basic_residues=len({_res_key(p["b"]) for p in pairs}),
         )
