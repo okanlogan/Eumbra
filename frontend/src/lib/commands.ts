@@ -181,8 +181,10 @@ export const COMMAND_TOPIC_HELP: Record<string, string[]> = {
   rg: INERTIA_HELP,
   inertia: INERTIA_HELP,
   hbonds: [
-    "Usage: hbonds [<sel1> [, <sel2>]] [cutoff=3.5] [angle=120] [exclude_14=on] [inter_chain=off] | hbonds clear",
-    "  Find donor–acceptor contacts within the active object, within one selection or between two selections.",
+    "Usage: hbonds [<sel1> [, <sel2>]] [cutoff=3.5] [angle=120] [h_distance=2.5] [acceptor_angle=90] [exclude_14=on] [include_unverified=off] [inter_chain=off] | hbonds clear",
+    "  Find hydrogen bonds within the active object, within one selection or between two selections.",
+    "  Hydrogens present in the file are used as they are (explicit H). Missing ones are calculated where heavy atoms fix them (marked calculated H).",
+    "  Rotatable and water hydrogens give candidates without an angle, not confirmed bonds. Residues with unknown chemistry need include_unverified=on.",
     "  1–2, 1–3, and 1–4 bonded pairs are excluded by default (use exclude_14=off to include 1–4). Example: hbonds protein, ligand",
   ],
   clashes: [
@@ -606,20 +608,21 @@ function parseInteractionCommand(kind: InteractionKind, rest: string): ParsedCom
       if (
         key === "inter_chain" ||
         (key === "exclude_14" && (kind === "clashes" || kind === "hbonds")) ||
+        (key === "include_unverified" && kind === "hbonds") ||
         (key === "include_his" && kind === "saltbridges")
       ) {
         if (!/^(on|off|true|false|1|0)$/.test(raw)) throw new Error(`Use ${key}=on or ${key}=off`);
         options[key] = /^(on|true|1)$/.test(raw);
       } else if (
         (key === "cutoff" && kind !== "clashes") ||
-        (key === "angle" && kind === "hbonds") ||
+        ((key === "angle" || key === "acceptor_angle" || key === "h_distance") && kind === "hbonds") ||
         (key === "overlap" && kind === "clashes")
       ) {
         const value = Number(raw);
         if (
           !Number.isFinite(value) || value < 0 ||
-          (key === "cutoff" && value === 0) ||
-          (key === "angle" && value > 180)
+          ((key === "cutoff" || key === "h_distance") && value === 0) ||
+          ((key === "angle" || key === "acceptor_angle") && value > 180)
         ) {
           throw new Error(`Invalid ${key} '${raw}'. ${COMMAND_TOPIC_HELP[kind][0]}`);
         }

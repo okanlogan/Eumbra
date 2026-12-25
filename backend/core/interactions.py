@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import lru_cache
@@ -14,6 +14,7 @@ import numpy as np
 
 from .chemformats import covalent_radius, vdw_radius
 from .geometry import bond_angle, dihedral_angle, mass_properties
+from .hbonds import ACCEPTOR_ANGLE, H_DISTANCE, METHODS, MIN_DISTANCE, HBondModel
 
 
 def _blank(value: str) -> str:
@@ -90,6 +91,10 @@ class AtomScene:
         self.xyz = np.array([s.atom.pos.tolist() for s in self.sites], dtype=np.float64)
         if not self.sites or not np.isfinite(self.xyz).all():
             raise ValueError("Analysis requires finite coordinates and at least one atom.")
+
+    def is_water(self, k: int) -> bool:
+        ci, ri = self.sites[k].residue
+        return self.model[ci][ri].is_water()
 
     def resolve(self, sid: str, ref: dict) -> int:
         key = (sid, ref["chain"], ref["seq"], ref["name"].strip())
@@ -265,7 +270,7 @@ def _base(s: _Site, include_his: bool) -> bool:
 
 
 def _salt_roles(sites: list[_Site], include_his: bool) -> tuple[list[bool], list[bool]]:
-    """Mark acidic and basic salt-bridge sites. H-bond roles keep using _acid and _base."""
+    """Mark acidic and basic salt-bridge sites."""
     terminal = {s.residue for s in sites if s.name == "OXT"}
     # The PDB component HIP is phosphohistidine, while Amber uses HIP for protonated HIS.
     phosphorylated = {s.residue for s in sites if s.element == "P"}
@@ -276,59 +281,13 @@ def _salt_roles(sites: list[_Site], include_his: bool) -> tuple[list[bool], list
     return acid, base
 
 
-def _can_accept(s: _Site) -> bool:
-    if s.atom.charge > 0 or _base(s, False):
-        return False
-    if s.element == "N":
-        if s.name == "N" and gemmi.find_tabulated_residue(s.resname).is_amino_acid():
-            return False
-        return (s.resname, s.name) not in {("ASN", "ND2"), ("GLN", "NE2"), ("TRP", "NE1")}
-    return True
-
-
-def _can_infer_donor(s: _Site) -> bool:
-    if s.element == "F" or _acid(s) or s.atom.charge < 0:
-        return False
-    if s.element == "O":
-        if s.name == "O" and gemmi.find_tabulated_residue(s.resname).is_amino_acid():
-            return False
-        return (s.resname, s.name) not in {("ASN", "OD1"), ("GLN", "OE1")}
-    return True
-
-
-def _hbond(scene, graph, i, j, min_angle):
-    """Prefer observed D-H geometry. Infer heavy-atom roles only without explicit H."""
-    sites = scene.sites
-    observed = []
-    inferred = []
-    for donor, acceptor in ((i, j), (j, i)):
-        d, a = sites[donor], sites[acceptor]
-        if not _can_accept(a):
-            continue
-        hydrogens = [k for k in graph[donor] if sites[k].atom.is_hydrogen() and _compatible(sites[k], a)]
-        if hydrogens:
-            for h in hydrogens:
-                if not np.array_equal(scene.xyz[h], scene.xyz[acceptor]):
-                    observed.append((bond_angle(scene.xyz[donor], scene.xyz[h], scene.xyz[acceptor]),
-                                     donor, acceptor))
-        elif d.resname == "PRO" and d.name == "N" and d.residue not in scene.n_termini:
-            # Internal proline has no backbone amide H. Explicit H takes precedence above.
-            continue
-        elif _can_infer_donor(d):
-            inferred.append((donor, acceptor))
-    if observed:
-        angle, donor, acceptor = max(observed)
-        return (donor, acceptor, angle) if angle >= min_angle else None
-    if inferred:
-        donor, acceptor = min(inferred, key=lambda pair: sites[pair[0]].element != "N")
-        return donor, acceptor, None
-    return None
-
-
 def detect_interactions(scene: AtomScene, mode: str, left: np.ndarray, right: np.ndarray, *,
                         cutoff: float | None = None, angle: float = 120.0, overlap: float = 0.4,
                         inter_chain: bool = False, exclude_14: bool | None = None,
-                        include_his: bool = False) -> list[dict]:
+                        include_his: bool = False, h_distance: float = H_DISTANCE,
+                        acceptor_angle: float = ACCEPTOR_ANGLE,
+                        include_unverified: bool = False) -> list[dict]:
+    """Contacts between two atom masks. H-bond rows state how each hydrogen was obtained."""
     sites = scene.sites
     if exclude_14 is None:
         exclude_14 = mode in ("hbonds", "clashes")
@@ -350,13 +309,18 @@ def detect_interactions(scene: AtomScene, mode: str, left: np.ndarray, right: np
     cov, vdw = np.array([_radii(s.element) for s in sites]).T
     radius = 2 * vdw.max() if mode == "clashes" else cutoff
     graph = _bond_graph(scene, cov)
+    hbonds = HBondModel(scene, graph, angle=angle, h_distance=h_distance,
+                        acceptor_angle=acceptor_angle) if mode == "hbonds" else None
     pairs = []
+    listed: dict[frozenset, int] = {}  # H-bonds by atom identity: some files record an atom twice
     for i, j, dist in scene.neighbors(radius, left, right):
         if mode == "clashes":
             overlaps = vdw[i] + vdw[j] - dist
             selected = overlaps >= overlap - 1e-12
         else:
             selected = dist <= cutoff
+            if mode == "hbonds":
+                selected &= dist >= MIN_DISTANCE
 
         for k in np.flatnonzero(selected):
             x, y = i[k], j[k]
@@ -375,12 +339,21 @@ def detect_interactions(scene: AtomScene, mode: str, left: np.ndarray, right: np
                 if not (acid[x] and base[y]) or a.residue == b.residue:
                     continue
             else:
-                match = _hbond(scene, graph, x, y, angle)
-                if match is None:
+                match = hbonds.match(int(x), int(y))
+                if match is None or (match.method == "unverified" and not include_unverified):
                     continue
-                donor, acceptor, row["angle"] = match
-                a, b = sites[donor], sites[acceptor]
-            pairs.append(dict(a=a.describe(), b=b.describe(), **row))
+                a, b = sites[match.donor], sites[match.acceptor]
+                row.update(angle=match.angle, h_distance=match.h_distance, method=match.method,
+                           assumptions=list(match.assumptions),
+                           category="-".join(sorted((hbonds.group(match.donor), hbonds.group(match.acceptor)))))
+            pair = dict(a=a.describe(), b=b.describe(), **row)
+            if hbonds is not None:
+                known = listed.setdefault(frozenset((s.residue, s.name, s.altloc) for s in (a, b)), len(pairs))
+                if known < len(pairs):
+                    order = lambda p: (METHODS.index(p["method"]), -(p["angle"] or 0.0), p["distance"])
+                    pairs[known] = min(pairs[known], pair, key=order)
+                    continue
+            pairs.append(pair)
     return pairs
 
 
@@ -407,6 +380,12 @@ def summarize_interactions(mode: str, pairs: list[dict[str, Any]]) -> dict[str, 
     elif mode == "hbonds":
         with_angle = sum(1 for p in pairs if p.get("angle") is not None)
         summary.update(with_angle=with_angle, heavy_only=count - with_angle)
+        methods = Counter(p["method"] for p in pairs)
+        summary.update({method: methods[method] for method in METHODS})
+        summary.update(
+            assumed=sum(1 for p in pairs if p["assumptions"]),
+            categories=dict(sorted(Counter(p["category"] for p in pairs).items())),
+        )
     elif mode == "saltbridges":
         def _res_key(atom: dict[str, Any]):
             return (atom["sid"], atom["chain"], atom["seq"], atom.get("icode", ""))

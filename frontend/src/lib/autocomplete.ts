@@ -234,7 +234,7 @@ function buildCandidates(cmdRaw: string, hasCommaBefore: boolean, ctx: Autocompl
   if (cmd === "hbonds" || cmd === "clashes" || cmd === "saltbridges" || cmd === "salt_bridges") {
     const key = cmd === "salt_bridges" ? "saltbridges" : cmd;
     const options = {
-      hbonds: ["cutoff=", "angle=", "exclude_14="],
+      hbonds: ["cutoff=", "angle=", "h_distance=", "acceptor_angle=", "exclude_14=", "include_unverified="],
       clashes: ["overlap=", "exclude_14="],
       saltbridges: ["cutoff=", "include_his="],
     };

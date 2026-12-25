@@ -553,11 +553,22 @@ export interface InteractionAtom extends AtomRef {
   resname: string;
 }
 
+/**
+ * Origin of the hydrogen: present in the file (experimental or modelled), placed from heavy atoms,
+ * position unknown, or residue chemistry unknown. Same codes as the backend and the CSV.
+ */
+export type HBondMethod = "explicit" | "calculated" | "candidate" | "unverified";
+
 export interface InteractionPair {
   a: InteractionAtom;
   b: InteractionAtom;
   distance: number;
   angle?: number | null;
+  /** H-bonds only: H···A distance in Å, for explicit or calculated hydrogens. */
+  h_distance?: number | null;
+  method?: HBondMethod;
+  assumptions?: string[];
+  category?: string;
   overlap?: number;
   severity?: "moderate" | "severe";
 }
@@ -574,6 +585,9 @@ export interface InteractionOptions {
   inter_chain?: boolean;
   exclude_14?: boolean;
   include_his?: boolean;
+  h_distance?: number;
+  acceptor_angle?: number;
+  include_unverified?: boolean;
 }
 
 export interface InteractionSummary {
@@ -587,6 +601,15 @@ export interface InteractionSummary {
   max_overlap?: number | null;
   with_angle?: number;
   heavy_only?: number;
+  explicit?: number;
+  calculated?: number;
+  candidate?: number;
+  unverified?: number;
+  /** H-bonds that rest on an assumption such as a histidine tautomer. */
+  assumed?: number;
+  categories?: Record<string, number>;
+  /** Contacts left out because the residue chemistry is unknown. */
+  unverified_hidden?: number;
   /** Salt bridges only: unique acidic/basic residue pairs. `count` is the number of atom pairs. */
   residue_pairs?: number;
   his_pairs?: number;

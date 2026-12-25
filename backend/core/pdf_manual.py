@@ -450,7 +450,7 @@ def generate_command_reference_pdf(output_path: Path) -> Path:
             ("dist [name,] <s1>, <s2>", "Draw dashed A distance between selections (or click mode)", "dist d1, chain A and resi 10, chain B and resi 5"),
             ("angle / get_angle a, b, c", "Bond angle in degrees at b. Each selection must match one atom.", "angle a, b, c"),
             ("dihedral / get_dihedral a, b, c, d", "Signed torsion about b-c. Select four atoms in order.", "dihedral a, b, c, d"),
-            ("hbonds [s1[, s2]]", "Hydrogen bonds (3.5 A, 120 degrees with explicit H)", "hbonds protein, ligand cutoff=3.5"),
+            ("hbonds [s1[, s2]]", "Hydrogen bonds (D-A 3.5 A, H-A 2.5 A, 120 deg). Calculated H is marked.", "hbonds protein, ligand cutoff=3.5"),
             ("clashes [s1[, s2]]", "VdW overlaps of at least 0.4 A. Use clear to remove contacts.", "clashes overlap=0.4 | clashes clear"),
             ("roll [x|y|z] [deg/s]", "Rotate the view continuously. roll stop ends it.", "roll y 30"),
             ("movie [scene1, scene2...]", "Fly the camera through saved scenes", "movie a, b seconds=3 loop=on"),

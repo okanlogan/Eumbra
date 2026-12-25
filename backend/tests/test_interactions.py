@@ -98,11 +98,14 @@ def test_clash_12_13_default_14_and_alternate_locations():
 
 
 def test_hbond_excludes_12_13_14_by_default(api):
-    # Intra-residue backbone N-CA-C-O is 1-4 bonded and within 3.5 A.
-    backbone = _structure(("N", "ALA", 1, 0, 0, 0), ("CA", "ALA", 1, 1.46, 0, 0),
-                          ("C", "ALA", 1, 1.46, 1.52, 0), ("O", "ALA", 1, 0.25, 2.0, 0))
-    assert not _detect("hbonds", backbone)
-    pair, = _detect("hbonds", backbone, exclude_14=False)
+    # Intra-residue backbone N-CA-C-O is 1-4 bonded and within 3.5 A. Its O=C...N angle is acute, so the
+    # acceptor criterion has to be off as well to see the effect of the bond exclusion alone.
+    backbone_atoms = [("N", "ALA", 1, 0, 0, 0), ("CA", "ALA", 1, 1.46, 0, 0),
+                      ("C", "ALA", 1, 1.46, 1.52, 0), ("O", "ALA", 1, 0.55, 2.35, 0)]
+    backbone = _structure(*backbone_atoms)
+    assert not _detect("hbonds", backbone, acceptor_angle=0)
+    assert not _detect("hbonds", backbone, exclude_14=False)
+    pair, = _detect("hbonds", backbone, exclude_14=False, acceptor_angle=0)
     assert (pair["a"]["name"], pair["b"]["name"]) == ("N", "O")
     # 1-2 and 1-3 remain excluded even when exclude_14=False.
     bonded_12 = _structure(("N", "LIG", 1, 0, 0, 0), ("O", "LIG", 1, 1.4, 0, 0))
@@ -111,10 +114,12 @@ def test_hbond_excludes_12_13_14_by_default(api):
     assert not _detect("hbonds", bonded_13, exclude_14=False)
     # FastAPI endpoints default exclude_14=True for both hbonds and clashes.
     client, register = api
+    sid = register(*backbone_atoms)
+    assert client.post(f"/api/analysis/{sid}/hbonds", json={"acceptor_angle": 0}).json()["pairs"] == []
+    assert len(client.post(f"/api/analysis/{sid}/hbonds",
+                           json={"exclude_14": False, "acceptor_angle": 0}).json()["pairs"]) == 1
     sid = register(("N", "ALA", 1, 0, 0, 0), ("CA", "ALA", 1, 1.46, 0, 0),
                    ("C", "ALA", 1, 1.46, 1.52, 0), ("O", "ALA", 1, 0.25, 2.0, 0))
-    assert client.post(f"/api/analysis/{sid}/hbonds", json={}).json()["pairs"] == []
-    assert len(client.post(f"/api/analysis/{sid}/hbonds", json={"exclude_14": False}).json()["pairs"]) == 1
     assert client.post(f"/api/analysis/{sid}/clashes", json={}).json()["pairs"] == []
     assert len(client.post(f"/api/analysis/{sid}/clashes", json={"exclude_14": False}).json()["pairs"]) == 1
 

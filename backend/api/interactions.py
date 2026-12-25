@@ -73,7 +73,10 @@ class ContactRequest(_Request):
 class HBondRequest(ContactRequest):
     cutoff: Annotated[float, Field(gt=0)] = 3.5
     angle: Annotated[float, Field(ge=0, le=180)] = 120.0
+    h_distance: Annotated[float, Field(gt=0)] = 2.5
+    acceptor_angle: Annotated[float, Field(ge=0, le=180)] = 90.0
     exclude_14: bool = True
+    include_unverified: bool = False
 
 
 class ClashRequest(ContactRequest):
@@ -113,8 +116,14 @@ def _contacts(sid: str, req: ContactRequest, mode: str):
     scene = _scene(sids)
     left = scene.selection(sid, sel1)
     right = left if sel2 is None else scene.selection(sid, sel2)
-    pairs = detect_interactions(scene, mode, left, right, **options)
-    return {"pairs": pairs, "summary": summarize_interactions(mode, pairs)}
+    if mode != "hbonds":
+        pairs = detect_interactions(scene, mode, left, right, **options)
+        return {"pairs": pairs, "summary": summarize_interactions(mode, pairs)}
+    # Contacts of residues with unknown chemistry are counted even when they are not listed.
+    show = options.pop("include_unverified")
+    found = detect_interactions(scene, mode, left, right, include_unverified=True, **options)
+    pairs = found if show else [p for p in found if p["method"] != "unverified"]
+    return {"pairs": pairs, "summary": {**summarize_interactions(mode, pairs), "unverified_hidden": len(found) - len(pairs)}}
 
 
 @router.post("/{sid}/angle")

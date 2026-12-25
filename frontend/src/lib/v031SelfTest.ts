@@ -41,7 +41,7 @@ import {
 import { completeConsoleInput, CONSOLE_COMMAND_NAMES } from "./autocomplete";
 import { cameraMotionAngle, matchMorphAtoms, morphElapsed, morphFraction, nextTourLeg } from "./movie";
 import { applyMorphFrame, buildMorphPlan, fitRigid } from "./morph";
-import { atomLabel, createMassRequestTracker, formatInteractionSummary, formatMassPropertiesSummary, interactionCsv, INTERACTION_LIMIT, selectInteractionLines, type InteractionLine } from "./interactions";
+import { atomLabel, createMassRequestTracker, formatInteractionSummary, formatMassPropertiesSummary, hbondBasis, interactionCsv, isTentativeHBond, INTERACTION_LIMIT, selectInteractionLines, type InteractionLine } from "./interactions";
 import { BFACTOR_ROYGB_GRADIENT, resolveActiveLegends, roygbHex } from "./colorLegend";
 import { applyCoulombToLayers, computeCoulombPotentials, coulombColor, hasPqrChargesInText, parsePqrAtoms } from "./coulomb";
 import { applySceneToObjects, getScene, isValidSceneName, removeScene, setScene } from "./scenes";
@@ -1930,6 +1930,9 @@ function testInteractionCommands(): void {
   parses("HBONDS protein, ligand cutoff=3.2 angle=135 exclude_14=off inter_chain=ON", (p) =>
     p.type === "interactions" && p.selections.join("/") === "protein/ligand" &&
     p.options.cutoff === 3.2 && p.options.angle === 135 && p.options.exclude_14 === false && p.options.inter_chain === true);
+  parses("hbonds protein, ligand h_distance=2.3 acceptor_angle=0 include_unverified=on", (p) =>
+    p.type === "interactions" && p.options.h_distance === 2.3 && p.options.acceptor_angle === 0 &&
+    p.options.include_unverified === true);
   parses("clashes 5FJV chain A, overlap = .6, exclude_14=1", (p) =>
     p.type === "interactions" && p.selections[0] === "5FJV chain A" &&
     p.options.overlap === 0.6 && p.options.exclude_14 === true);
@@ -1941,7 +1944,8 @@ function testInteractionCommands(): void {
     "angle a,b", "get_angle", "get_angle a,,c", "get_angle a,b,c,d",
     "dihedral a,b,c", "get_dihedral", "get_dihedral a,b,c,d,e", "get_torsion",
     "hbonds cutoff=NaN", "hbonds cutoff=Infinity", "hbonds angle=181", "hbonds angle=-1",
-    "hbonds chain A,,chain B", "hbonds clear cutoff=3", "hbonds unknown=2", "hbonds cutoff=0",
+    "hbonds h_distance=0", "hbonds acceptor_angle=181", "hbonds include_unverified=maybe",
+    "saltbridges include_unverified=on", "clashes h_distance=2", "hbonds chain A,,chain B", "hbonds clear cutoff=3", "hbonds unknown=2", "hbonds cutoff=0",
     "clashes overlap=-.4", "clashes cutoff=3.5", "clashes overlap=.4 overlap=.6",
     "saltbridges a,b,c", "saltbridges include_his=maybe", "saltbridges cutoff=",
   ]) rejects(bad);
@@ -1972,6 +1976,21 @@ function testInteractionCommands(): void {
   }) === "Salt bridges · 18 residue pairs, 33 atom pairs (3 inter-chain, 30 intra-chain; min 2.38 Å, mean 3.22 Å)",
     "saltbridges summary uses the server counts");
   check(formatInteractionSummary("hbonds", [sbPair]).startsWith("H-bonds · 1 pair ("), "other summaries keep plain pair counts");
+  const hbPair = (method: "explicit" | "calculated" | "candidate" | "unverified") => ({ ...sbPair, method, assumptions: [] });
+  check(formatInteractionSummary("hbonds", [hbPair("explicit"), hbPair("calculated"), hbPair("candidate")])
+    .includes("1 explicit H; 1 calculated H; 1 candidate"), "hbonds summary separates explicit, calculated and candidate rows");
+  check(formatInteractionSummary("hbonds", [], {
+    count: 0, inter_chain: 0, intra_chain: 0, min_distance: null, mean_distance: null, unverified_hidden: 2,
+  }) === "H-bonds · 0 pairs · 2 contacts with unknown residue chemistry not listed (include_unverified=on)",
+    "hidden contacts are reported even when no pair is listed");
+  const basis = hbondBasis({ ...hbPair("calculated"), assumptions: ["his_tautomer", "direction"] });
+  check(basis.includes("not present in the file") && basis.endsWith("Depends on: histidine protonation, either atom may donate"),
+    `hbond basis names its assumptions (got ${basis})`);
+  check(hbondBasis(hbPair("explicit")).includes("may be modelled"), "hydrogens in the file are not presented as experimental");
+  check((["candidate", "unverified"] as const).every((m) => isTentativeHBond(hbPair(m)) && hbondBasis(hbPair(m)).startsWith("Not a confirmed bond")) &&
+    !isTentativeHBond(hbPair("explicit")) && !isTentativeHBond(hbPair("calculated")), "tentative H-bonds are kept apart");
+  check((["explicit", "calculated", "candidate", "unverified"] as const).every((m) =>
+    interactionCsv("hbonds", [hbPair(m)]).includes(`,${m},`)), "CSV uses the backend method codes");
   const clText = formatInteractionSummary("clashes", [{ ...sbPair, overlap: 0.75, severity: "severe" }]);
   check(clText.includes("1 severe, 0 moderate") && clText.includes("max overlap 0.75 Å"),
     `clashes summary format (got ${clText})`);
@@ -2532,8 +2551,15 @@ function testInteractionResults(): void {
     "cap does not mutate results or reintroduce an absent focus");
   check(atomLabel(a) === "A:ASP3B.OD2@A", "atom labels include insertion code and conformer");
   const csv = interactionCsv("hbonds", lines.map((line) => line.pair));
-  check(csv.trim().split("\r\n").length === lines.length + 1 && csv.includes("4,\r\n"),
+  check(csv.trim().split("\r\n").length === lines.length + 1 && csv.includes("4,,,,,\r\n"),
     "CSV includes all results and leaves missing angles blank");
+  const [hbHeader, hbRow] = interactionCsv("hbonds", [{
+    ...pair, angle: 151.25, h_distance: 1.9, method: "calculated", assumptions: ["his_tautomer", "direction"],
+    category: "backbone-sidechain",
+  }]).split("\r\n");
+  check(hbHeader.endsWith("distance_A,angle_deg,h_distance_A,method,assumptions,category") &&
+    hbRow.endsWith("2.45,151.25,1.9,calculated,his_tautomer;direction,backbone-sidechain"),
+    `hbonds CSV states method and assumptions (got ${hbRow})`);
   check(interactionCsv("clashes", [clash.pair]).includes("2.45,0.75,severe"), "CSV includes overlap and severity");
   const escaped = interactionCsv("saltbridges", [{ ...pair, a: { ...a, chain: '=A,"B' } }]);
   check(escaped.includes(`"'=A,""B:`), "CSV escapes quotes and guards against formula evaluation");

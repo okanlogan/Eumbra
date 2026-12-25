@@ -1,7 +1,7 @@
 import { memo, useMemo, useState } from "react";
 import { Download } from "lucide-react";
 import { exportChartToPath } from "../../lib/api";
-import { atomLabel, formatInteractionSummary, interactionCsv, INTERACTION_LIMIT } from "../../lib/interactions";
+import { atomLabel, formatInteractionSummary, hbondBasis, HBOND_METHODS, interactionCsv, INTERACTION_LIMIT } from "../../lib/interactions";
 import { measurementLabel, measurementObjectIds, type DistanceMeasurement, type MeasureKind } from "../../lib/measurements";
 import { nativeSaveFile, triggerBlobDownload } from "../../lib/native";
 import type { ResultSet, WorkbenchAnalysis } from "../../lib/useWorkbenchAnalysis";
@@ -56,7 +56,10 @@ function Options({ analysis, result }: { analysis: WorkbenchAnalysis; result?: R
           options.cutoff = Number(data.get("cutoff"));
           if (type === "hbonds") {
             options.angle = Number(data.get("angle"));
+            options.h_distance = Number(data.get("h_distance"));
+            options.acceptor_angle = Number(data.get("acceptor_angle"));
             options.exclude_14 = data.has("exclude_14");
+            options.include_unverified = data.has("include_unverified");
           } else {
             options.include_his = data.has("include_his");
           }
@@ -72,6 +75,10 @@ function Options({ analysis, result }: { analysis: WorkbenchAnalysis; result?: R
           <label>Max. distance (Å)<input required name="cutoff" type="number" min="0.0001" step="any" defaultValue={opts.cutoff ?? (type === "hbonds" ? 3.5 : 4)}/></label>
           {type === "hbonds" ? <>
             <label>Min. D–H···A (°)<input required name="angle" type="number" min="0" max="180" step="any" defaultValue={opts.angle ?? 120}/></label>
+            <label>Max. H···A (Å)<input required name="h_distance" type="number" min="0.0001" step="any" defaultValue={opts.h_distance ?? 2.5}/></label>
+            <label>Min. H···A–X (°)<input required name="acceptor_angle" type="number" min="0" max="180" step="any" defaultValue={opts.acceptor_angle ?? 90}/></label>
+            <label title="Ligands and residues whose donors and acceptors are not established">
+              <input type="checkbox" name="include_unverified" defaultChecked={opts.include_unverified}/>Include unknown chemistry</label>
             <label><input type="checkbox" name="exclude_14" defaultChecked={opts.exclude_14 ?? true}/>Exclude 1–4 pairs</label>
           </> :
             <label><input type="checkbox" name="include_his" defaultChecked={opts.include_his}/>Include histidine</label>}
@@ -85,7 +92,7 @@ function Options({ analysis, result }: { analysis: WorkbenchAnalysis; result?: R
 
 function Results({ result, analysis }: { result: ResultSet; analysis: WorkbenchAnalysis }) {
   const { pairs, kind } = result;
-  type Column = "a" | "b" | "distance" | "angle" | "overlap";
+  type Column = "a" | "b" | "distance" | "angle" | "method" | "overlap";
   const [sort, setSort] = useState<Column>(kind === "clashes" ? "overlap" : "distance");
   const [desc, setDesc] = useState(kind === "clashes");
   const [page, setPage] = useState(0);
@@ -95,6 +102,7 @@ function Results({ result, analysis }: { result: ResultSet; analysis: WorkbenchA
     const direction = desc ? -1 : 1;
     return [...pairs].sort((p, q) => {
       if (sort === "a" || sort === "b") return direction * atomLabel(p[sort]).localeCompare(atomLabel(q[sort]));
+      if (sort === "method") return direction * (p.method ?? "").localeCompare(q.method ?? "");
       const x = p[sort], y = q[sort];
       return x == null ? (y == null ? 0 : 1) : y == null ? -1 : direction * (x - y);
     });
@@ -114,8 +122,8 @@ function Results({ result, analysis }: { result: ResultSet; analysis: WorkbenchA
       <button className="inline-flex items-center gap-1" disabled={!pairs.length} onClick={() => void download(result).catch(analysis.report)}><Download className="h-3 w-3" aria-hidden="true" />CSV</button>
       <button onClick={() => void analysis.run(kind, [], {}, true)}>Clear</button>
     </div>
-    {!!pairs.length && <p>{formatInteractionSummary(kind, pairs, result.summary)}</p>}
-    {kind === "hbonds" && <p>— indicates a heavy-atom candidate without a measured hydrogen angle.</p>}
+    {(!!pairs.length || !!result.summary?.unverified_hidden) && <p>{formatInteractionSummary(kind, pairs, result.summary)}</p>}
+    {kind === "hbonds" && <p>* calculated from a hydrogen that is not in the file. — candidate: hydrogen position unknown. Candidate and unverified rows are not confirmed bonds and are grey in 3D. † rests on an assumption, shown when you hover over the row.</p>}
     {size > 1 && <div className="ia-row">
       <button disabled={!currentPage} onClick={() => setPage(currentPage - 1)}>Previous</button>
       <span>{currentPage + 1} / {size}</span>
@@ -126,14 +134,16 @@ function Results({ result, analysis }: { result: ResultSet; analysis: WorkbenchA
         <thead><tr>
           {header("a", names[0])}{header("b", names[1])}{header("distance", "Å")}
           {kind === "hbonds" && header("angle", "°")}
+          {kind === "hbonds" && header("method", "Basis")}
           {kind === "clashes" && header("overlap", "Overlap Å")}
         </tr></thead>
         <tbody>{sorted.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE).map((pair, i) => (
           <tr key={i} tabIndex={0} aria-selected={analysis.focused?.pair === pair}
-            title={pair.severity || "Focus pair"} onClick={() => inspect(pair)}
+            title={kind === "hbonds" ? hbondBasis(pair) : pair.severity || "Focus pair"} onClick={() => inspect(pair)}
             onKeyDown={e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); inspect(pair); } }}>
             <td>{atomLabel(pair.a)}</td><td>{atomLabel(pair.b)}</td><td>{pair.distance.toFixed(2)}</td>
-            {kind === "hbonds" && <td>{pair.angle?.toFixed(1) ?? "—"}</td>}
+            {kind === "hbonds" && <td>{pair.angle?.toFixed(1) ?? "—"}{pair.method === "calculated" && "*"}</td>}
+            {kind === "hbonds" && <td>{pair.method && HBOND_METHODS[pair.method].label.replace(" H", "")}{!!pair.assumptions?.length && " †"}</td>}
             {kind === "clashes" && <td className={pair.severity === "severe" ? "ia-severe" : ""}>{pair.overlap?.toFixed(2)}</td>}
           </tr>
         ))}</tbody>

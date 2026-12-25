@@ -27,7 +27,7 @@ import {
   type View8,
 } from "../../lib/cameraMath";
 import { findViewerGlContext, readGpuInfo, type GpuDiagnosticInfo } from "../../lib/gpuInfo";
-import { atomLabel, type InteractionLine } from "../../lib/interactions";
+import { atomLabel, isTentativeHBond, type InteractionLine } from "../../lib/interactions";
 import {
   cameraMotionAngle,
   matchMorphAtoms,
@@ -398,7 +398,7 @@ function addDashes(shape: any, start: Position, end: Position, color: string, ra
 }
 
 function contactColor({ kind, pair }: InteractionLine): string {
-  if (kind === "hbonds") return "#22d3ee";
+  if (kind === "hbonds") return isTentativeHBond(pair) ? "#94a3b8" : "#22d3ee";
   if (kind === "saltbridges") return "#fb923c";
   return pair.severity === "severe" ? "#ff2294" : "#ff4343";
 }

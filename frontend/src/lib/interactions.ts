@@ -1,4 +1,4 @@
-import type { InteractionAtom, InteractionKind, InteractionPair, InteractionSummary, MassPropertiesResult } from "../types/api";
+import type { HBondMethod, InteractionAtom, InteractionKind, InteractionPair, InteractionSummary, MassPropertiesResult } from "../types/api";
 
 export type InteractionLine = { kind: InteractionKind; pair: InteractionPair };
 export const INTERACTION_LIMIT = 750;
@@ -46,15 +46,46 @@ function csvField(value: string | number | null | undefined): string {
   return /[,"\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 
+export const HBOND_METHODS: Record<HBondMethod, { label: string; detail: string }> = {
+  explicit: { label: "explicit H", detail: "Hydrogen present in the file. It may be modelled rather than experimentally observed" },
+  calculated: { label: "calculated H", detail: "Hydrogen placed from the heavy-atom geometry, not present in the file" },
+  candidate: { label: "candidate", detail: "Not a confirmed bond: the hydrogen position is unknown, so there is no angle. The heavy-atom geometry only allows a bond" },
+  unverified: { label: "unverified", detail: "Not a confirmed bond: the residue chemistry is unknown, so donor and acceptor are not established" },
+};
+
+const HBOND_ASSUMPTIONS: Record<string, string> = {
+  rotatable_hydrogen: "rotatable hydrogen",
+  water_orientation: "water orientation",
+  his_tautomer: "histidine protonation",
+  terminal_amine: "N-terminal amine",
+  hydrogens_incomplete: "hydrogens incomplete",
+  missing_atoms: "missing atoms",
+  ligand_chemistry: "unknown residue chemistry",
+  sulfur: "weak sulfur bond",
+  direction: "either atom may donate",
+};
+
+/** Candidate and unverified contacts are possible bonds only, and are drawn apart from the others. */
+export function isTentativeHBond(pair: InteractionPair): boolean {
+  return pair.method === "candidate" || pair.method === "unverified";
+}
+
+/** Method and assumptions of an H-bond row in plain words, for tooltips. */
+export function hbondBasis(pair: InteractionPair): string {
+  if (!pair.method) return "";
+  const notes = (pair.assumptions ?? []).map((a) => HBOND_ASSUMPTIONS[a] ?? a);
+  return HBOND_METHODS[pair.method].detail + (notes.length ? `. Depends on: ${notes.join(", ")}` : "");
+}
+
 export function interactionCsv(kind: InteractionKind, pairs: InteractionPair[]): string {
   const header = {
-    hbonds: "donor_session,donor,acceptor_session,acceptor,distance_A,angle_deg",
+    hbonds: "donor_session,donor,acceptor_session,acceptor,distance_A,angle_deg,h_distance_A,method,assumptions,category",
     clashes: "session_a,atom_a,session_b,atom_b,distance_A,overlap_A,severity",
     saltbridges: "acidic_session,acidic_atom,basic_session,basic_atom,distance_A",
   };
   const rows = [header[kind]];
-  for (const { a, b, distance, angle, overlap, severity } of pairs) {
-    const extra = kind === "hbonds" ? [angle] : kind === "clashes" ? [overlap, severity] : [];
+  for (const { a, b, distance, angle, overlap, severity, h_distance, method, assumptions, category } of pairs) {
+    const extra = kind === "hbonds" ? [angle, h_distance, method, assumptions?.join(";"), category] : kind === "clashes" ? [overlap, severity] : [];
     rows.push([a.sid, atomLabel(a), b.sid, atomLabel(b), distance, ...extra].map(csvField).join(","));
   }
   return rows.join("\r\n") + "\r\n";
@@ -80,8 +111,11 @@ export function formatInteractionSummary(
 ): string {
   const title = INTERACTION_TITLES[kind];
   const count = summary?.count ?? pairs.length;
-  if (!count) return `${title} · 0 pairs`;
   const quantity = (n: number, noun: string) => `${n.toLocaleString()} ${noun}${n === 1 ? "" : "s"}`;
+  const hidden = summary?.unverified_hidden
+    ? ` · ${quantity(summary.unverified_hidden, "contact")} with unknown residue chemistry not listed (include_unverified=on)`
+    : "";
+  if (!count) return `${title} · 0 pairs${hidden}`;
   const amount = kind === "saltbridges"
     ? `${quantity(summary?.residue_pairs ?? countResiduePairs(pairs), "residue pair")}, ${quantity(count, "atom pair")}`
     : quantity(count, "pair");
@@ -106,8 +140,10 @@ export function formatInteractionSummary(
       const his = summary?.his_pairs ?? pairs.filter((p) => HIS_NAMES.has(p.b.resname)).length;
       if (his > 0) details.push(`${his} HIS`);
     } else if (kind === "hbonds") {
-      const withAngle = summary?.with_angle ?? pairs.filter((p) => p.angle != null).length;
-      if (withAngle > 0) details.push(`${withAngle} with angle`);
+      for (const method of Object.keys(HBOND_METHODS) as HBondMethod[]) {
+        const n = summary?.[method] ?? pairs.filter((p) => p.method === method).length;
+        if (n > 0) details.push(`${n} ${HBOND_METHODS[method].label}`);
+      }
     }
     const minD =
       summary?.min_distance ?? pairs.reduce((m, p) => Math.min(m, p.distance), Infinity);
@@ -117,7 +153,7 @@ export function formatInteractionSummary(
       details.push(`min ${minD.toFixed(2)} Å, mean ${meanD.toFixed(2)} Å`);
     }
   }
-  return `${title} · ${amount} (${details.join("; ")})`;
+  return `${title} · ${amount} (${details.join("; ")})${hidden}`;
 }
 
 export function formatMassPropertiesSummary(res: MassPropertiesResult, label?: string): string {
