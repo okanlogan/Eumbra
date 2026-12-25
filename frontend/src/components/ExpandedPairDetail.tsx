@@ -9,7 +9,7 @@ const f2 = (v: number | null | undefined) => (typeof v === "number" && Number.is
 
 function Chip({ label, value, cls, title }: { label: string; value: string; cls: string; title?: string }) {
   return (
-    <span title={title} className="inline-flex items-baseline gap-1 rounded border border-line bg-raised px-2 py-0.5 text-[11px]">
+    <span title={title} className="inline-flex items-baseline gap-1 rounded-[var(--radius-sm)] bg-well px-2 py-0.5 text-[11px] ring-1 ring-inset ring-hairline">
       <span className="text-[10px] text-ink-3">{label}</span>
       <strong className={`font-medium ${cls}`}><Readout value={value} /></strong>
     </span>
@@ -83,7 +83,7 @@ export default function ExpandedPairDetail({
     <div
       ref={rootRef}
       style={fitWidth ? { width: fitWidth } : undefined}
-      className="sticky left-4 rounded-lg border border-line bg-panel p-3"
+      className="sticky left-4 rounded-[var(--radius-lg)] bg-panel p-3 ring-1 ring-inset ring-hairline shadow-[var(--shadow-raised)]"
       data-testid={`pair-detail-${row.pair_id}`}
     >
       <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
@@ -113,14 +113,14 @@ export default function ExpandedPairDetail({
           />
           {diverged ? (
             <span
-              className="rounded border border-warn/30 bg-warn/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-warn"
+              className="rounded-full bg-warn/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-warn ring-1 ring-inset ring-warn/30"
               title="USalign's TM-maximising chain permutation differs from the RMSD-minimising one."
             >
               TM {tmMap} ≠ RMSD {rmsdMap}
             </span>
           ) : (
-            <span className="font-mono text-[10px] text-ink-3" title="Chain mapping (TM and RMSD agree)">
-              {tmMap}
+            <span className="font-mono text-[10px] text-ink-3" title={tmMap ? "Chain mapping (TM and RMSD agree)" : "RMSD mapping only"}>
+              {tmMap || (rmsdMap ? `RMSD: ${rmsdMap}` : "—")}
             </span>
           )}
         </div>
@@ -130,7 +130,7 @@ export default function ExpandedPairDetail({
             data-testid={`save-corrected-${row.pair_id}`}
             onClick={onSaveCorrected}
             title={`Relabel the model's chains to the native IDs using the RMSD-optimal mapping (${rmsdMap || "—"}); swaps handled atomically, coordinates and HETATMs unchanged.`}
-            className="inline-flex items-center gap-1 rounded border border-line bg-raised px-2 py-1 font-medium text-ink hover:border-copper"
+            className="inline-flex h-7 items-center gap-1 rounded-[var(--radius-sm)] bg-raised px-2 font-medium text-ink-2 ring-1 ring-inset ring-hairline hover:bg-lift hover:text-ink"
           >
             <Download className="h-3 w-3" />
             Save *_corrected.pdb…
@@ -139,7 +139,7 @@ export default function ExpandedPairDetail({
             type="button"
             data-testid={`open-corrected-${row.pair_id}`}
             onClick={onOpenCorrected}
-            className="inline-flex items-center gap-1 rounded bg-copper-lo px-2 py-1 font-medium text-ink hover:bg-copper-md"
+            className="inline-flex h-7 items-center gap-1 rounded-[var(--radius-sm)] bg-copper px-2 font-medium text-canvas hover:bg-copper-hi"
           >
             <Box className="h-3 w-3" />
             Open Corrected in Fovea 3D
@@ -149,9 +149,9 @@ export default function ExpandedPairDetail({
       {note && <div className="mb-2 text-[10px] text-ok">{note}</div>}
 
       <div className="flex flex-wrap items-start gap-3">
-        <div className="min-w-0 flex-[1_1_480px] overflow-x-auto rounded border border-line">
+        <div className="min-w-0 flex-[1_1_480px] overflow-x-auto rounded-[var(--radius-md)] bg-well ring-1 ring-inset ring-hairline">
           <table className="w-full text-xs tabular-nums" data-testid={`per-chain-table-${row.pair_id}`}>
-            <thead className="bg-well text-ink-2">
+            <thead className="bg-raised text-[11px] text-ink-2">
               <tr>
                 <th className={th}>Model</th>
                 <th className={`${th} text-emerald-400`}>{diverged ? "TM map" : "Native"}</th>
@@ -163,7 +163,7 @@ export default function ExpandedPairDetail({
                 <th className={th}>Pruned</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-line-soft whitespace-nowrap text-ink">
+            <tbody className="divide-y divide-hairline-soft whitespace-nowrap text-ink">
               {rows.map((r) => (
                 <tr key={r.model} className="hover:bg-raised">
                   <td className="px-2 py-1 font-mono font-medium">{r.model}</td>

@@ -13,7 +13,7 @@ import gemmi
 import numpy as np
 
 from .chemformats import covalent_radius, vdw_radius
-from .geometry import bond_angle, dihedral_angle
+from .geometry import bond_angle, dihedral_angle, mass_properties
 
 
 def _blank(value: str) -> str:
@@ -61,7 +61,11 @@ class AtomScene:
         for sid, st in structures.items():
             if not len(st):
                 raise ValueError("The selected structure is empty.")
-            for chain in st[0]:
+            src = st
+            if any(res.entity_type == gemmi.EntityType.Unknown for ch in st[0] for res in ch):
+                src = st.clone()
+                src.setup_entities()
+            for chain in src[0]:
                 self.model.add_chain(chain)
                 owners.append(sid)
         self.sites: list[_Site] = []
@@ -174,6 +178,8 @@ _VDW = {"H": 1.20, "D": 1.20, "B": 1.92, "C": 1.70, "N": 1.55, "O": 1.52,
         "BR": 1.85, "I": 1.98}
 _POLAR = {"N", "O", "S", "F"}
 _ACID = {"ASP": {"OD1", "OD2"}, "GLU": {"OE1", "OE2"}}
+# HIS plus the Amber/CHARMM names for its protonated form. HID/HIE/HSD/HSE are explicitly neutral.
+_HIS = {"HIS", "HIP", "HSP"}
 _BASE = {"LYS": {"NZ"}, "ARG": {"NH1", "NH2", "NE"}}
 
 
@@ -258,6 +264,18 @@ def _base(s: _Site, include_his: bool) -> bool:
             or (include_his and s.resname == "HIS" and s.name in {"ND1", "NE2"}))
 
 
+def _salt_roles(sites: list[_Site], include_his: bool) -> tuple[list[bool], list[bool]]:
+    """Mark acidic and basic salt-bridge sites. H-bond roles keep using _acid and _base."""
+    terminal = {s.residue for s in sites if s.name == "OXT"}
+    # The PDB component HIP is phosphohistidine, while Amber uses HIP for protonated HIS.
+    phosphorylated = {s.residue for s in sites if s.element == "P"}
+    # Both oxygens of a terminal (or acetate-like) carboxylate share the charge.
+    acid = [_acid(s) or (s.name == "O" and s.residue in terminal) for s in sites]
+    base = [_base(s, False) or (include_his and s.resname in _HIS and s.name in {"ND1", "NE2"}
+                                and s.residue not in phosphorylated) for s in sites]
+    return acid, base
+
+
 def _can_accept(s: _Site) -> bool:
     if s.atom.charge > 0 or _base(s, False):
         return False
@@ -309,15 +327,18 @@ def _hbond(scene, graph, i, j, min_angle):
 
 def detect_interactions(scene: AtomScene, mode: str, left: np.ndarray, right: np.ndarray, *,
                         cutoff: float | None = None, angle: float = 120.0, overlap: float = 0.4,
-                        inter_chain: bool = False, exclude_14: bool = False,
+                        inter_chain: bool = False, exclude_14: bool | None = None,
                         include_his: bool = False) -> list[dict]:
     sites = scene.sites
+    if exclude_14 is None:
+        exclude_14 = mode in ("hbonds", "clashes")
     if cutoff is None:
         cutoff = 4.0 if mode == "saltbridges" else 3.5
     if mode == "hbonds":
         eligible = np.array([s.element in _POLAR for s in sites])
     elif mode == "saltbridges":
-        eligible = np.array([_acid(s) or _base(s, include_his) for s in sites])
+        acid, base = _salt_roles(sites, include_his)
+        eligible = np.logical_or(acid, base)
     elif mode == "clashes":
         eligible = np.ones(len(sites), dtype=bool)
     else:
@@ -348,9 +369,10 @@ def detect_interactions(scene: AtomScene, mode: str, left: np.ndarray, right: np
                 row.update(overlap=float(overlaps[k]),
                            severity="severe" if overlaps[k] >= 0.60 - 1e-12 else "moderate")
             elif mode == "saltbridges":
-                if _acid(b):
-                    a, b = b, a
-                if not (_acid(a) and _base(b, include_his)):
+                if acid[y]:
+                    x, y, a, b = y, x, b, a
+                # A bridge joins two residues, so skip a side chain near its own carboxylate.
+                if not (acid[x] and base[y]) or a.residue == b.residue:
                     continue
             else:
                 match = _hbond(scene, graph, x, y, angle)
@@ -360,3 +382,186 @@ def detect_interactions(scene: AtomScene, mode: str, left: np.ndarray, right: np
                 a, b = sites[donor], sites[acceptor]
             pairs.append(dict(a=a.describe(), b=b.describe(), **row))
     return pairs
+
+
+def summarize_interactions(mode: str, pairs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute concise summary statistics for detected interaction pairs."""
+    count = len(pairs)
+    inter = sum(1 for p in pairs if p["a"]["sid"] != p["b"]["sid"] or p["a"]["chain"] != p["b"]["chain"])
+    distances = [float(p["distance"]) for p in pairs]
+    summary: dict[str, Any] = {
+        "count": count,
+        "inter_chain": inter,
+        "intra_chain": count - inter,
+        "min_distance": round(min(distances), 3) if distances else None,
+        "mean_distance": round(sum(distances) / count, 3) if distances else None,
+    }
+    if mode == "clashes":
+        severe = sum(1 for p in pairs if p.get("severity") == "severe")
+        overlaps = [float(p["overlap"]) for p in pairs if p.get("overlap") is not None]
+        summary.update(
+            severe=severe,
+            moderate=count - severe,
+            max_overlap=round(max(overlaps), 3) if overlaps else None,
+        )
+    elif mode == "hbonds":
+        with_angle = sum(1 for p in pairs if p.get("angle") is not None)
+        summary.update(with_angle=with_angle, heavy_only=count - with_angle)
+    elif mode == "saltbridges":
+        def _res_key(atom: dict[str, Any]):
+            return (atom["sid"], atom["chain"], atom["seq"], atom.get("icode", ""))
+
+        summary.update(
+            # One ASP-ARG bridge can hold up to four atom pairs.
+            residue_pairs=len({(_res_key(p["a"]), _res_key(p["b"])) for p in pairs}),
+            his_pairs=sum(1 for p in pairs if p["b"].get("resname") in _HIS),
+            acidic_residues=len({_res_key(p["a"]) for p in pairs}),
+            basic_residues=len({_res_key(p["b"]) for p in pairs}),
+        )
+    return summary
+
+
+_POLYMER_BACKBONE_ATOMS = ("CA", "P", "C4'", "C4*", "O3'", "O3*")
+
+
+def _linked_to_polymer_neighbor(chain: gemmi.Chain, ri: int, res: gemmi.Residue) -> bool:
+    """Check peptide (C-N) or phosphodiester (O3'-P) bond to an adjacent residue in `chain`."""
+    pairs = (("C", "N"), ("O3'", "P"), ("O3*", "P"))
+    if ri > 0:
+        prev = chain[ri - 1]
+        for prev_name, curr_name in pairs:
+            a1 = prev.find_atom(prev_name, "*")
+            a2 = res.find_atom(curr_name, "*")
+            if a1 is not None and a2 is not None and a1.pos.dist(a2.pos) <= 2.2:
+                return True
+    if ri + 1 < len(chain):
+        nxt = chain[ri + 1]
+        for curr_name, next_name in pairs:
+            a1 = res.find_atom(curr_name, "*")
+            a2 = nxt.find_atom(next_name, "*")
+            if a1 is not None and a2 is not None and a1.pos.dist(a2.pos) <= 2.2:
+                return True
+    return False
+
+
+def _is_hetero_residue(
+    chain: gemmi.Chain, ri: int, res: gemmi.Residue, poly_subchain: str | None
+) -> bool:
+    """True for non-water, non-polymer hetero ligands/ions; False for polymer residues (incl. MSE/SEP/TPO)."""
+    if res.is_water():
+        return False
+    if res.entity_type == gemmi.EntityType.Polymer:
+        if res.het_flag != "H":
+            return False
+        tr = gemmi.find_tabulated_residue(res.name.strip().upper())
+        if tr.is_amino_acid() or tr.is_nucleic_acid():
+            return False
+        has_backbone = any(res.find_atom(a, "*") is not None for a in _POLYMER_BACKBONE_ATOMS) or (
+            res.find_atom("N", "*") is not None and res.find_atom("C", "*") is not None
+        )
+        if has_backbone or _linked_to_polymer_neighbor(chain, ri, res):
+            return False
+        return True
+    if res.entity_type == gemmi.EntityType.Unknown:
+        return (res.het_flag == "H") and not (poly_subchain and res.subchain == poly_subchain)
+    return True
+
+
+def _mean_occupancy(atoms) -> float:
+    occs = [a.occ if math.isfinite(a.occ) else 0.0 for a in atoms]
+    return sum(occs) / len(occs)
+
+
+def _deduplicate_altlocs(scene: AtomScene, selected: np.ndarray) -> list[int]:
+    """Keep one residue variant per site, then one conformer per logical atom.
+
+    Ranking is by mean occupancy (ties: first altloc). Atoms missing from the preferred
+    conformer fall back to their next-best one, so no logical atom is lost.
+    """
+    residues: dict[tuple, list[int]] = defaultdict(list)
+    for raw_idx in np.flatnonzero(selected):
+        idx = int(raw_idx)
+        site = scene.sites[idx]
+        ci, ri = site.residue
+        sub_key: str | int = scene.model[ci][ri].subchain or ri
+        residues[(ci, site.seq, site.icode, sub_key, site.resname)].append(idx)
+
+    # Microheterogeneity (e.g. SER/THR): fully alternate residues with disjoint altlocs at one
+    # site. Anything else sharing a number (a ligand, a water) is a separate residue.
+    variants: dict[tuple, list[tuple]] = defaultdict(list)
+    for key, group in residues.items():
+        ris = {scene.sites[i].residue for i in group}
+        atoms = [a for ci, ri in ris for a in scene.model[ci][ri]]
+        altlocs = {_blank(a.altloc) for a in atoms}
+        if "" not in altlocs:
+            variants[key[:3]].append((-_mean_occupancy(atoms), min(altlocs), altlocs, key))
+    for options in variants.values():
+        winners: list[set[str]] = []
+        for _, _, altlocs, key in sorted(options, key=lambda o: o[:2]):
+            if any(altlocs.isdisjoint(w) for w in winners):
+                del residues[key]
+            else:
+                winners.append(altlocs)
+
+    deduped: list[int] = []
+    for group in residues.values():
+        conformers: dict[str, list[gemmi.Atom]] = defaultdict(list)
+        names: dict[str, list[int]] = defaultdict(list)
+        for i in group:
+            conformers[scene.sites[i].altloc].append(scene.sites[i].atom)
+            names[scene.sites[i].name].append(i)
+        rank = {alt: (-_mean_occupancy(atoms), alt) for alt, atoms in conformers.items()}
+        for same in names.values():
+            if len(same) > 1 and any(scene.sites[i].altloc for i in same):
+                deduped.append(min(same, key=lambda i: (rank[scene.sites[i].altloc], i)))
+            else:
+                deduped.extend(same)
+    return sorted(deduped)
+
+
+def compute_mass_properties(
+    scene: AtomScene,
+    selected: np.ndarray,
+    *,
+    include_solvent: bool = False,
+    include_hetero: bool = False,
+) -> dict[str, Any]:
+    """Compute mass-weighted CoM, Rg, and inertia tensor with altloc dedup and solvent/hetero filtering."""
+    poly_subchains: list[str | None] = []
+    for ch in scene.model:
+        poly = ch.get_polymer()
+        poly_subchains.append(poly.subchain_id() if len(poly) > 0 else None)
+
+    kept: list[int] = []
+    masses: list[float] = []
+    excluded_solvent = 0
+    excluded_hetero = 0
+    for idx in _deduplicate_altlocs(scene, selected):
+        site = scene.sites[idx]
+        ci, ri = site.residue
+        chain = scene.model[ci]
+        res = chain[ri]
+        is_water = res.is_water()
+        is_het = _is_hetero_residue(chain, ri, res, poly_subchains[ci])
+        if is_water and not include_solvent:
+            excluded_solvent += 1
+            continue
+        if is_het and not include_hetero:
+            excluded_hetero += 1
+            continue
+        kept.append(idx)
+        el = site.atom.element
+        masses.append(float(el.weight) if el.atomic_number > 0 and el.weight > 0 else 0.0)
+    if not kept:
+        raise ValueError(
+            "No atoms matched after filtering"
+            f" (excluded {excluded_solvent} solvent, {excluded_hetero} hetero atom(s))."
+        )
+    result = mass_properties(scene.xyz[kept], np.asarray(masses, dtype=np.float64))
+    result.update(
+        include_solvent=include_solvent,
+        include_hetero=include_hetero,
+        excluded_solvent=excluded_solvent,
+        excluded_hetero=excluded_hetero,
+    )
+    return result

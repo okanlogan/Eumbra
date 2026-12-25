@@ -1,4 +1,14 @@
-import { layerOwner, patchAtomStyle, styleChanges } from "../../lib/viewerStyle";
+import { atomOpacityStyle, layerOwner, patchAtomStyle, styleChanges } from "../../lib/viewerStyle";
+import { cartoonSelection, modelParseOptions, prepareCartoonBackbone, redundantConformers } from "../../lib/cartoonContinuity";
+import { cartoonSecondaryStructure, secondaryStructureLookup } from "../../lib/secondaryStructure";
+import {
+  COULOMB_NEUTRAL_COLOR,
+  computeCoulombPotentials,
+  coulombColor,
+  parsePqrAtoms,
+  type CoulombResult,
+} from "../../lib/coulomb";
+import { isThemeBackdrop } from "../../lib/viewerBackground";
 import { memo, forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import * as $3Dmol from "3dmol";
@@ -18,6 +28,14 @@ import {
 } from "../../lib/cameraMath";
 import { findViewerGlContext, readGpuInfo, type GpuDiagnosticInfo } from "../../lib/gpuInfo";
 import { atomLabel, type InteractionLine } from "../../lib/interactions";
+import {
+  cameraMotionAngle,
+  matchMorphAtoms,
+  nextTourLeg,
+  smoothstep,
+  type CameraMotion,
+} from "../../lib/movie";
+import { applyMorphFrame, buildMorphPlan, type MorphPlan } from "../../lib/morph";
 import {
   measurementLabel,
   measurementObjectIds,
@@ -65,6 +83,15 @@ export type { DistanceMeasurement } from "../../lib/measurements";
 export type { GpuDiagnosticInfo } from "../../lib/gpuInfo";
 export { classifyGpuRenderer } from "../../lib/gpuInfo";
 
+export interface MorphInfo {
+  matched: number;
+  firstTotal: number;
+  secondTotal: number;
+  traceRmsd: number;
+  /** Domains and ligands that move as rigid units. */
+  bodies: number;
+}
+
 export interface WorkbenchViewerHandle {
   previewLayer: (sid: string, layer: WorkbenchRepLayer) => void;
   zoomTo: (spec?: Record<string, any>, sessionId?: string) => void;
@@ -73,9 +100,20 @@ export interface WorkbenchViewerHandle {
   resetView: () => void;
   turn: (axis: "x" | "y" | "z", degrees: number) => void;
   move: (axis: "x" | "y" | "z", amount: number) => void;
-  toggleRock: () => boolean;
+  /** Start continuous rock/roll, or stop it when the same motion is running. Returns whether it runs. */
+  toggleMotion: (motion: CameraMotion) => boolean;
+  stopMotion: () => boolean;
+  /** Fly through camera views with the standard camera animation until done or interrupted. */
+  playCameraTour: (views: number[][], legMs: number, loop: boolean) => void;
+  stopCameraTour: () => boolean;
+  /** Draw a transient overlay model that morphs the first object into the second. */
+  startMorph: (firstSid: string, secondSid: string) => MorphInfo;
+  setMorphFraction: (t: number) => void;
+  clearMorph: () => void;
   clip: (mode: "slab" | "near" | "far", value: number) => void;
   getView: () => number[];
+  /** End point of the running camera animation, or null when the camera is at rest. */
+  getAnimationTarget: () => number[] | null;
   setView: (vals: number[]) => void;
   animateView: (vals: number[], durationMs?: number) => void;
   setBackground: (hex: string) => void;
@@ -148,9 +186,12 @@ function plddtColor(atom: any): string {
   return "#FF7D45";
 }
 
+/** Deep, high-contrast axis colours for the gizmo in daylight themes. */
+const DAYLIGHT_AXIS_COLORS = { x: "#c42b26", y: "#1a7a36", z: "#1a5bb8" } as const;
+
 function isLightBg(hex: string): boolean {
   const clean = (hex || "").trim().toLowerCase();
-  return clean === "#ffffff" || clean === "#f8fafc";
+  return clean === "#ffffff" || clean === "#f8fafc" || isThemeBackdrop(clean);
 }
 
 function applyDepthFog(viewer: any, hexBg: string): void {
@@ -167,7 +208,8 @@ function applyDepthFog(viewer: any, hexBg: string): void {
 
 function buildLayerColorProps(
   layer: WorkbenchRepLayer,
-  obj: WorkbenchObject
+  obj: WorkbenchObject,
+  coulomb?: CoulombResult | null
 ): Record<string, any> {
   const selLow = layer.selection.trim().toLowerCase();
   const isHetLayer =
@@ -197,6 +239,26 @@ function buildLayerColorProps(
       return { colorscheme: { prop: "b", gradient: "roygb", min: 0, max: 100 } };
     case "plddt":
       return { colorfunc: plddtColor };
+    case "coulomb": {
+      // Explicitly scope Coulombic ESP coloring to surface representations.
+      if (layer.method !== "surface") {
+        return obj.session.editable
+          ? {
+              colorfunc: makePymolChainColorFunc(
+                obj.paletteIndex,
+                obj.session.chains.map((c) => c.name)
+              ),
+            }
+          : { colorscheme: "default" };
+      }
+      if (!coulomb || !coulomb.hasCharges) {
+        return { color: COULOMB_NEUTRAL_COLOR };
+      }
+      const { scaleMin, scaleMax } = coulomb;
+      return {
+        colorfunc: (atom: any) => coulombColor(Number(atom?.properties?.coulomb ?? 0), scaleMin, scaleMax),
+      };
+    }
     case "bfactor_thermal": {
       // Data-driven range (experimental B-factors are not 0-100): blue = rigid, red = mobile.
       const bf = obj.session.bfactor;
@@ -211,31 +273,22 @@ function buildLayerColorProps(
   }
 }
 
-function syncModelSecondaryStructure(glModel: any, chains: EditorChain[]): void {
+function cartoonQualityFor(atomCount: number): number {
+  return atomCount > 10000 ? 6 : atomCount > 4000 ? 10 : 14;
+}
+
+function syncModelSecondaryStructure(glModel: any, chains: EditorChain[], atomIcodes?: Record<string, string>): void {
   if (!chains || chains.length === 0) return;
-  const ssLookup = new Map<string, string>();
-  const seqLookup = new Map<string, string>();
-  let anySs = false;
-  for (const ch of chains) {
-    const chKey = ch.name.trim();
-    for (const r of ch.residues) {
-      if (!r.ss) continue;
-      anySs = true;
-      const mapped = r.ss === "H" || r.ss === "G" ? "h" : r.ss === "E" ? "s" : "c";
-      const ic = (r.icode || "").trim();
-      ssLookup.set(`${chKey}:${r.seq}:${ic}`, mapped);
-      seqLookup.set(`${chKey}:${r.seq}`, mapped);
-    }
-  }
-  if (!anySs) return;
+  const lookup = secondaryStructureLookup(chains);
   try {
     const atoms = glModel.selectedAtoms({});
     for (const atom of atoms) {
+      if (atomIcodes && atom.serial in atomIcodes) atom.icode = atomIcodes[atom.serial];
       const ch = String(atom?.chain || "").trim();
       const resi = Number(atom?.resi);
       const ic = String(atom?.icode || "").trim();
-      const mapped = ssLookup.get(`${ch}:${resi}:${ic}`) || seqLookup.get(`${ch}:${resi}`);
-      if (mapped) atom.ss = mapped;
+      const code = lookup(ch, resi, ic);
+      if (code) atom.ss = cartoonSecondaryStructure(code);
     }
   } catch {
     // ignore if selectedAtoms fails
@@ -394,17 +447,30 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
     const axisCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const menuRef = useRef<HTMLDivElement | null>(null);
     const viewerRef = useRef<any>(null);
-    const glModelsRef = useRef<Map<string, { glModel: any; version: number; clickable?: boolean }>>(new Map());
+  const glModelsRef = useRef<Map<string, { glModel: any; version: number; ssChains?: EditorChain[]; clickable?: boolean }>>(new Map());
     const renderGenRef = useRef(0);
     const layerUpdates = useRef(new Map<string, Map<string, (layer: WorkbenchRepLayer) => boolean>>());
-    const rockRafRef = useRef<number | null>(null);
-    const rockActiveRef = useRef(false);
+    const coulombCacheRef = useRef(
+      new Map<string, { version: number; data: string; result: CoulombResult }>()
+    );
+    const motionRef = useRef<{ motion: CameraMotion; raf: number } | null>(null);
+    const tourActiveRef = useRef(false);
+    const isActiveRef = useRef(isActive);
+    isActiveRef.current = isActive;
+    const morphRef = useRef<{
+      glModel: any;
+      atoms: any[];
+      plan: MorphPlan;
+      /** Source styles at start; the sources themselves are hidden (unstyled) while morphing. */
+      styles: Map<any, any[]>;
+    } | null>(null);
     const spinRafRef = useRef<number | null>(null);
     const spinActiveRef = useRef(false);
     const flickTrackingRef = useRef(false);
     const flickSamplesRef = useRef<QuatSample[]>([]);
     const flickCleanupRef = useRef<(() => void) | null>(null);
     const animRafRef = useRef<number | null>(null);
+    const animTargetRef = useRef<View8 | null>(null);
     const slabChangedRef = useRef(false);
     const rightDownPosRef = useRef<{ x: number; y: number } | null>(null);
     const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
@@ -456,6 +522,10 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
       const cy = size * 0.5;
       const len = 30;
       const lightBg = isLightBg(bgColorRef.current);
+      // Daylight themes over a light backdrop: deep solid axis colours, bold labels, no halo.
+      // Dark Espresso (and any dark backdrop) keeps the original rendering below untouched.
+      const daylight =
+        lightBg && typeof document !== "undefined" && document.documentElement.dataset.themeTone === "light";
       const labelHalo = lightBg ? "rgba(255, 255, 255, 0.9)" : "rgba(8, 6, 5, 0.88)";
 
       const drawOriginSphere = () => {
@@ -480,8 +550,8 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         const pal = AXIS_PALETTE[ax.id];
         const depth = (rz + 1) * 0.5; // 0 = away, 1 = toward camera
         const proj2d = Math.hypot(rx, ry);
-        const color = lerpRgb(pal.back, pal.front, depth);
-        const alpha = 0.58 + depth * 0.42;
+        const color = daylight ? DAYLIGHT_AXIS_COLORS[ax.id] : lerpRgb(pal.back, pal.front, depth);
+        const alpha = daylight ? 0.72 + depth * 0.28 : 0.58 + depth * 0.42;
 
         const tipX = cx + rx * len;
         const tipY = cy - ry * len;
@@ -503,7 +573,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
           ctx.moveTo(cx, cy);
           ctx.lineTo(baseX, baseY);
           ctx.strokeStyle = color;
-          ctx.lineWidth = 2.1 + depth * 1.05;
+          ctx.lineWidth = daylight ? 2.4 + depth * 0.9 : 2.1 + depth * 1.05;
           ctx.lineCap = "round";
           ctx.stroke();
 
@@ -533,15 +603,22 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
           lx = cx + (rz >= 0 ? 8.5 : -8.5);
           ly = cy + 9.5;
         }
-        ctx.font = "700 11px Consolas, ui-monospace, monospace";
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        ctx.lineWidth = 2.6;
-        ctx.lineJoin = "round";
-        ctx.strokeStyle = labelHalo;
-        ctx.strokeText(ax.id, lx, ly);
-        ctx.fillStyle = lightBg ? color : pal.label;
-        ctx.fillText(ax.id, lx, ly);
+        if (daylight) {
+          ctx.globalAlpha = 1;
+          ctx.font = "700 12px Consolas, ui-monospace, monospace";
+          ctx.fillStyle = DAYLIGHT_AXIS_COLORS[ax.id];
+          ctx.fillText(ax.id, lx, ly);
+        } else {
+          ctx.font = "700 11px Consolas, ui-monospace, monospace";
+          ctx.lineWidth = 2.6;
+          ctx.lineJoin = "round";
+          ctx.strokeStyle = labelHalo;
+          ctx.strokeText(ax.id, lx, ly);
+          ctx.fillStyle = lightBg ? color : pal.label;
+          ctx.fillText(ax.id, lx, ly);
+        }
         ctx.restore();
       };
 
@@ -575,16 +652,35 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
       flickCleanupRef.current = null;
     };
 
-    const stopRock = () => {
-      rockActiveRef.current = false;
-      if (rockRafRef.current !== null) {
-        cancelAnimationFrame(rockRafRef.current);
-        rockRafRef.current = null;
-      }
+    const stopMotion = (): boolean => {
+      if (!motionRef.current) return false;
+      cancelAnimationFrame(motionRef.current.raf);
+      motionRef.current = null;
+      return true;
+    };
+
+    // 3Dmol drops replaced meshes without freeing their GPU buffers, which adds up at one per frame.
+    const freeMorphGeometry = () => {
+      const free = (node: any) => {
+        node?.geometry?.dispose?.();
+        node?.children?.forEach(free);
+      };
+      free(morphRef.current?.glModel.renderedMolObj);
+    };
+
+    const clearMorph = () => {
+      freeMorphGeometry();
+      const morph = morphRef.current;
+      morphRef.current = null;
+      if (!morph || !viewerRef.current) return;
+      viewerRef.current.removeModel(morph.glModel);
+      viewerRef.current.render();
     };
 
     const cancelCameraAnim = () => {
       stopSpin();
+      tourActiveRef.current = false;
+      animTargetRef.current = null;
       if (animRafRef.current !== null) {
         cancelAnimationFrame(animRafRef.current);
         animRafRef.current = null;
@@ -593,7 +689,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
 
     const startSpin = (axis: [number, number, number], initialSpeedRadPerSec: number) => {
       stopSpin();
-      stopRock();
+      stopMotion();
       cancelCameraAnim();
       if (!viewerRef.current || initialSpeedRadPerSec <= 0) return;
       spinActiveRef.current = true;
@@ -700,11 +796,16 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
 
     const animateToView = (
       targetView: View8,
-      opts: { durationMs?: number; targetSlab?: [number, number] } = {}
+      opts: {
+        durationMs?: number;
+        targetSlab?: [number, number];
+        easing?: (t: number) => number;
+        onDone?: () => void;
+      } = {}
     ) => {
       const viewer = viewerRef.current;
       if (!viewer) return;
-      stopRock();
+      stopMotion();
       cancelCameraAnim();
 
       const startView = readNormalizedView(viewer);
@@ -727,7 +828,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         const v = viewerRef.current;
         if (!v) return;
         const clampedT = Math.min(1, Math.max(0, rawT));
-        const eased = easeOutCubic(clampedT);
+        const eased = (opts.easing ?? easeOutCubic)(clampedT);
         const frameView = interpolateView(startView, targetView, eased);
 
         if (hasLookOffset && (v as any).lookingAt && (v as any).camera?.lookAt) {
@@ -752,18 +853,22 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
       const step = (now: number) => {
         if (!viewerRef.current) {
           animRafRef.current = null;
+          animTargetRef.current = null;
           return;
         }
         const rawT = (now - t0) / durationMs;
         if (rawT >= 1) {
           animRafRef.current = null;
+          animTargetRef.current = null;
           applyFrame(1);
+          opts.onDone?.();
           return;
         }
         applyFrame(rawT);
         animRafRef.current = requestAnimationFrame(step);
       };
 
+      animTargetRef.current = targetView;
       animRafRef.current = requestAnimationFrame(step);
     };
 
@@ -994,12 +1099,14 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         containerEl.removeEventListener("wheel", handleWheel, { capture: true });
         stopSpin();
         clearFlickTracking();
-        stopRock();
+        stopMotion();
+        morphRef.current = null;
         cancelCameraAnim();
         if (resizeRaf !== null) cancelAnimationFrame(resizeRaf);
         resizeRaf = null;
         scheduleResizeRef.current = null;
         layerUpdates.current.clear();
+        coulombCacheRef.current.clear();
         previousScene.current = null;
         ro.disconnect();
         glModelsRef.current.clear();
@@ -1021,6 +1128,10 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         clearFlickTracking();
       }
     }, [isActive, objects.length, spinInertia]);
+
+    useEffect(() => {
+      if (objects.length === 0) stopMotion();
+    }, [objects.length]);
 
     useEffect(() => {
       const onVisibility = () => {
@@ -1113,6 +1224,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         if (!currentIds.has(sid)) {
           viewer.removeModel(entry.glModel);
           glModelsRef.current.delete(sid);
+          coulombCacheRef.current.delete(sid);
         }
       }
 
@@ -1127,12 +1239,18 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
             addedNewModel = true;
           }
           const atomCount = obj.session.counts?.atoms ?? 0;
-          const cartoonQuality = atomCount > 10000 ? 6 : atomCount > 4000 ? 10 : 14;
-          const glModel = viewer.addModel(obj.session.data, obj.session.format, {
-            cartoonQuality,
-          });
-          syncModelSecondaryStructure(glModel, obj.session.chains);
-          glModelsRef.current.set(sid, { glModel, version: obj.version });
+          const glModel = viewer.addModel(
+            obj.session.data, obj.session.format, modelParseOptions(obj.session.format, cartoonQualityFor(atomCount))
+          );
+          const hiddenConformers = redundantConformers(glModel.selectedAtoms({}));
+          if (hiddenConformers.length > 0) glModel.removeAtoms(hiddenConformers);
+          syncModelSecondaryStructure(glModel, obj.session.chains, obj.session.atom_icodes);
+          prepareCartoonBackbone(glModel.selectedAtoms({}));
+          coulombCacheRef.current.delete(sid);
+          glModelsRef.current.set(sid, { glModel, version: obj.version, ssChains: obj.session.chains });
+        } else if (existing.ssChains !== obj.session.chains) {
+          syncModelSecondaryStructure(existing.glModel, obj.session.chains);
+          existing.ssChains = obj.session.chains;
         }
       }
 
@@ -1164,6 +1282,41 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         const showSeleDotsOnObj = Boolean(hasActiveSeleOnObj && !isRenderInertSele(seleObj));
 
         const visibleSurfaceLayers = obj.layers.filter((l) => l.visible && l.method === "surface");
+        let coulombRes: CoulombResult | null = null;
+        if (visibleSurfaceLayers.some((l) => l.colorMethod === "coulomb")) {
+          const sid = obj.session.session_id;
+          const cached = coulombCacheRef.current.get(sid);
+          if (cached && cached.version === obj.version && cached.data === obj.session.data) {
+            coulombRes = cached.result;
+          } else {
+            const glAtoms = (glModel.selectedAtoms({}) || []) as any[];
+            const isPqr = obj.session.format.toLowerCase() === "pqr";
+            const pqrAtoms = isPqr ? parsePqrAtoms(obj.session.data) : [];
+            const inputs =
+              isPqr && pqrAtoms.length > 0
+                ? pqrAtoms
+                : glAtoms.map((a) => ({
+                    x: Number(a?.x ?? 0),
+                    y: Number(a?.y ?? 0),
+                    z: Number(a?.z ?? 0),
+                    charge: Number(a?.properties?.partialCharge ?? a?.properties?.charge ?? a?.partialCharge ?? 0),
+                    radius: Number(a?.properties?.radius ?? a?.vdw ?? 1.7),
+                  }));
+            coulombRes = computeCoulombPotentials(inputs);
+            if (coulombRes.hasCharges) {
+              for (let ai = 0; ai < glAtoms.length && ai < coulombRes.potentials.length; ai += 1) {
+                const atom = glAtoms[ai];
+                if (!atom.properties) atom.properties = {};
+                atom.properties.coulomb = coulombRes.potentials[ai];
+              }
+            }
+            coulombCacheRef.current.set(sid, {
+              version: obj.version,
+              data: obj.session.data,
+              result: coulombRes,
+            });
+          }
+        }
         // Render-time only: chains drawn by a visible chain copy (e.g. `5FJV_chain_A`) are skipped
         // on the parent to avoid Z-fighting. The parent's atoms/data are never modified. A chain is
         // skipped only while the copy still sits exactly on it (after `align` moves either object,
@@ -1200,12 +1353,12 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
           }
           selSpecRef = selSpec;
 
-          const color = buildLayerColorProps(layer, obj);
+          const color = buildLayerColorProps(layer, obj, coulombRes);
           const colProps = { ...color, [layerOwner]: layer.id };
           let current = layer;
           let surfaceId: number | undefined;
           const applySurface = () => viewer.setSurfaceMaterialStyle(surfaceId, {
-            opacity: current.opacity, ...buildLayerColorProps(current, obj),
+            opacity: current.opacity, ...buildLayerColorProps(current, obj, coulombRes),
           });
           const keys = isSmallMol || layer.method === "ball_stick" ? ["stick", "sphere"] : [layer.method];
           updates.set(layer.id, next => {
@@ -1213,7 +1366,7 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
             current = next;
             if (surfaceId !== undefined) applySurface();
             else patchAtomStyle(glModel, layer.id, keys, {
-              opacity: next.opacity, ...buildLayerColorProps(next, obj),
+              ...atomOpacityStyle(next.opacity), ...buildLayerColorProps(next, obj, coulombRes),
             });
             return true;
           });
@@ -1258,11 +1411,12 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
             );
           } else if (isSmallMol || layer.method === "ball_stick") {
             clearIfDrawn(["stick", "sphere"]);
+            const opProps = atomOpacityStyle(layer.opacity);
             glModel.setStyle(
               selSpec,
               {
-                stick: { radius: 0.16, opacity: layer.opacity, ...colProps },
-                sphere: { scale: 0.26, opacity: layer.opacity, ...colProps },
+                stick: { radius: 0.16, ...opProps, ...colProps },
+                sphere: { scale: 0.26, ...opProps, ...colProps },
               },
               true
             );
@@ -1270,37 +1424,40 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
             clearIfDrawn(["stick"]);
             glModel.setStyle(
               selSpec,
-              { stick: { radius: 0.18, opacity: layer.opacity, ...colProps } },
+              { stick: { radius: 0.18, ...atomOpacityStyle(layer.opacity), ...colProps } },
               true
             );
           } else if (layer.method === "cartoon") {
             const useVmdRibbon = activePreset === "vmd" || layer.colorMethod === "ss_vmd";
+            const cartoonSpec = cartoonSelection(selSpec);
+            selSpecRef = cartoonSpec;
             clearIfDrawn(["cartoon"]);
             glModel.setStyle(
-              selSpec,
+              cartoonSpec,
               {
                 cartoon: {
                   thickness: useVmdRibbon ? 0.50 : 0.45,
                   arrows: true,
                   tubes: false,
-                  opacity: layer.opacity,
+                  ...atomOpacityStyle(layer.opacity),
                   ...colProps,
                 },
               },
               true
             );
+            clearAtomStyleKeys(glModel, { alternateBackbone: true }, ["cartoon"]);
           } else if (layer.method === "line") {
             clearIfDrawn(["line"]);
             glModel.setStyle(
               selSpec,
-              { line: { linewidth: 1.5, opacity: layer.opacity, ...colProps } },
+              { line: { linewidth: 1.5, ...atomOpacityStyle(layer.opacity), ...colProps } },
               true
             );
           } else if (layer.method === "sphere") {
             clearIfDrawn(["sphere"]);
             glModel.setStyle(
               selSpec,
-              { sphere: { scale: 1.0, opacity: layer.opacity, ...colProps } },
+              { sphere: { scale: 1.0, ...atomOpacityStyle(layer.opacity), ...colProps } },
               true
             );
           }
@@ -1599,35 +1756,122 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         viewer.render();
         updateGizmoFromView(viewer.getView?.());
       },
-      toggleRock(): boolean {
-        if (rockActiveRef.current) {
-          stopRock();
-          return false;
-        }
-        const viewer = viewerRef.current;
-        if (!viewer) return false;
+      toggleMotion(motion: CameraMotion): boolean {
+        const running = motionRef.current?.motion;
+        stopMotion();
+        if (running && JSON.stringify(running) === JSON.stringify(motion)) return false;
+        if (!viewerRef.current || objectsRef.current.length === 0) return false;
         cancelCameraAnim();
-        rockActiveRef.current = true;
-        let lastTs = performance.now();
-        let phase = 0;
+        let last = performance.now();
+        let seconds = 0;
         const step = (now: number) => {
-          if (!rockActiveRef.current || !viewerRef.current) return;
-          const dt = Math.min(0.08, (now - lastTs) / 1000);
-          lastTs = now;
-          phase += dt * 2.2;
-          const dDeg = Math.cos(phase) * 0.45;
-          try {
-            viewerRef.current.rotate(dDeg, "y");
-            viewerRef.current.render();
-          } catch {
-            stopRock();
-            return;
+          const viewer = viewerRef.current;
+          if (!viewer || !motionRef.current) return;
+          const dt = Math.min(0.25, Math.max(0, (now - last) / 1000));
+          last = now;
+          if (isActiveRef.current && dt > 0) {
+            const before = cameraMotionAngle(motion, seconds);
+            seconds += dt;
+            viewer.rotate(cameraMotionAngle(motion, seconds) - before, motion.axis);
+            updateGizmoFromView(viewer.getView?.());
           }
-          rockRafRef.current = requestAnimationFrame(step);
+          motionRef.current.raf = requestAnimationFrame(step);
         };
-        rockRafRef.current = requestAnimationFrame(step);
+        motionRef.current = { motion, raf: requestAnimationFrame(step) };
         return true;
       },
+      stopMotion,
+      playCameraTour(views: number[][], legMs: number, loop: boolean) {
+        const fly = (index: number) => {
+          animateToView(views[index].slice(0, 8) as View8, {
+            durationMs: legMs,
+            easing: smoothstep,
+            onDone: () => {
+              tourActiveRef.current = false;
+              const next = nextTourLeg(index, views.length, loop);
+              if (next !== null) fly(next);
+            },
+          });
+          // After animateToView, which cancels whatever was running. Any later cancel ends the tour.
+          tourActiveRef.current = true;
+        };
+        if (views.length > 0) fly(0);
+      },
+      stopCameraTour(): boolean {
+        if (!tourActiveRef.current) return false;
+        cancelCameraAnim();
+        return true;
+      },
+      startMorph(firstSid: string, secondSid: string): MorphInfo {
+        const viewer = viewerRef.current;
+        const first = glModelsRef.current.get(firstSid)?.glModel;
+        const second = glModelsRef.current.get(secondSid)?.glModel;
+        if (!viewer || !first || !second) throw new Error("Both objects must be loaded in the viewer.");
+        const a = first.selectedAtoms({}) as any[];
+        const b = second.selectedAtoms({}) as any[];
+        const { pairs, tracePairs, traceRmsd } = matchMorphAtoms(a, b);
+        if (tracePairs < 3) {
+          throw new Error(
+            "Too few matching residues to morph. Both objects need the same chain IDs and residue numbering."
+          );
+        }
+        const previous = morphRef.current?.styles;
+        const styles = new Map<any, any[]>();
+        for (const [model, atoms] of [[first, a], [second, b]] as const) {
+          styles.set(model, previous?.get(model) ?? atoms.map((atom) => ({ ...atom.style })));
+        }
+        const look = styles.get(first)!;
+        const styled = pairs.some(([i]) => Object.keys(look[i]).length > 0);
+        const from = new Float64Array(pairs.length * 3);
+        const to = new Float64Array(pairs.length * 3);
+        const clones = pairs.map(([i, j], k) => {
+          from.set([a[i].x, a[i].y, a[i].z], 3 * k);
+          to.set([b[j].x, b[j].y, b[j].z], 3 * k);
+          const style = styled
+            ? look[i]
+            : a[i].hetflag
+              ? { stick: {} }
+              : { cartoon: { colorscheme: "chain" } };
+          // Not clickable: overlay atoms belong to no object, so they cannot be picked or edited.
+          return {
+            ...a[i],
+            style,
+            clickable: false,
+            hoverable: false,
+            callback: undefined,
+            intersectionShape: undefined,
+          };
+        });
+        const plan = buildMorphPlan(
+          // An alternate location in either structure counts.
+          pairs.map(([i, j]) => (String(b[j].altLoc ?? "").trim() ? { ...a[i], altLoc: b[j].altLoc } : a[i])),
+          from,
+          to
+        );
+        clearMorph();
+        const glModel = viewer.addModel("", "", { cartoonQuality: cartoonQualityFor(a.length) });
+        glModel.addAtoms(clones);
+        morphRef.current = { glModel, atoms: glModel.selectedAtoms({}), plan, styles };
+        viewer.render();
+        return {
+          matched: pairs.length,
+          firstTotal: a.length,
+          secondTotal: b.length,
+          traceRmsd,
+          bodies: plan.bodies.length,
+        };
+      },
+      setMorphFraction(t: number) {
+        const morph = morphRef.current;
+        const viewer = viewerRef.current;
+        if (!morph || !viewer) return;
+        applyMorphFrame(morph.atoms, morph.plan, t);
+        freeMorphGeometry();
+        // What GLModel.setFrame does after swapping coordinates: rebuild geometry on next render.
+        morph.glModel.molObj = null;
+        viewer.render();
+      },
+      clearMorph,
       clip(mode: "slab" | "near" | "far", value: number) {
         const viewer = viewerRef.current;
         if (!viewer) return;
@@ -1648,6 +1892,9 @@ const WorkbenchViewer = forwardRef<WorkbenchViewerHandle, WorkbenchViewerProps>(
         if (!viewer || typeof viewer.getView !== "function") return [];
         const raw = viewer.getView();
         return Array.isArray(raw) ? raw.map((x: any) => Number(Number(x).toFixed(4))) : [];
+      },
+      getAnimationTarget(): number[] | null {
+        return animTargetRef.current?.map((x) => Number(x.toFixed(4))) ?? null;
       },
       setView(vals: number[]) {
         const viewer = viewerRef.current;

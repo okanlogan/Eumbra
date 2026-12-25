@@ -13,6 +13,7 @@ export const CONSOLE_COMMAND_NAMES: string[] = [
   "bg_color",
   "cbc",
   "center",
+  "centerofmass",
   "clashes",
   "clear",
   "clip",
@@ -20,6 +21,7 @@ export const CONSOLE_COMMAND_NAMES: string[] = [
   "cnc",
   "color",
   "colour",
+  "com",
   "contactmap",
   "count_atoms",
   "count_residues",
@@ -39,11 +41,13 @@ export const CONSOLE_COMMAND_NAMES: string[] = [
   "fit",
   "get_angle",
   "get_dihedral",
+  "get_torsion",
   "get_view",
   "gpu",
   "hbonds",
   "help",
   "hide",
+  "inertia",
   "label",
   "load",
   "load_session",
@@ -52,7 +56,10 @@ export const CONSOLE_COMMAND_NAMES: string[] = [
   "match_chains",
   "measure",
   "mol",
+  "morph",
   "move",
+  "movie",
+  "opacity",
   "open_session",
   "orient",
   "per_chain_rms",
@@ -67,14 +74,18 @@ export const CONSOLE_COMMAND_NAMES: string[] = [
   "remap_chains",
   "remove",
   "reset",
+  "rg",
   "rms",
   "rms_chains",
   "rms_cur",
   "rock",
+  "roll",
   "run",
+  "salt_bridges",
   "saltbridges",
   "save",
   "save_session",
+  "scene",
   "select",
   "set_color",
   "set_view",
@@ -83,11 +94,14 @@ export const CONSOLE_COMMAND_NAMES: string[] = [
   "spin_inertia",
   "split_chains",
   "sysinfo",
+  "torsion",
+  "transparency",
   "turn",
   "undo",
   "unlabel",
   "util.cbc",
   "util.cnc",
+  "view",
   "vmd_run",
   "zoom",
 ];
@@ -183,6 +197,7 @@ function buildCandidates(cmdRaw: string, hasCommaBefore: boolean, ctx: Autocompl
         "bfactor",
         "bfactor_thermal",
         "plddt",
+        "coulomb",
         "rainbow",
         ...customColors,
         ...ALL_PYMOL_COLOR_NAMES,
@@ -209,16 +224,36 @@ function buildCandidates(cmdRaw: string, hasCommaBefore: boolean, ctx: Autocompl
   }
 
   if (cmd === "measure") {
-    return dedupPreserve(["sasa", "rmsd", "dist", ...baseDynamic]);
+    return dedupPreserve(["sasa", "rmsd", "dist", "angle", "dihedral", "torsion", "com", "rg", "inertia", ...baseDynamic]);
   }
 
-  if (cmd === "hbonds" || cmd === "clashes" || cmd === "saltbridges") {
+  if (cmd === "com" || cmd === "centerofmass" || cmd === "rg" || cmd === "inertia") {
+    return dedupPreserve(["include_solvent=", "include_hetero=", ...baseDynamic, ...SELECTION_KEYWORDS]);
+  }
+
+  if (cmd === "hbonds" || cmd === "clashes" || cmd === "saltbridges" || cmd === "salt_bridges") {
+    const key = cmd === "salt_bridges" ? "saltbridges" : cmd;
     const options = {
-      hbonds: ["cutoff=", "angle="],
+      hbonds: ["cutoff=", "angle=", "exclude_14="],
       clashes: ["overlap=", "exclude_14="],
       saltbridges: ["cutoff=", "include_his="],
     };
-    return dedupPreserve(["clear", "inter_chain=", ...options[cmd], ...baseDynamic, ...SELECTION_KEYWORDS]);
+    return dedupPreserve(["clear", "inter_chain=", ...options[key], ...baseDynamic, ...SELECTION_KEYWORDS]);
+  }
+
+  if (cmd === "opacity" || cmd === "transparency") {
+    return hasCommaBefore ? dedupPreserve([...REP_NAMES, ...baseDynamic]) : ["0.2", "0.5", "0.7", "1.0"];
+  }
+
+  if (cmd === "morph") {
+    return dedupPreserve([...baseDynamic, "play", "pause", "stop", "seconds=", "loop="]);
+  }
+
+  if (cmd === "movie") return ["play", "stop", "seconds=", "loop="];
+  if (cmd === "roll") return ["x", "y", "z", "stop"];
+
+  if (cmd === "scene" || cmd === "view") {
+    return ["save", "restore", "list", "delete", "clear"];
   }
 
   if (cmd === "preset") {
@@ -285,6 +320,8 @@ function buildCandidates(cmdRaw: string, hasCommaBefore: boolean, ctx: Autocompl
     cmd === "get_angle" ||
     cmd === "dihedral" ||
     cmd === "get_dihedral" ||
+    cmd === "torsion" ||
+    cmd === "get_torsion" ||
     cmd === "center" ||
     cmd === "orient" ||
     cmd === "zoom" ||

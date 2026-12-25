@@ -43,12 +43,21 @@ export async function nativeOpenPlotsWindow(
   return Boolean(ok);
 }
 
-export async function nativeOpenConsoleWindow(onTop = false): Promise<boolean> {
+export async function nativeOpenConsoleWindow(onTop = false, opacity?: number): Promise<boolean> {
   if (!window.pywebview?.api?.open_console_window) {
     return false;
   }
-  const ok = await window.pywebview.api.open_console_window(Boolean(onTop));
+  const ok = await window.pywebview.api.open_console_window(Boolean(onTop), opacity ?? null);
   return Boolean(ok);
+}
+
+/** Native pop-out console window opacity (WinForms Form.Opacity). Null outside the desktop app. */
+export async function nativeSetConsoleOpacity(opacity: number): Promise<number | null> {
+  if (!window.pywebview?.api?.set_console_opacity) {
+    return null;
+  }
+  const res = await window.pywebview.api.set_console_opacity(opacity);
+  return typeof res === "number" ? res : null;
 }
 
 export async function nativeCloseConsoleWindow(): Promise<boolean> {

@@ -4,6 +4,16 @@ import type { WorkbenchObject, WorkbenchRepLayer } from "../types/api";
 // survives that merge without becoming a 3Dmol option or a serialized field.
 export const layerOwner = Symbol("workbenchLayer");
 
+/**
+ * 3Dmol.js treats `opacity: 0` inconsistently (often falsy -> opaque) on atom styles
+ * (stick, sphere, line, cartoon). Pairing `hidden: opacity <= 0` hides 0% cleanly while
+ * keeping the atom's style object and `layerOwner` symbol intact for later updates.
+ */
+export function atomOpacityStyle(opacity: number): { opacity: number; hidden: boolean } {
+  const clamped = Number.isFinite(opacity) ? Math.max(0, Math.min(1, opacity)) : 1;
+  return { opacity: clamped, hidden: clamped <= 0 };
+}
+
 export function patchAtomStyle(
   model: { setStyle: (selection: object, style: object, add: boolean) => void },
   id: string,

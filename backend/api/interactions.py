@@ -10,7 +10,12 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..core.editor import EditorError, SESSIONS, SessionNotFoundError
-from ..core.interactions import AtomScene, detect_interactions
+from ..core.interactions import (
+    AtomScene,
+    compute_mass_properties,
+    detect_interactions,
+    summarize_interactions,
+)
 
 
 class _AnalysisRoute(APIRoute):
@@ -68,16 +73,23 @@ class ContactRequest(_Request):
 class HBondRequest(ContactRequest):
     cutoff: Annotated[float, Field(gt=0)] = 3.5
     angle: Annotated[float, Field(ge=0, le=180)] = 120.0
+    exclude_14: bool = True
 
 
 class ClashRequest(ContactRequest):
     overlap: Annotated[float, Field(ge=0)] = 0.4
-    exclude_14: bool = False
+    exclude_14: bool = True
 
 
 class SaltBridgeRequest(ContactRequest):
     cutoff: Annotated[float, Field(gt=0)] = 4.0
     include_his: bool = False
+
+
+class InertiaRequest(_Request):
+    sel: Selection | None = None
+    include_solvent: bool = False
+    include_hetero: bool = False
 
 
 def _scene(sids: list[str]) -> AtomScene:
@@ -101,7 +113,8 @@ def _contacts(sid: str, req: ContactRequest, mode: str):
     scene = _scene(sids)
     left = scene.selection(sid, sel1)
     right = left if sel2 is None else scene.selection(sid, sel2)
-    return {"pairs": detect_interactions(scene, mode, left, right, **options)}
+    pairs = detect_interactions(scene, mode, left, right, **options)
+    return {"pairs": pairs, "summary": summarize_interactions(mode, pairs)}
 
 
 @router.post("/{sid}/angle")
@@ -127,3 +140,17 @@ def clashes(sid: str, req: ClashRequest):
 @router.post("/{sid}/saltbridges")
 def saltbridges(sid: str, req: SaltBridgeRequest):
     return _contacts(sid, req, "saltbridges")
+
+
+@router.post("/{sid}/inertia")
+def inertia(sid: str, req: InertiaRequest):
+    sel = req.sel.model_dump(exclude_none=True) if req.sel is not None else {}
+    target_sid = sel.get("sid", sid)
+    scene = _scene([target_sid])
+    mask = scene.selection(sid, sel)
+    return compute_mass_properties(
+        scene,
+        mask,
+        include_solvent=req.include_solvent,
+        include_hetero=req.include_hetero,
+    )

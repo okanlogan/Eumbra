@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import re
 import shutil
@@ -30,10 +31,9 @@ from ..core.structure_io import (
 from .base import Engine, ToolStatus, subprocess_hidden_kwargs
 
 _RE_TM_REF = re.compile(
-    r"TM-score=\s*([0-9]+(?:\.[0-9]+)?)\s*\(normalized by length of Structure_2",
+    r"TM-score\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*\(normalized\s+by\s+length\s+of\s+Structure_2\b",
     re.IGNORECASE,
 )
-_RE_TM_ANY = re.compile(r"TM-score=\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
 _RE_ALIGNED = re.compile(r"Aligned length=\s*(\d+),\s*RMSD=\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
 
 # Multimer mode: -mm 1 aligns whole complexes with optimal chain assignment; -ter 1 uses every chain of
@@ -96,13 +96,10 @@ def _parse_chain_tokens(line: str, expected_path: Path) -> list[str]:
 
 def _parse_tm_norm_ref(stdout: str) -> float:
     """Always extract TM-score normalized by Structure_2 (the native reference)."""
-    m = _RE_TM_REF.search(stdout)
-    if m:
-        return float(m.group(1))
-    matches = _RE_TM_ANY.findall(stdout)
-    if matches:
-        return float(matches[-1])
-    raise RuntimeError("Could not parse TM-score from USalign output")
+    scores = {float(value) for value in _RE_TM_REF.findall(stdout)}
+    if len(scores) != 1 or not 0.0 <= next(iter(scores)) <= 1.0:
+        raise RuntimeError("USalign did not report an unambiguous Structure_2-normalized TM-score in [0, 1]")
+    return scores.pop()
 
 
 def parse_rotation_matrix(matrix_path: Path) -> tuple[np.ndarray, np.ndarray]:
@@ -143,7 +140,9 @@ def apply_transform_to_structure(st: gemmi.Structure, t: np.ndarray, U: np.ndarr
 
 def serialize_for_viewer(st: gemmi.Structure) -> tuple[str, str]:
     """Serialize a gemmi Structure as PDB when lossless, else mmCIF."""
-    if pdb_text_is_lossless(st):
+    from ..core.plots import pdb_drops_plddt_metadata
+
+    if pdb_text_is_lossless(st) and not pdb_drops_plddt_metadata(st):
         return st.make_pdb_string(), "pdb"
     return st.make_mmcif_document().as_string(), "cif"
 
@@ -232,7 +231,7 @@ class USalignEngine(Engine):
                 capture_output=True,
                 text=True,
                 timeout=6,
-                **subprocess_hidden_kwargs(),
+                **subprocess_hidden_kwargs(exe=exe_path),
             )
             combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
             m = re.search(r"US-align\s*\(([^)]+)\)", combined)
@@ -243,80 +242,47 @@ class USalignEngine(Engine):
         return "detected"
 
     def install(self, progress_cb: Callable[[str], None] | None = None) -> "ToolStatus":
-        """Compile USalign from GitHub source if g++ is available, else fetch prebuilt binary."""
-        bin_dir = get_bin_dir()
-        target_name = "USalign.exe" if sys.platform == "win32" else "USalign"
-        target_exe = bin_dir / target_name
+        """Build the pinned release from verified upstream sources."""
+        from . import usalign_distribution as distribution
 
         compiler = shutil.which("g++") or (
             shutil.which("x86_64-w64-mingw32-g++") if sys.platform == "win32" else None
         )
+        if not compiler:
+            raise RuntimeError("Building USalign requires g++ on PATH (MinGW-w64 on Windows).")
+        if progress_cb:
+            progress_cb(f"Downloading USalign {distribution.REVISION}...")
+        response = httpx.get(distribution.SOURCE_URL, follow_redirects=True, timeout=60)
+        response.raise_for_status()
+        if hashlib.sha256(response.content).hexdigest() != distribution.SOURCE_SHA256:
+            raise RuntimeError("USalign source archive SHA-256 mismatch")
 
-        if compiler:
+        bin_dir = get_bin_dir()
+        target_name = "USalign.exe" if sys.platform == "win32" else "USalign"
+        with tempfile.TemporaryDirectory(dir=bin_dir, prefix=".usalign-") as td:
+            work = Path(td)
+            with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+                archive.extractall(work)
+            source = work / f"USalign-{distribution.REVISION}"
+            output = work / target_name
             if progress_cb:
-                progress_cb("Downloading USalign source from GitHub...")
-            with tempfile.TemporaryDirectory() as td:
-                td_path = Path(td)
-                resp = httpx.get(
-                    "https://github.com/pylelab/USalign/archive/refs/heads/master.zip",
-                    follow_redirects=True,
-                    timeout=60,
-                )
-                resp.raise_for_status()
-                with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
-                    zf.extractall(td_path)
-                cpp_candidates = list(td_path.rglob("USalign.cpp"))
-                if not cpp_candidates:
-                    raise RuntimeError("USalign.cpp not found in downloaded archive")
-                cpp_path = cpp_candidates[0]
-
-                if progress_cb:
-                    progress_cb(f"Compiling USalign with {Path(compiler).name}...")
-                cmd = [compiler, "-O3", "-ffast-math"]
-                if sys.platform == "win32":
-                    cmd.append("-static")
-                cmd.extend([str(cpp_path), "-o", str(target_exe), "-lm"])
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=180,
-                    **subprocess_hidden_kwargs(),
-                )
-                if proc.returncode != 0 or not target_exe.exists():
-                    raise RuntimeError(
-                        f"g++ compilation failed (exit {proc.returncode}): {proc.stderr[:500]}"
-                    )
-        elif sys.platform == "win32":
-            if progress_cb:
-                progress_cb("g++ not found; downloading precompiled Windows USalign binary...")
-            downloaded = False
-            last_err = ""
-            for url in (
-                "https://zhanggroup.org/US-align/bin/module/USalignWin64.zip",
-                "https://zhanggroup.org/US-align/bin/USalignWin64.zip",
-            ):
-                try:
-                    resp = httpx.get(url, follow_redirects=True, timeout=60)
-                    resp.raise_for_status()
-                    with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
-                        exe_names = [n for n in zf.namelist() if n.lower().endswith("usalign.exe")]
-                        if not exe_names:
-                            continue
-                        target_exe.write_bytes(zf.read(exe_names[0]))
-                        downloaded = True
-                        break
-                except Exception as exc:
-                    last_err = str(exc)
-            if not downloaded:
-                raise RuntimeError(
-                    f"g++ not installed and prebuilt Windows USalign download failed: {last_err}"
-                )
-        else:
-            raise RuntimeError("g++ compiler not found on PATH; cannot compile USalign on this OS.")
-
-        if sys.platform != "win32":
-            target_exe.chmod(0o755)
+                progress_cb(f"Compiling USalign with {Path(compiler).name}...")
+            cmd = [compiler, "-O3", "-ffast-math"]
+            if sys.platform == "win32":
+                cmd.extend(["-static", "-Wl,--no-insert-timestamp"])
+            cmd.extend([str(source / "USalign.cpp"), "-o", str(output), "-lm"])
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=180, **subprocess_hidden_kwargs(),
+            )
+            if proc.returncode or not output.is_file():
+                raise RuntimeError(f"USalign compilation failed (exit {proc.returncode}): {proc.stderr[:500]}")
+            if sys.platform != "win32":
+                output.chmod(0o755)
+            if self.probe_version(output) != distribution.VERSION:
+                raise RuntimeError("Compiled USalign does not report the pinned release version")
+            shutil.copyfile(source / "LICENSE", work / distribution.LICENSE_NAME)
+            (work / distribution.MANIFEST_NAME).write_text(distribution.build_manifest(output), encoding="ascii")
+            distribution.publish_build(output, bin_dir)
         return self.detect()
 
     def _run_usalign(self, args: list[str], timeout: int = 180) -> str:
@@ -325,7 +291,7 @@ class USalignEngine(Engine):
             capture_output=True,
             text=True,
             timeout=timeout,
-            **subprocess_hidden_kwargs(),
+            **subprocess_hidden_kwargs(exe=args[0]),
         )
         if proc.returncode != 0:
             raise RuntimeError(

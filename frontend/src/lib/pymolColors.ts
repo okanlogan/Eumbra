@@ -2,6 +2,8 @@
  * Standard molecular color dictionary, chain palettes, and 3Dmol.js colorfunc helpers.
  */
 
+import { secondaryStructureLookup } from "./secondaryStructure";
+
 export interface PymolNamedColor {
   name: string;
   hex: string;
@@ -309,36 +311,29 @@ export function pymolSsColorFunc(atom: any): string {
   return "#26e626";
 }
 
-/** 5-state Kabsch-Sander Secondary Structure palette. */
+/** Secondary-structure palette shared by the viewer and plots. */
 export const VMD_SS_COLORS: Record<string, string> = {
   H: "#a01496", // Alpha helix: glossy purple
   G: "#2b44e0", // 3_10 helix: blue
   E: "#f5e614", // Beta sheet: vivid yellow
   T: "#3cd2d2", // Turn: cyan
   C: "#e8e8e8", // Coil: white/light gray
+  I: "#8248be",
+  B: "#e89a24",
+  S: "#308eaa",
+  P: "#4ebc76",
+  "?": "#818391",
 };
 
 export function makeVmdSsColorFunc(
   chains: Array<{ name: string; residues: Array<{ seq: number; icode?: string; ss?: string }> }>
 ): (atom: any) => string {
-  const ssLookup = new Map<string, string>();
-  const seqLookup = new Map<string, string>();
-  for (const ch of chains) {
-    const chKey = ch.name.trim();
-    for (const r of ch.residues) {
-      if (!r.ss) continue;
-      const ic = (r.icode || "").trim();
-      ssLookup.set(`${chKey}:${r.seq}:${ic}`, r.ss);
-      seqLookup.set(`${chKey}:${r.seq}`, r.ss);
-    }
-  }
+  const lookup = secondaryStructureLookup(chains);
   return (atom: any) => {
     const ch = String(atom?.chain || "").trim();
     const resi = Number(atom?.resi);
     const ic = String(atom?.icode || "").trim();
-    const st =
-      ssLookup.get(`${ch}:${resi}:${ic}`) ||
-      seqLookup.get(`${ch}:${resi}`);
+    const st = lookup(ch, resi, ic);
     if (st && VMD_SS_COLORS[st]) {
       return VMD_SS_COLORS[st];
     }

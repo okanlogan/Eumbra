@@ -1,16 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
-import {
-  Activity,
-  Box,
-  Cpu,
-  Dna,
-  FileCode2,
-  FlaskConical,
-  PanelLeftClose,
-  PanelLeftOpen,
-  Wrench,
-} from "lucide-react";
+import { Activity, Box, Check, Dna, FileCode2, FlaskConical, Palette, Wrench } from "lucide-react";
+import { setTheme, THEME_OPTIONS, useTheme } from "../lib/theme";
 import { fetchHealth } from "../lib/api";
 import WorkbenchPage from "../pages/WorkbenchPage";
 
@@ -21,34 +13,143 @@ const EUMBRA_LOGO_SRC = "./eumbra-logo.png";
 
 const NAV_ITEMS = [
   { to: "/", label: "Fovea 3D", icon: Box, soon: false },
-  { to: "/batch", label: "Batch Analysis", icon: FlaskConical, soon: false },
+  { to: "/batch", label: "Structural Benchmark", icon: FlaskConical, soon: false },
   { to: "/converter", label: "Format Converter", icon: FileCode2, soon: false },
   { to: "/tools", label: "Tool Manager", icon: Wrench, soon: false },
   { to: "/sequence", label: "Sequence & MSA", icon: Dna, soon: true },
   { to: "/md", label: "MD & Modeling", icon: Activity, soon: true },
 ];
 
+function RailTip({ children }: { children: ReactNode }) {
+  return (
+    <span className="rail-tip rounded-[var(--radius-sm)] bg-raised px-2 py-1 text-[11px] font-medium text-ink shadow-[var(--shadow-float)]">
+      {children}
+    </span>
+  );
+}
+
+/**
+ * Rail theme picker: an icon button opening a small popover (portaled to <body>, fixed to the
+ * right of the rail) listing the four themes. Picking one applies it and closes; a click outside
+ * or Esc also closes.
+ */
+function ThemePicker() {
+  const theme = useTheme();
+  const [open, setOpen] = useState(false);
+  const [pos, setPos] = useState<{ left: number; bottom: number } | null>(null);
+  const btnRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const current = THEME_OPTIONS.find((o) => o.id === theme) ?? THEME_OPTIONS[0];
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: PointerEvent) => {
+      const t = e.target as Node;
+      if (menuRef.current?.contains(t) || btnRef.current?.contains(t)) return;
+      setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpen(false);
+        btnRef.current?.focus();
+      }
+    };
+    const onBlur = () => setOpen(false);
+    window.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("resize", onBlur);
+    return () => {
+      window.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("resize", onBlur);
+    };
+  }, [open]);
+
+  const toggle = () => {
+    if (open) {
+      setOpen(false);
+      return;
+    }
+    const r = btnRef.current?.getBoundingClientRect();
+    if (r) setPos({ left: r.right + 10, bottom: Math.max(8, window.innerHeight - r.bottom) });
+    setOpen(true);
+  };
+
+  return (
+    <>
+      <button
+        ref={btnRef}
+        type="button"
+        data-testid="theme-toggle"
+        onClick={toggle}
+        aria-label={`Theme: ${current.label}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        className={`group/rail relative mb-1 flex h-9 w-9 items-center justify-center rounded-[var(--radius-md)] transition-colors hover:bg-raised hover:text-copper-hi ${
+          open ? "bg-raised text-copper-hi" : "text-ink-3"
+        }`}
+      >
+        <Palette className="h-[18px] w-[18px]" />
+        {!open && <RailTip>Theme · {current.label}</RailTip>}
+      </button>
+      {open &&
+        pos &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="menu"
+            aria-label="Theme"
+            data-testid="theme-picker"
+            style={{ position: "fixed", left: pos.left, bottom: pos.bottom }}
+            className="z-[1000] w-48 rounded-[var(--radius-md)] bg-raised p-1 text-[12px] text-ink shadow-[var(--shadow-float)]"
+          >
+            <div className="px-2 pb-1 pt-1.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-ink-3">Theme</div>
+            {THEME_OPTIONS.map((o) => {
+              const active = o.id === theme;
+              return (
+                <button
+                  key={o.id}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={active}
+                  data-testid={`theme-option-${o.id}`}
+                  onClick={() => {
+                    setTheme(o.id);
+                    setOpen(false);
+                  }}
+                  className={`flex w-full items-center gap-2.5 rounded-[var(--radius-sm)] px-2 py-1.5 text-left transition-colors hover:bg-lift ${
+                    active ? "font-semibold text-ink" : "text-ink-2"
+                  }`}
+                >
+                  <span
+                    aria-hidden
+                    className="h-3.5 w-3.5 shrink-0 rounded-full ring-1 ring-inset ring-hairline"
+                    style={{ backgroundColor: o.swatch }}
+                  />
+                  <span className="flex-1">{o.label}</span>
+                  {active && <Check aria-hidden className="h-3.5 w-3.5 text-copper" />}
+                </button>
+              );
+            })}
+          </div>,
+          document.body
+        )}
+    </>
+  );
+}
+
+/**
+ * Studio shell: a fixed 52px activity rail on every screen (no width jump between pages), with
+ * tooltips, a copper active indicator, and backend / USalign status dots at the bottom.
+ */
 export default function Layout() {
   const location = useLocation();
   const isWorkbench = location.pathname === "/";
 
-  const [collapsed, setCollapsed] = useState<boolean>(() => {
-    const saved = localStorage.getItem("eumbra_sidebar_collapsed");
-    if (saved !== null) return saved === "true";
-    return true;
-  });
   const [backendOk, setBackendOk] = useState<boolean>(false);
   const [usalignOk, setUsalignOk] = useState<boolean>(false);
-
-  const effectiveCollapsed = isWorkbench ? collapsed : false;
-
-  const toggleSidebar = () => {
-    setCollapsed((prev) => {
-      const next = !prev;
-      localStorage.setItem("eumbra_sidebar_collapsed", String(next));
-      return next;
-    });
-  };
 
   useEffect(() => {
     let active = true;
@@ -70,45 +171,22 @@ export default function Layout() {
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-canvas text-ink">
       <aside
-        className={`flex shrink-0 flex-col border-r border-line bg-panel ${
-          effectiveCollapsed ? "w-12" : "w-60"
-        }`}
+        aria-label="Workspaces"
+        className="relative z-40 flex w-[52px] shrink-0 flex-col items-center border-r border-hairline bg-well py-2"
       >
-        <div
-          className={`flex items-center border-b border-line ${
-            effectiveCollapsed ? "justify-center py-3" : "justify-between px-4 py-3.5"
-          }`}
-        >
-          <div className="flex items-center gap-2.5">
-            <img
-              src={EUMBRA_LOGO_SRC}
-              alt="Eumbra"
-              title="Eumbra — Fovea 3D Workbench"
-              data-testid="sidebar-logo"
-              draggable={false}
-              className={`${effectiveCollapsed ? "h-7 w-7" : "h-8 w-8"} shrink-0 select-none`}
-            />
-            {!effectiveCollapsed && (
-              <div>
-                <div className="text-sm font-semibold text-ink">Eumbra</div>
-                <div className="text-[10px] font-medium text-ink-2">Bioinformatics Suite</div>
-              </div>
-            )}
-          </div>
-
-          {!effectiveCollapsed && isWorkbench && (
-            <button
-              type="button"
-              onClick={toggleSidebar}
-              title="Collapse sidebar"
-              className="text-ink-2 hover:text-ink"
-            >
-              <PanelLeftClose className="h-4 w-4" />
-            </button>
-          )}
+        <div className="mb-2 flex h-10 w-10 items-center justify-center">
+          <img
+            src={EUMBRA_LOGO_SRC}
+            alt="Eumbra"
+            title="Eumbra — Fovea 3D Workbench"
+            data-testid="sidebar-logo"
+            draggable={false}
+            className="h-7 w-7 shrink-0 select-none"
+          />
         </div>
+        <span aria-hidden className="mb-2 h-px w-6 bg-hairline" />
 
-        <nav className="flex-1 space-y-1 p-1.5">
+        <nav className="flex flex-1 flex-col items-center gap-1">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             return (
@@ -116,72 +194,52 @@ export default function Layout() {
                 key={item.to}
                 to={item.to}
                 end={item.to === "/"}
-                title={item.label}
+                aria-label={item.label}
                 className={({ isActive }) =>
-                  `group flex items-center ${
-                    effectiveCollapsed ? "justify-center px-0 py-2" : "justify-between px-2.5 py-2"
-                  } text-xs font-medium transition-colors ${
+                  `group/rail relative flex h-9 w-9 items-center justify-center rounded-[var(--radius-md)] transition-colors ${
                     isActive
-                      ? "bg-copper/[0.18] text-copper-soft border-l-2 border-l-copper"
-                      : "text-ink-2 hover:bg-lift hover:text-ink"
+                      ? "bg-copper-wash text-copper-hi"
+                      : item.soon
+                        ? "text-ink-3/60 hover:bg-raised hover:text-ink-2"
+                        : "text-ink-3 hover:bg-raised hover:text-ink"
                   }`
                 }
               >
-                <span className="flex items-center gap-2.5">
-                  <Icon className="h-4 w-4 shrink-0" />
-                  {!effectiveCollapsed && <span>{item.label}</span>}
-                </span>
-                {!effectiveCollapsed && item.soon && (
-                  <span className="bg-raised px-1.5 py-0.5 text-[10px] font-medium text-ink-3">
-                    Soon
-                  </span>
+                {({ isActive }) => (
+                  <>
+                    <span
+                      aria-hidden
+                      className={`absolute -left-[8px] top-1.5 bottom-1.5 w-[3px] rounded-r-full transition-colors ${
+                        isActive ? "bg-copper" : "bg-transparent"
+                      }`}
+                    />
+                    <Icon className="h-[18px] w-[18px] shrink-0" />
+                    {item.soon && (
+                      <span aria-hidden className="absolute right-1 top-1 h-1 w-1 rounded-full bg-ink-3/70" />
+                    )}
+                    <RailTip>
+                      {item.label}
+                      {item.soon && <span className="ml-1.5 text-ink-3">· Soon</span>}
+                    </RailTip>
+                  </>
                 )}
               </NavLink>
             );
           })}
         </nav>
 
-        <div className="border-t border-line p-2 text-[11px] text-ink-2">
-          {effectiveCollapsed ? (
-            <div className="flex flex-col items-center gap-2">
-              {isWorkbench && (
-                <button
-                  type="button"
-                  onClick={toggleSidebar}
-                  title="Expand sidebar"
-                  className="text-ink-2 hover:text-ink"
-                >
-                  <PanelLeftOpen className="h-4 w-4" />
-                </button>
-              )}
-              <span
-                title={backendOk ? "Backend API connected" : "Checking backend…"}
-                className={`h-2 w-2 rounded-full ${backendOk ? "bg-ok" : "bg-warn"}`}
-              />
-              <span
-                title={usalignOk ? "USalign Ready" : "USalign Not Found"}
-                className={`h-2 w-2 rounded-full ${usalignOk ? "bg-copper" : "bg-danger"}`}
-              />
-            </div>
-          ) : (
-            <div className="space-y-1.5 px-1.5 py-1">
-              <div className="flex items-center justify-between">
-                <span className="flex items-center gap-1.5">
-                  <Cpu className="h-3.5 w-3.5 text-ink-3" />
-                  Backend API
-                </span>
-                <span className={`font-medium ${backendOk ? "text-ok" : "text-warn"}`}>
-                  {backendOk ? "Connected" : "Checking…"}
-                </span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span>USalign Engine</span>
-                <span className={`font-medium ${usalignOk ? "text-ok" : "text-danger"}`}>
-                  {usalignOk ? "Ready" : "Not Found"}
-                </span>
-              </div>
-            </div>
-          )}
+        <ThemePicker />
+        <span aria-hidden className="mb-1 h-px w-6 bg-hairline" />
+
+        <div className="flex flex-col items-center gap-2.5 pb-1 pt-2">
+          <span className="group/rail relative flex h-4 w-4 items-center justify-center" tabIndex={0} aria-label="Backend status">
+            <span className={`h-2 w-2 rounded-full ${backendOk ? "bg-ok" : "bg-warn"}`} />
+            <RailTip>Backend API · {backendOk ? "Connected" : "Checking…"}</RailTip>
+          </span>
+          <span className="group/rail relative flex h-4 w-4 items-center justify-center" tabIndex={0} aria-label="USalign status">
+            <span className={`h-2 w-2 rounded-full ${usalignOk ? "bg-copper" : "bg-danger"}`} />
+            <RailTip>USalign Engine · {usalignOk ? "Ready" : "Not Found"}</RailTip>
+          </span>
         </div>
       </aside>
 

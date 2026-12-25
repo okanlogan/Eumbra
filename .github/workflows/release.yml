@@ -85,6 +85,7 @@ jobs:
           from backend.config import get_bundled_bin_dir
           from backend.engines.usalign import USALIGN_ENGINE
 
+          from backend.engines.usalign_distribution import LICENSE_NAME, MANIFEST_NAME, verify_distribution
           status = USALIGN_ENGINE.install(print)
           assert status.found and status.path, f"USalign install failed: {status}"
           src = Path(status.path).resolve()
@@ -93,8 +94,11 @@ jobs:
           dst = (bundled_dir / src.name).resolve()
           if src != dst:
               shutil.copy2(src, dst)
+              for name in (LICENSE_NAME, MANIFEST_NAME):
+                  shutil.copy2(src.with_name(name), dst.with_name(name))
               if sys.platform != "win32":
                   dst.chmod(0o755)
+          verify_distribution(dst)
           gh_path = os.environ.get("GITHUB_PATH")
           if gh_path:
               with open(gh_path, "a", encoding="utf-8") as fh:

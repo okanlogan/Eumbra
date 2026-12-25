@@ -158,11 +158,11 @@ export default function PaeHeatmapPanel({
   return (
     <div
       data-testid="pae-panel"
-      className="flex w-[360px] shrink-0 flex-col border-l border-line bg-panel"
+      className="flex w-[360px] shrink-0 flex-col border-l border-hairline bg-panel"
     >
-      <div className="flex items-center justify-between border-b border-line bg-well px-2.5 py-1.5">
+      <div className="flex items-center justify-between border-b border-hairline bg-panel px-2.5 py-1.5">
         <div className="min-w-0">
-          <div className="flex items-center gap-1.5 text-[11px] font-medium text-ink">
+          <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-ink-2">
             <span>PAE heatmap</span>
             {paeData && (
               <span className="rounded bg-ok/10 px-1.5 py-0.5 font-mono text-[10px] text-ok">

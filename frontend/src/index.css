@@ -32,12 +32,217 @@
   --color-danger-fill: #9e3b2c;
   --color-danger-wash: #3a1814;
 
+  /* Hairlines: low-contrast separators that replace boxy borders inside a surface. */
+  --color-hairline: rgb(74 59 49 / 0.45);
+  --color-hairline-soft: rgb(74 59 49 / 0.25);
+  --color-copper-wash: rgb(198 139 89 / 0.12);
+  --color-copper-glow: rgb(198 139 89 / 0.35);
+
   --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
   --font-mono: "Cascadia Mono", "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+
+  /* Studio geometry: radii and elevation. */
+  --radius-xs: 3px;
+  --radius-sm: 5px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+
+  --shadow-inset: inset 0 1px 0 0 rgb(0 0 0 / 0.55), inset 0 0 0 1px rgb(74 59 49 / 0.35);
+  --shadow-raised: 0 1px 0 0 rgb(255 240 225 / 0.03) inset, 0 1px 2px 0 rgb(0 0 0 / 0.35);
+  --shadow-float: 0 0 0 1px rgb(74 59 49 / 0.55), 0 8px 24px -6px rgb(0 0 0 / 0.65), 0 2px 6px -2px rgb(0 0 0 / 0.5);
 }
 
 :root {
   color-scheme: dark;
+  /* Pop-out console surfaces (dark values are the shipped ones). */
+  --console-surface: #14110e;
+  --console-header: #191510;
+  --console-input: #110e0b;
+  --console-line: #2a231d;
+}
+
+/* ---- Daylight themes (slate / sage / clay). Dark Espresso stays the default: no attribute or
+   data-theme="dark" use the @theme values above unchanged. `data-theme-tone="light"` carries what
+   all three share; each `data-theme` block sets its own surfaces, lines, ink and copper.
+   Scientific encodings (pLDDT bands, B-factor scales, overlay and SS colours, Plotly data
+   palettes) are not tokens and are untouched; the few Tailwind hues used as metric *text* tones
+   are deepened for contrast on the matte surfaces. ---- */
+:root[data-theme-tone="light"] {
+  color-scheme: light;
+
+  /* Status colours, deepened to stay crisp on mid-tone matte surfaces. */
+  --color-ok: #1f6a3f;
+  --color-warn: #8a5d06;
+  --color-info: #215b78;
+  --color-danger: #a8341e;
+  --color-danger-line: #bf4f3b;
+  --color-danger-fill: #b03a23;
+  --color-danger-wash: #e6cbc4;
+
+  --shadow-inset: inset 0 1px 2px 0 rgb(30 28 26 / 0.16), inset 0 0 0 1px rgb(40 40 40 / 0.22);
+  --shadow-raised: 0 1px 0 0 rgb(255 255 255 / 0.35) inset, 0 1px 2px 0 rgb(30 28 26 / 0.18), 0 0 0 1px rgb(40 40 40 / 0.1);
+  --shadow-float: 0 0 0 1px rgb(40 40 40 / 0.28), 0 10px 28px -8px rgb(30 28 26 / 0.3), 0 2px 6px -2px rgb(30 28 26 / 0.18);
+
+  /* Metric text tones (TM / RMSD / lDDT / SASA readouts): deeper shades of the same hues. */
+  --color-emerald-200: #064e3b;
+  --color-emerald-400: #065f46;
+  --color-sky-200: #0c4a6e;
+  --color-sky-300: #075985;
+  --color-sky-400: #075985;
+  --color-teal-300: #115e59;
+  --color-violet-300: #5b21b6;
+  --color-amber-300: #92400e;
+
+  /* Pop-out console follows the active palette. */
+  --console-surface: var(--color-canvas);
+  --console-header: var(--color-panel);
+  --console-input: var(--color-raised);
+  --console-line: var(--color-line);
+}
+
+:root[data-theme="slate"] {
+  /* Studio Slate: neutral CAD grey, zero glare. */
+  --color-well: #b8bdc4;
+  --color-panel: #cfd4da;
+  --color-raised: #e2e6eb;
+  --color-canvas: #d9dde3;
+  --color-lift: #c3c9d1;
+
+  --color-line-soft: #bcc2ca;
+  --color-line: #9fa7b2;
+  --color-line-strong: #818b98;
+  --color-hairline: rgb(42 50 62 / 0.28);
+  --color-hairline-soft: rgb(42 50 62 / 0.16);
+
+  --color-ink: #111418;
+  --color-ink-2: #2c333d;
+  --color-ink-3: #4f5866;
+
+  --color-copper: #a64b17;
+  --color-copper-hi: #85390e;
+  --color-copper-soft: #964212;
+  --color-copper-md: #ba5820;
+  --color-copper-lo: #6e2e09;
+  --color-copper-wash: rgb(166 75 23 / 0.18);
+  --color-copper-glow: rgb(166 75 23 / 0.42);
+}
+
+:root[data-theme="sage"] {
+  /* Soft Sage & Stone: eye-friendly matte green-stone. */
+  --color-well: #bac0b8;
+  --color-panel: #d0d5ce;
+  --color-raised: #e2e6e0;
+  --color-canvas: #dadfd8;
+  --color-lift: #c3c9c1;
+
+  --color-line-soft: #bdc3bb;
+  --color-line: #a0a89e;
+  --color-line-strong: #828c80;
+  --color-hairline: rgb(44 54 47 / 0.28);
+  --color-hairline-soft: rgb(44 54 47 / 0.16);
+
+  --color-ink: #121714;
+  --color-ink-2: #2e3832;
+  --color-ink-3: #505c54;
+
+  --color-copper: #9c4a1a;
+  --color-copper-hi: #7c3810;
+  --color-copper-soft: #8d4115;
+  --color-copper-md: #b05724;
+  --color-copper-lo: #662d0c;
+  --color-copper-wash: rgb(156 74 26 / 0.18);
+  --color-copper-glow: rgb(156 74 26 / 0.42);
+}
+
+:root[data-theme="clay"] {
+  /* Warm Clay / Dimmed Latte: dimmed espresso daylight. */
+  --color-well: #b8afa5;
+  --color-panel: #cdc5bc;
+  --color-raised: #dfd9d1;
+  --color-canvas: #d6cfc6;
+  --color-lift: #c1b8ae;
+
+  --color-line-soft: #bbb2a8;
+  --color-line: #9e9387;
+  --color-line-strong: #807569;
+  --color-hairline: rgb(56 45 36 / 0.28);
+  --color-hairline-soft: rgb(56 45 36 / 0.16);
+
+  --color-ink: #14100d;
+  --color-ink-2: #302721;
+  --color-ink-3: #52453c;
+
+  --color-copper: #8f3b0c;
+  --color-copper-hi: #702c06;
+  --color-copper-soft: #803409;
+  --color-copper-md: #a34714;
+  --color-copper-lo: #5c2304;
+  --color-copper-wash: rgb(143 59 12 / 0.18);
+  --color-copper-glow: rgb(143 59 12 / 0.42);
+}
+
+/* Daylight-only state contrast. `.studio-active` / `.studio-console-docked` /
+   `.studio-viewport-frame` carry no dark-mode CSS, so Dark Espresso renders exactly as before.
+   Unlayered rules beat the Tailwind ring utilities. */
+:root[data-theme-tone="light"] .studio-active {
+  color: var(--color-copper-hi);
+  box-shadow: inset 0 0 0 1px var(--color-copper), 0 1px 2px 0 rgb(30 28 26 / 0.2);
+}
+:root[data-theme-tone="light"] .studio-console-docked {
+  background-color: var(--color-canvas);
+}
+/* Sequence strip, chains mode: raised pills with a chain-colour stripe instead of neon fills. */
+:root[data-theme-tone="light"] .studio-chain-chip {
+  background-color: var(--color-raised) !important;
+  color: var(--color-ink);
+  font-weight: 600;
+  opacity: 1;
+  border-color: var(--color-line-strong);
+  box-shadow: inset 3px 0 0 0 var(--chain-color) !important;
+  padding-left: 0.5rem;
+}
+:root[data-theme-tone="light"] .studio-chain-chip:hover {
+  background-color: var(--color-lift) !important;
+}
+:root[data-theme-tone="light"] .studio-chain-chip[data-selected="true"] {
+  background-color: var(--color-copper-wash) !important;
+  color: var(--color-copper-hi);
+  border-color: var(--color-copper);
+  box-shadow: inset 3px 0 0 0 var(--chain-color), 0 0 0 1px var(--color-copper) !important;
+}
+/* Sequence strip, residues mode: chain row labels, ruler numbers, selected residues. */
+:root[data-theme-tone="light"] .studio-chain-label {
+  display: inline-block;
+  padding: 0 0.3rem 0 0.4rem;
+  border: 1px solid var(--color-line);
+  border-left: 3px solid var(--chain-color);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-raised);
+  color: var(--color-ink);
+  font-weight: 600;
+  line-height: 1rem;
+}
+:root[data-theme-tone="light"] .studio-seq-ruler {
+  color: var(--color-ink-2);
+}
+:root[data-theme-tone="light"] .studio-seq-sel {
+  color: var(--color-raised);
+}
+:root[data-theme-tone="light"] .studio-swatch-edge {
+  border-color: var(--color-line-strong);
+}
+/* Interaction legend dashes keep the 3D dash colours (cyan / pink / amber) but get a dark edge
+   so the pastel hues stay visible on matte daylight surfaces. */
+:root[data-theme-tone="light"] .studio-legend-glyph {
+  font-weight: 700;
+  text-shadow: 0 0 1px rgb(20 20 20 / 0.75), 0 0 1px rgb(20 20 20 / 0.75);
+}
+/* AlphaFold pLDDT accents: the sky-blue #65CBF3 is a dark-backdrop tone; deepen it on daylight. */
+:root[data-theme-tone="light"] .studio-plddt-ink {
+  color: #0a5f94;
+}
+:root[data-theme-tone="light"] .studio-viewport-frame {
+  box-shadow: inset 0 0 0 1px var(--color-line-strong), inset 0 1px 3px 0 rgb(30 28 26 / 0.18);
 }
 
 @layer base {
@@ -75,6 +280,64 @@
   margin-left: 2px;
 }
 
+/* Studio splitter grab bar: invisible hairline at rest, copper while hovered or dragged. */
+.studio-grab {
+  position: relative;
+  flex-shrink: 0;
+  background: transparent;
+  transition: background-color 120ms ease;
+}
+.studio-grab::after {
+  content: "";
+  position: absolute;
+  border-radius: 999px;
+  background: var(--color-line);
+  opacity: 0;
+  transition: opacity 120ms ease, background-color 120ms ease;
+}
+.studio-grab-row::after {
+  left: 50%;
+  top: 50%;
+  width: 36px;
+  height: 3px;
+  transform: translate(-50%, -50%);
+}
+.studio-grab-col::after {
+  left: 50%;
+  top: 50%;
+  width: 3px;
+  height: 36px;
+  transform: translate(-50%, -50%);
+}
+.studio-grab:hover::after,
+.studio-grab:focus-visible::after {
+  opacity: 1;
+  background: var(--color-copper-md);
+}
+.studio-grab:active::after,
+.studio-grab[data-dragging="true"]::after {
+  opacity: 1;
+  background: var(--color-copper);
+}
+
+/* Rail tooltip: CSS only, no layout cost. */
+.rail-tip {
+  pointer-events: none;
+  position: absolute;
+  left: calc(100% + 10px);
+  top: 50%;
+  transform: translate(-4px, -50%);
+  opacity: 0;
+  white-space: nowrap;
+  transition: opacity 100ms ease, transform 100ms ease;
+  z-index: 60;
+}
+.group\/rail:hover .rail-tip,
+.group\/rail:focus-visible .rail-tip {
+  opacity: 1;
+  transform: translate(0, -50%);
+}
+
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;
@@ -97,15 +360,15 @@
    window opacity (WinForms Form.Opacity, config.json "console_opacity", default 0.84), which keeps
    the Windows title bar and Snap intact. ---- */
 .eumbra-console-surface {
-  background-color: #14110e;
+  background-color: var(--console-surface);
 }
 
 .eumbra-console-header {
-  background-color: #191510;
-  border-color: #2a231d;
+  background-color: var(--console-header);
+  border-color: var(--console-line);
 }
 
 .eumbra-console-input {
-  background-color: #110e0b;
-  border-color: #2a231d;
+  background-color: var(--console-input);
+  border-color: var(--console-line);
 }

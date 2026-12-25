@@ -125,6 +125,42 @@ def test_decoupled_rmsd_engine_and_export(tmp_path: Path, monkeypatch):
     assert headers == list(ALL_DATA_COLUMNS)
 
 
+def test_missing_tm_frame_reports_kabsch_even_when_tm_requested(tmp_path: Path, monkeypatch):
+    import pytest
+    from fastapi import HTTPException
+    from backend.api.viewer import SuperposeRequest, superpose_pair
+
+    nat_p, mod_p, _ = _make_diverging_tetramer(tmp_path)
+    pair = PairResult(pair_id="fallback", category="Homo4Mers", pdb_id="2DIV",
+                      native_path=str(nat_p), model_path=str(mod_p), status="ok",
+                      chain_mapping="A->A", rmsd_chain_mapping="A->A")
+    job = BatchJob(job_id="no_tm", source_label="test", work_dir=tmp_path,
+                   total=1, completed=1, results=[pair])
+    monkeypatch.setitem(JOB_MANAGER._jobs, job.job_id, job)
+    cache = ViewerPairCache()
+    monkeypatch.setattr(JOB_MANAGER, "get_viewer_cache", lambda *_: cache)
+    monkeypatch.setattr(JOB_MANAGER, "set_viewer_cache", lambda *_: None)
+    req = SuperposeRequest(job_id=job.job_id, pair_id=pair.pair_id)
+    response = superpose_pair(req)
+    assert response["frame"] == "rmsd" and not response["tm_frame_available"]
+    assert response["tm_chain_mapping"] == "" and response["rmsd_chain_mapping"] == "A->A"
+    assert "RMSD" in response["alignment_info"]
+    assert cache.complex_rmsd_transform is not None
+    assert superpose_pair(req)["model_data"] == response["model_data"]
+    monkeypatch.setattr(USALIGN_ENGINE, "superpose_structures", lambda *a, **kw: pytest.fail("Unexpected USalign fallback"))
+    for open_sessions in (True, False):
+        with pytest.raises(HTTPException) as error:
+            superpose_pair(SuperposeRequest(job_id=job.job_id, pair_id=pair.pair_id,
+                                            mode="chain", model_chain="missing", native_chain="A",
+                                            open_sessions=open_sessions))
+        assert error.value.status_code == 400 and "Kabsch" in error.value.detail
+    pair.complex_tm = 0.75  # A score alone does not provide a usable TM transform.
+    assert superpose_pair(req)["frame"] == "rmsd"
+    cache.complex_tm_transform = (np.zeros(3), np.eye(3))
+    restored = superpose_pair(req)
+    assert restored["frame"] == "tm" and restored["tm_frame_available"]
+
+
 def test_viewer_superpose_uses_cache_and_frame_switch_without_usalign(tmp_path: Path, monkeypatch):
     nat_p, mod_p, _ = _make_diverging_tetramer(tmp_path)
     nat_loaded = load_structure(nat_p)

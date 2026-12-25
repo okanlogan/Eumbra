@@ -101,6 +101,11 @@ python eumbra.py
 ```
 
 ### Build Standalone Binary & Release Archive
+Build USalign for the host OS with g++ (MinGW-w64 on Windows, Apple Clang's g++ on macOS). The installer verifies the pinned source archive and executable version, then writes the binary, SHA-256 manifest and upstream license to `bin/`. Keep these three files together for offline packaging.
+```powershell
+python -c "from backend.engines.usalign import USALIGN_ENGINE; USALIGN_ENGINE.install(print)"
+```
+Then build:
 ```powershell
 python packaging/build.py
 ```
@@ -133,7 +138,7 @@ Eumbra/
 │   ├── build.py                # Automated build + release archive packager
 │   ├── eumbra.spec             # PyInstaller onedir specification
 │   └── eumbra.bat              # Windows one-click source launcher
-├── bin/                        # Optional bundled/local tool binaries (USalign.exe)
+├── bin/                        # Required USalign build, manifest and license for packaging
 ├── eumbra.py                   # Multi-window pywebview + FastAPI launcher & --smoke harness
 ├── CITATION.cff                # Software citation metadata (CFF 1.2.0)
 ├── CHANGELOG.md                # Release history

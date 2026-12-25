@@ -71,7 +71,7 @@ def analyze_structure_pair(
             tm_res = USALIGN_ENGINE.analyze_complex(model_loaded, native_loaded, work_dir, cfg)
             warnings.extend(tm_res.warnings)
         except Exception as exc:
-            warnings.append(f"TM-score unavailable ({exc}); RMSD, lDDT and SASA were still computed.")
+            warnings.append(f"TM-score unavailable ({exc}).")
 
     # 2. Dedicated RMSD-optimal pipeline (completely independent of USalign's TM chain mapping)
     rmsd_rep = compute_optimal_rmsd(
@@ -90,7 +90,7 @@ def analyze_structure_pair(
     rmsd_per_chain = list(rmsd_rep.per_chain)
 
     rmsd_by_pair = {(c.model_chain, c.native_chain): c for c in rmsd_per_chain}
-    tm_pairs = [(c.model_chain, c.native_chain) for c in tm_res.chain_pairs] if tm_res else list(rmsd_pairs)
+    tm_pairs = [(c.model_chain, c.native_chain) for c in tm_res.chain_pairs] if tm_res else []
     mappings_diverge = tm_res is not None and set(tm_pairs) != set(rmsd_pairs)
 
     try:

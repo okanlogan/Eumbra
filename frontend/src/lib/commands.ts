@@ -1,6 +1,7 @@
 /**
  * Structural command parser for the Eumbra > Fovea 3D console.
  */
+import { DEFAULT_ROLL_DEG_PER_SEC, MAX_PLAYBACK_SECONDS, MIN_PLAYBACK_SECONDS } from "./movie";
 import type {
   ColorMethod,
   CustomLabelProp,
@@ -56,7 +57,8 @@ export type ParsedCommand =
   | { type: "measure_sasa"; expr?: string }
   | { type: "measure_rmsd"; objA: string; objB: string }
   | { type: "measure_dist"; name?: string; exprA?: string; exprB?: string }
-  | { type: "measure_geometry"; kind: "angle" | "dihedral"; selections: string[]; queryOnly: boolean }
+  | { type: "measure_geometry"; kind: "angle" | "dihedral"; name?: string; selections: string[]; queryOnly: boolean }
+  | { type: "measure_inertia"; expr?: string; include_solvent?: boolean; include_hetero?: boolean }
   | { type: "interactions"; kind: InteractionKind; clear: boolean; selections: string[]; options: InteractionOptions }
   | { type: "align"; mobile?: string; target?: string }
   | { type: "rms"; objA?: string; objB?: string }
@@ -68,10 +70,17 @@ export type ParsedCommand =
   | { type: "turn"; axis: "x" | "y" | "z"; degrees: number }
   | { type: "move"; axis: "x" | "y" | "z"; amount: number }
   | { type: "rock" }
+  | { type: "roll"; action: "toggle" | "stop"; axis: "x" | "y" | "z"; degPerSec: number }
+  | { type: "movie"; action: "play" | "stop"; scenes: string[]; seconds?: number; loop?: boolean }
+  | { type: "morph"; action: "start"; objA?: string; objB?: string; seconds?: number; loop?: boolean }
+  | { type: "morph"; action: "play" | "pause" | "stop" }
+  | { type: "morph"; action: "seek"; fraction: number }
   | { type: "spin_inertia"; mode?: "on" | "off" | "toggle" }
   | { type: "clip"; mode: "slab" | "near" | "far"; value: number }
   | { type: "get_view" }
   | { type: "set_view"; values: number[] }
+  | { type: "set_opacity"; opacity: number; rep?: RepMethod; expr?: string }
+  | { type: "scene"; action: "save" | "recall" | "list" | "delete" | "clear"; name?: string }
   | { type: "alias"; short?: string; expansion?: string }
   | { type: "run_script"; path: string }
   | { type: "run_vmd"; path: string }
@@ -104,22 +113,53 @@ export const COMMAND_HELP_LINES = [
   "  label <sel> [, <resn|resi|chain|name>] | unlabel | remove solvent|hydrogens|hetatm|ligand|<sel>",
   "  orient [sel] | zoom [sel] | center [sel] | reset | undo | redo",
   "  turn / move <x|y|z>, <val> | rock | clip <slab|near|far>, <val> | get_view | set_view <arr>",
-  "  dist [name,] <s1>, <s2> | measure sasa [sel] | count_atoms [sel] | count_residues [sel]",
-  "  angle / get_angle <s1>, <s2>, <s3> | dihedral / get_dihedral <s1>, <s2>, <s3>, <s4>",
+  "  dist [name,] <s1>, <s2> | measure sasa|rmsd|dist|angle|dihedral|com|rg|inertia [...] | count_atoms [sel]",
+  "  angle / get_angle [name,] <s1>, <s2>, <s3> | dihedral (torsion) / get_dihedral [name,] <s1>, <s2>, <s3>, <s4>",
   "  hbonds | clashes | saltbridges [<sel1> [, <sel2>]] [options]  (append clear to remove that layer)",
   "  preset <cartoon|secstruct|surface|atoms|sticks|ligand|publication> | bg_color <color>",
+  "  opacity / transparency <0..1|0..100%> [, <rep>] [, <obj>] | scene [save|restore|list|delete <name>]",
   "  @<file.pml> | run <file.pml|py> | source / vmd_run <file.tcl> | pymol_run <file>",
   "  ramachandran | contactmap [cutoff] | profiles (or bfactor) | gpu / sysinfo | alias <short>, <cmd> | clear",
+  "  roll [x|y|z] [, <deg/s>] | movie [<scene1>, <scene2>...] | morph <obj1>, <obj2> | morph play|pause|stop|<0..100%>",
   "  rock | spin_inertia [on|off|toggle] (damped flick-to-spin after a fast left-drag release)",
 ];
 
 const ANGLE_HELP = [
-  "Usage: angle <atom1>, <atom2>, <atom3>  (get_angle prints only)",
+  "Usage: angle [[<name>,] <atom1>, <atom2>, <atom3>]  (get_angle prints only; bare angle activates pick mode)",
   "  Select one atom per argument. The second atom is the vertex. Example: angle /A/10/N, /A/10/CA, /A/10/C",
 ];
 const DIHEDRAL_HELP = [
-  "Usage: dihedral <atom1>, <atom2>, <atom3>, <atom4>  (get_dihedral prints only)",
-  "  Signed torsion about atoms 2 and 3 in degrees. Example: dihedral /A/9/C, /A/10/N, /A/10/CA, /A/10/C",
+  "Usage: dihedral [[<name>,] <atom1>, <atom2>, <atom3>, <atom4>]  (alias: torsion; get_dihedral prints only)",
+  "  Signed torsion about atoms 2 and 3 in degrees. Bare command activates pick mode. Example: dihedral /A/9/C, /A/10/N, /A/10/CA, /A/10/C",
+];
+const SALTBRIDGE_HELP = [
+  "Usage: saltbridges [<sel1> [, <sel2>]] [cutoff=4.0] [include_his=off] [inter_chain=off] | saltbridges clear",
+  "  Alias: salt_bridges. Find oppositely charged atom pairs within the cutoff in Å. Example: saltbridges chain A, chain B include_his=on",
+];
+
+const OPACITY_HELP = [
+  "Usage: opacity <0..1|0..100%> [, <rep>] [, <obj>]  (transparency is 1 - opacity)",
+  "  Adjust layer opacity on the active or named object. Example: opacity 0.4, surface | transparency 60%, cartoon",
+];
+const INERTIA_HELP = [
+  "Usage: com [<sel>] [include_solvent=off] [include_hetero=off]  (aliases: centerofmass, rg, inertia)",
+  "  Compute mass-weighted center of mass, radius of gyration (Rg), and principal moments/axes of inertia.",
+];
+const ROLL_HELP = [
+  "Usage: roll [x|y|z] [, <degrees per second>] | roll stop",
+  "  Rotate the view continuously (default: y, 30). Repeating the same command stops it.",
+];
+const MOVIE_HELP = [
+  "Usage: movie [<scene1>, <scene2>, ...] [seconds=3] [loop=off] | movie stop",
+  "  Fly the camera through saved scenes (all of them by default). Representations are not changed. A click stops it.",
+];
+const MORPH_HELP = [
+  "Usage: morph <obj1>, <obj2> [seconds=4] [loop=off] | morph play|pause|stop | morph <0..1|0..100%>",
+  "  Move between two conformations with matching chains and residue numbers. Domains turn as rigid units. Align first. Objects are not modified.",
+];
+const SCENE_HELP = [
+  "Usage: scene [<name> | save <name> | restore <name> | list | delete <name> | clear]  (alias: view)",
+  "  Also accepts PyMOL forms: scene <name>, store | scene <name>, recall | scene <name>, delete",
 ];
 
 export const COMMAND_TOPIC_HELP: Record<string, string[]> = {
@@ -127,20 +167,31 @@ export const COMMAND_TOPIC_HELP: Record<string, string[]> = {
   get_angle: ANGLE_HELP,
   dihedral: DIHEDRAL_HELP,
   get_dihedral: DIHEDRAL_HELP,
+  torsion: DIHEDRAL_HELP,
+  get_torsion: DIHEDRAL_HELP,
+  opacity: OPACITY_HELP,
+  transparency: OPACITY_HELP,
+  roll: ROLL_HELP,
+  movie: MOVIE_HELP,
+  morph: MORPH_HELP,
+  scene: SCENE_HELP,
+  view: SCENE_HELP,
+  com: INERTIA_HELP,
+  centerofmass: INERTIA_HELP,
+  rg: INERTIA_HELP,
+  inertia: INERTIA_HELP,
   hbonds: [
-    "Usage: hbonds [<sel1> [, <sel2>]] [cutoff=3.5] [angle=120] [inter_chain=off] | hbonds clear",
+    "Usage: hbonds [<sel1> [, <sel2>]] [cutoff=3.5] [angle=120] [exclude_14=on] [inter_chain=off] | hbonds clear",
     "  Find donor–acceptor contacts within the active object, within one selection or between two selections.",
-    "  The cutoff is in Å. The minimum D–H···A angle in degrees applies with explicit H. Example: hbonds protein, ligand",
+    "  1–2, 1–3, and 1–4 bonded pairs are excluded by default (use exclude_14=off to include 1–4). Example: hbonds protein, ligand",
   ],
   clashes: [
-    "Usage: clashes [<sel1> [, <sel2>]] [overlap=0.4] [exclude_14=off] [inter_chain=off] | clashes clear",
-    "  Report van der Waals overlap in Å. Use exclude_14=on to also skip atoms separated by three bonds.",
+    "Usage: clashes [<sel1> [, <sel2>]] [overlap=0.4] [exclude_14=on] [inter_chain=off] | clashes clear",
+    "  Report van der Waals overlap in Å. 1–2, 1–3, and 1–4 bonded pairs are excluded by default (use exclude_14=off to include 1–4).",
     "  Example: clashes chain A, chain B overlap=0.6",
   ],
-  saltbridges: [
-    "Usage: saltbridges [<sel1> [, <sel2>]] [cutoff=4.0] [include_his=off] [inter_chain=off] | saltbridges clear",
-    "  Find oppositely charged atom pairs within the cutoff in Å. Example: saltbridges chain A, chain B include_his=on",
-  ],
+  saltbridges: SALTBRIDGE_HELP,
+  salt_bridges: SALTBRIDGE_HELP,
   docs: ["Usage: docs", "  Open Eumbra Command Reference PDF."],
   eumbra: ["Usage: eumbra", "  Print the Eumbra structural biology signature note."],
   "42": ["Usage: 42", "  Consult Deep Thought on protein folding, the universe, and everything."],
@@ -243,7 +294,7 @@ export const COMMAND_TOPIC_HELP: Record<string, string[]> = {
   reinitialize: ["Usage: reinitialize", "  Remove all loaded objects, reset camera/view/background, and clear the console log."],
   color: [
     "Usage: color <scheme|color_name|hex> [, <obj | obj chain X | obj and <sel> | obj/X | sel>]",
-    "  Schemes: chain, element, ss, ss_5state, bfactor, plddt, rainbow. Alias: colour. Object omitted = active object.",
+    "  Schemes: chain, element, ss, ss_5state, bfactor, plddt, coulomb, rainbow. Alias: colour. Object omitted = active object.",
     "  Coloring one chain creates/updates a copy object '<obj>_chain_<X>' (e.g. 'colour green, 5FJV chain A' -> 5FJV_chain_A).",
     "  The parent keeps every atom; hide or delete the copy and the parent shows that chain again. Only 'extract' removes atoms.",
   ],
@@ -404,6 +455,129 @@ function splitTopCommaOrSpace(rest: string): string[] {
   return rest.split(/\s+/).filter(Boolean);
 }
 
+/** Measurement names are single words, so an atom expression such as `/A/10/N` is never taken for one. */
+const MEASUREMENT_NAME = /^[\p{L}\p{N}_.-]+$/u;
+
+function parseGeometryCommand(kind: "angle" | "dihedral", rest: string, queryOnly: boolean): ParsedCommand {
+  const needed = kind === "angle" ? 3 : 4;
+  if (!rest) {
+    if (queryOnly) throw new Error(COMMAND_TOPIC_HELP[kind][0]);
+    return { type: "measure_geometry", kind, selections: [], queryOnly: false };
+  }
+  if (rest.includes(",")) {
+    const parts = rest.split(",").map((s) => s.trim());
+    if (parts.some((s) => !s)) throw new Error(COMMAND_TOPIC_HELP[kind][0]);
+    if (parts.length === needed) {
+      return { type: "measure_geometry", kind, selections: parts, queryOnly };
+    }
+    if (!queryOnly && parts.length === needed + 1) {
+      if (!MEASUREMENT_NAME.test(parts[0])) {
+        throw new Error(
+          `${kind === "angle" ? "Angle" : "Dihedral"} needs exactly ${needed} atoms, got ${parts.length}. ` +
+            `'${parts[0]}' is not a valid measurement name (use letters, digits, '_', '.' or '-').`
+        );
+      }
+      return { type: "measure_geometry", kind, name: parts[0], selections: parts.slice(1), queryOnly: false };
+    }
+    throw new Error(COMMAND_TOPIC_HELP[kind][0]);
+  }
+  const sp = rest.split(/\s+/).filter(Boolean);
+  if (sp.length === needed) {
+    return { type: "measure_geometry", kind, selections: sp, queryOnly };
+  }
+  throw new Error(COMMAND_TOPIC_HELP[kind][0]);
+}
+
+function extractPlaybackOptions(rest: string): { body: string; seconds?: number; loop?: boolean } {
+  const opts: { seconds?: number; loop?: boolean } = {};
+  const body = rest
+    .replace(/(^|[\s,])(seconds|loop)\s*=\s*([^\s,]*)/gi, (_m, _sep, rawKey: string, raw: string) => {
+      const key = rawKey.toLowerCase() as "seconds" | "loop";
+      if (opts[key] !== undefined) throw new Error(`Repeated option '${key}'`);
+      if (key === "loop") {
+        if (!/^(on|off|true|false|1|0)$/i.test(raw)) throw new Error("Use loop=on or loop=off");
+        opts.loop = /^(on|true|1)$/i.test(raw);
+      } else {
+        const n = Number(raw);
+        if (!raw || !(n >= MIN_PLAYBACK_SECONDS && n <= MAX_PLAYBACK_SECONDS)) {
+          throw new Error(`seconds must be between ${MIN_PLAYBACK_SECONDS} and ${MAX_PLAYBACK_SECONDS}`);
+        }
+        opts.seconds = n;
+      }
+      return " ";
+    })
+    .trim()
+    .replace(/,$/, "")
+    .trim();
+  return { body, ...opts };
+}
+
+function parsePlaybackCommand(cmd: "roll" | "movie" | "morph", rest: string): ParsedCommand {
+  const stop = /^(stop|off)$/i.test(rest.trim());
+  if (cmd === "roll") {
+    if (stop) return { type: "roll", action: "stop", axis: "y", degPerSec: 0 };
+    const args = splitTopCommaOrSpace(rest);
+    const axis = /^[xyz]$/i.test(args[0] || "") ? (args.shift()!.toLowerCase() as "x" | "y" | "z") : "y";
+    const degPerSec = args.length ? Number(args.shift()) : DEFAULT_ROLL_DEG_PER_SEC;
+    if (args.length || !degPerSec || !(Math.abs(degPerSec) <= 720)) throw new Error(ROLL_HELP[0]);
+    return { type: "roll", action: "toggle", axis, degPerSec };
+  }
+  if (stop) {
+    return cmd === "movie" ? { type: "movie", action: "stop", scenes: [] } : { type: "morph", action: "stop" };
+  }
+  const { body, ...options } = extractPlaybackOptions(rest);
+  if (cmd === "movie") {
+    const scenes = body.replace(/^play(?=\s|$)/i, "").split(",").map((s) => s.trim()).filter(Boolean);
+    if (scenes.length === 1) throw new Error("Name at least two scenes, or none to use all of them.");
+    return { type: "movie", action: "play", scenes, ...options };
+  }
+  if (/^(play|pause)$/i.test(body)) {
+    return { type: "morph", action: body.toLowerCase() as "play" | "pause" };
+  }
+  const num = /^(\d*\.?\d+)(%?)$/.exec(body);
+  if (num) {
+    const fraction = Number(num[1]) / (num[2] ? 100 : 1);
+    if (fraction > 1) throw new Error("Morph position must be 0..1 or 0..100%");
+    return { type: "morph", action: "seek", fraction };
+  }
+  const objs = body ? splitTopCommaOrSpace(body) : [];
+  if (objs.length !== 0 && objs.length !== 2) throw new Error(MORPH_HELP[0]);
+  return { type: "morph", action: "start", objA: objs[0], objB: objs[1], ...options };
+}
+
+function parseInertiaCommand(rest: string): ParsedCommand {
+  const normalized = rest.trim().replace(/\s*=\s*/g, "=").replace(/\s*,\s*/g, ",");
+  const firstOption = normalized.search(/(?:^|[\s,])(?=[\w-]+=)/);
+  const rawSel = (firstOption < 0 ? normalized : normalized.slice(0, firstOption)).trim();
+  let include_solvent: boolean | undefined;
+  let include_hetero: boolean | undefined;
+  const seen = new Set<string>();
+  if (firstOption >= 0) {
+    const args = normalized.slice(firstOption).replace(/^[\s,]/, "");
+    for (const arg of args.split(/,|\s+/)) {
+      if (!arg) continue;
+      const m = /^(\w+)=([^=]+)$/.exec(arg.toLowerCase());
+      if (!m) throw new Error(INERTIA_HELP[0]);
+      const [, key, raw] = m;
+      if (seen.has(key)) throw new Error(`Repeated option '${key}'`);
+      seen.add(key);
+      if (key !== "include_solvent" && key !== "include_hetero") {
+        throw new Error(`Unsupported option '${key}'. ${INERTIA_HELP[0]}`);
+      }
+      if (!/^(on|off|true|false|1|0)$/.test(raw)) throw new Error(`Use ${key}=on or ${key}=off`);
+      const flag = /^(on|true|1)$/.test(raw);
+      if (key === "include_solvent") include_solvent = flag;
+      else include_hetero = flag;
+    }
+  }
+  return {
+    type: "measure_inertia",
+    expr: rawSel || undefined,
+    ...(include_solvent !== undefined ? { include_solvent } : {}),
+    ...(include_hetero !== undefined ? { include_hetero } : {}),
+  };
+}
+
 function parseInteractionCommand(kind: InteractionKind, rest: string): ParsedCommand {
   const options: InteractionOptions = {};
   if (rest.toLowerCase() === "clear") {
@@ -431,7 +605,7 @@ function parseInteractionCommand(kind: InteractionKind, rest: string): ParsedCom
       if (key in options) throw new Error(`Repeated option '${key}'`);
       if (
         key === "inter_chain" ||
-        (key === "exclude_14" && kind === "clashes") ||
+        (key === "exclude_14" && (kind === "clashes" || kind === "hbonds")) ||
         (key === "include_his" && kind === "saltbridges")
       ) {
         if (!/^(on|off|true|false|1|0)$/.test(raw)) throw new Error(`Use ${key}=on or ${key}=off`);
@@ -491,6 +665,7 @@ export function parseCommand(rawInput: string): ParsedCommand {
   if (cmd === "undo") return { type: "undo" };
   if (cmd === "redo") return { type: "redo" };
   if (cmd === "rock") return { type: "rock" };
+  if (cmd === "roll" || cmd === "movie" || cmd === "morph") return parsePlaybackCommand(cmd, rest);
   if (cmd === "get_view") return { type: "get_view" };
   if (cmd === "eumbra") return { type: "eumbra" };
   if (cmd === "42") return { type: "easter_42" };
@@ -565,6 +740,81 @@ export function parseCommand(rawInput: string): ParsedCommand {
       throw new Error("set_view requires 8 or 10 finite numbers");
     }
     return { type: "set_view", values: nums };
+  }
+
+  if (cmd === "opacity" || cmd === "transparency") {
+    const isTrans = cmd === "transparency";
+    const usage = OPACITY_HELP[0];
+    if (!rest) throw new Error(usage);
+    const parts = rest.split(",").map((s) => s.trim());
+    if (parts.length > 3 || parts.some((s) => !s)) throw new Error(usage);
+    const rawVal = parts[0];
+    let val: number;
+    if (/^(?:\d+(?:\.\d+)?|\.\d+)%$/.test(rawVal)) {
+      const pct = Number(rawVal.slice(0, -1));
+      if (!Number.isFinite(pct) || pct < 0 || pct > 100) throw new Error(usage);
+      val = pct / 100;
+    } else if (/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(rawVal)) {
+      val = Number(rawVal);
+      if (!Number.isFinite(val) || val < 0 || val > 1) throw new Error(usage);
+    } else {
+      throw new Error(usage);
+    }
+    const opacity = Math.round((isTrans ? 1 - val : val) * 1000) / 1000;
+    let rep: RepMethod | undefined;
+    let expr: string | undefined;
+    if (parts.length === 2) {
+      const norm = normalizeRep(parts[1]);
+      if (norm && norm !== "waters" && norm !== "ligands") rep = norm;
+      else expr = parts[1];
+    } else if (parts.length === 3) {
+      const norm = normalizeRep(parts[1]);
+      if (!norm || norm === "waters" || norm === "ligands") {
+        throw new Error(`Unknown representation '${parts[1]}'. Use cartoon, stick, ball_stick, line, sphere, or surface.`);
+      }
+      rep = norm;
+      expr = parts[2];
+    }
+    return { type: "set_opacity", opacity, rep, expr };
+  }
+
+  if (cmd === "scene" || cmd === "view") {
+    const trimmed = rest.trim();
+    if (!trimmed || trimmed.toLowerCase() === "list") {
+      return { type: "scene", action: "list" };
+    }
+    if (trimmed.toLowerCase() === "clear") {
+      return { type: "scene", action: "clear" };
+    }
+    if (trimmed.includes(",")) {
+      const comma = trimmed.split(",").map((s) => s.trim());
+      if (comma.length !== 2 || !comma[0] || !comma[1]) throw new Error(SCENE_HELP[0]);
+      const [name, actRaw] = comma;
+      const act = actRaw.toLowerCase();
+      if (name === "*" && act === "clear") return { type: "scene", action: "clear" };
+      if (name === "__proto__" || name === "prototype") throw new Error(`Invalid scene name '${name}'.`);
+      if (act === "store" || act === "save") return { type: "scene", action: "save", name };
+      if (act === "recall" || act === "restore" || act === "load") return { type: "scene", action: "recall", name };
+      if (act === "delete" || act === "remove" || act === "clear") return { type: "scene", action: "delete", name };
+      throw new Error(SCENE_HELP[0]);
+    }
+    const toks = trimmed.split(/\s+/);
+    const sub = toks[0].toLowerCase();
+    const tail = trimmed.slice(toks[0].length).trim();
+    if (sub === "save" || sub === "store") {
+      if (!tail) throw new Error(SCENE_HELP[0]);
+      if (tail === "__proto__" || tail === "prototype") throw new Error(`Invalid scene name '${tail}'.`);
+      return { type: "scene", action: "save", name: tail };
+    }
+    if (sub === "restore" || sub === "recall" || sub === "load") {
+      if (!tail) throw new Error(SCENE_HELP[0]);
+      return { type: "scene", action: "recall", name: tail };
+    }
+    if (sub === "delete" || sub === "remove") {
+      if (!tail) throw new Error(SCENE_HELP[0]);
+      return { type: "scene", action: "delete", name: tail };
+    }
+    return { type: "scene", action: "recall", name: trimmed };
   }
 
   if (cmd === "set_color") {
@@ -717,7 +967,7 @@ export function parseCommand(rawInput: string): ParsedCommand {
 
   if (cmd === "color" || cmd === "colour") {
     if (!rest) {
-      throw new Error("Usage: color <chain|element|ss|ss_5state|bfactor|plddt|rainbow|color> [, <sel>]");
+      throw new Error("Usage: color <chain|element|ss|ss_5state|bfactor|plddt|coulomb|rainbow|color> [, <sel>]");
     }
     const KNOWN_SCHEMES = new Set([
       "chain",
@@ -741,6 +991,9 @@ export function parseCommand(rawInput: string): ParsedCommand {
       "bfactor_thermal",
       "thermal",
       "plddt",
+      "coulomb",
+      "coulombic",
+      "esp",
       "rainbow",
       "spectrum",
       "chainbow",
@@ -793,6 +1046,9 @@ export function parseCommand(rawInput: string): ParsedCommand {
       return { type: "color", colorMethod: "bfactor_thermal", expr };
     }
     if (colTok === "plddt") return { type: "color", colorMethod: "plddt", expr };
+    if (colTok === "coulomb" || colTok === "coulombic" || colTok === "esp") {
+      return { type: "color", colorMethod: "coulomb", expr };
+    }
     if (colTok === "rainbow" || colTok === "spectrum" || colTok === "chainbow") {
       return { type: "color", colorMethod: "rainbow", expr };
     }
@@ -919,17 +1175,24 @@ export function parseCommand(rawInput: string): ParsedCommand {
     return { type: "bg_color", color: resolvePymolColor(rest) || rest };
   }
 
-  if (cmd === "angle" || cmd === "get_angle" || cmd === "dihedral" || cmd === "get_dihedral") {
+  if (
+    cmd === "angle" ||
+    cmd === "get_angle" ||
+    cmd === "dihedral" ||
+    cmd === "get_dihedral" ||
+    cmd === "torsion" ||
+    cmd === "get_torsion"
+  ) {
     const kind = cmd.endsWith("angle") ? "angle" : "dihedral";
-    const selections = rest.split(",").map((s) => s.trim());
-    if (selections.length !== (kind === "angle" ? 3 : 4) || selections.some((s) => !s)) {
-      throw new Error(COMMAND_TOPIC_HELP[kind][0]);
-    }
-    return { type: "measure_geometry", kind, selections, queryOnly: cmd.startsWith("get_") };
+    return parseGeometryCommand(kind, rest, cmd.startsWith("get_"));
   }
 
-  if (cmd === "hbonds" || cmd === "clashes" || cmd === "saltbridges") {
-    return parseInteractionCommand(cmd, rest);
+  if (cmd === "com" || cmd === "centerofmass" || cmd === "rg" || cmd === "inertia") {
+    return parseInertiaCommand(rest);
+  }
+
+  if (cmd === "hbonds" || cmd === "clashes" || cmd === "saltbridges" || cmd === "salt_bridges") {
+    return parseInteractionCommand(cmd === "salt_bridges" ? "saltbridges" : cmd, rest);
   }
 
   if (cmd === "dist" || cmd === "distance") {
@@ -950,7 +1213,7 @@ export function parseCommand(rawInput: string): ParsedCommand {
 
   if (cmd === "measure") {
     if (parts.length < 2) {
-      throw new Error("Usage: measure sasa [sel] | measure rmsd <obj1> <obj2> | measure dist [<s1>, <s2>]");
+      throw new Error("Usage: measure sasa [sel] | measure rmsd <obj1> <obj2> | measure dist|angle|dihedral [...]");
     }
     const sub = parts[1].toLowerCase();
     const tail = line.slice(line.toLowerCase().indexOf(sub) + sub.length).trim();
@@ -977,7 +1240,16 @@ export function parseCommand(rawInput: string): ParsedCommand {
       }
       throw new Error("Usage: measure dist [<sel1>, <sel2>]");
     }
-    throw new Error(`Unknown measure target '${sub}'. Use 'sasa', 'rmsd', or 'dist'.`);
+    if (sub === "angle") {
+      return parseGeometryCommand("angle", tail, false);
+    }
+    if (sub === "dihedral" || sub === "torsion") {
+      return parseGeometryCommand("dihedral", tail, false);
+    }
+    if (sub === "com" || sub === "centerofmass" || sub === "rg" || sub === "inertia") {
+      return parseInertiaCommand(tail);
+    }
+    throw new Error(`Unknown measure target '${sub}'. Use 'sasa', 'rmsd', 'dist', 'angle', 'dihedral', 'com', 'rg', or 'inertia'.`);
   }
 
   if (cmd === "alter") {

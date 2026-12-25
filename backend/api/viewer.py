@@ -160,7 +160,11 @@ def superpose_pair(req: SuperposeRequest):
             cache = ViewerPairCache()
             JOB_MANAGER.set_viewer_cache(req.job_id, req.pair_id, cache)
 
-        cache_key = (req.mode, req.frame, m_ch if req.mode == "chain" else None, n_ch if req.mode == "chain" else None)
+        tm_frame_available = pair_res.complex_tm is not None and cache.complex_tm_transform is not None
+        effective_frame = req.frame
+        if pair_res.complex_tm is None or (req.mode == "complex" and not tm_frame_available):
+            effective_frame = "rmsd"
+        cache_key = (req.mode, effective_frame, m_ch if req.mode == "chain" else None, n_ch if req.mode == "chain" else None)
 
         # Ensure structures are available (in-memory cache hit avoids disk read & re-parse)
         nat_loaded = None
@@ -181,7 +185,7 @@ def superpose_pair(req: SuperposeRequest):
         # Resolve cached transform for the requested mode/frame
         transform: tuple | None = None
         alignment_info = ""
-        if req.mode == "complex" and req.frame == "rmsd":
+        if req.mode == "complex" and effective_frame == "rmsd":
             if cache.complex_rmsd_transform is None:
                 rep = compute_optimal_rmsd(mod_st, nat_st, fit=True, objective="rmsd")
                 cache.complex_rmsd_transform = (rep.t, rep.R)
@@ -191,6 +195,8 @@ def superpose_pair(req: SuperposeRequest):
                 if pair_res.complex_rmsd is not None
                 else "Complex RMSD-optimal"
             )
+            if not tm_frame_available:
+                alignment_info += " (TM frame unavailable)"
         elif req.mode == "complex":
             transform = cache.complex_tm_transform
             alignment_info = (
@@ -198,13 +204,6 @@ def superpose_pair(req: SuperposeRequest):
                 if pair_res.complex_tm is not None
                 else "Complex TM"
             )
-            if transform is None:
-                # TM-score was skipped / USalign unavailable: superpose RMSD-optimally instead.
-                if cache.complex_rmsd_transform is None:
-                    rep = compute_optimal_rmsd(mod_st, nat_st, fit=True, objective="rmsd")
-                    cache.complex_rmsd_transform = (rep.t, rep.R)
-                transform = cache.complex_rmsd_transform
-                alignment_info = "Complex RMSD-optimal (TM-score unavailable)"
         elif m_ch and n_ch:
             transform = cache.chain_transforms.get((m_ch, n_ch))
             if transform is None and pair_res.complex_tm is None:
@@ -221,6 +220,9 @@ def superpose_pair(req: SuperposeRequest):
                 if tm_info and tm_info.tm_score is not None
                 else f"Chain {m_ch} -> {n_ch}"
             )
+
+        if req.mode == "chain" and pair_res.complex_tm is None and transform is None:
+            raise StructureError("Cannot fit the selected chains with Kabsch. Select two chains with at least three aligned Cα atoms.")
 
         payload: dict
         if req.open_sessions:
@@ -326,12 +328,13 @@ def superpose_pair(req: SuperposeRequest):
             {
                 "pdb_id": pair_res.pdb_id,
                 "category": pair_res.category,
-                "frame": req.frame,
+                "frame": effective_frame,
+                "tm_frame_available": tm_frame_available,
                 "complex_tm": pair_res.complex_tm,
                 "complex_rmsd": pair_res.complex_rmsd,
                 "complex_pruned_rmsd": pair_res.complex_pruned_rmsd,
                 "chain_mapping": pair_res.chain_mapping,
-                "tm_chain_mapping": pair_res.tm_chain_mapping or pair_res.chain_mapping,
+                "tm_chain_mapping": (pair_res.tm_chain_mapping or pair_res.chain_mapping) if pair_res.complex_tm is not None else "",
                 "rmsd_chain_mapping": pair_res.rmsd_chain_mapping or pair_res.chain_mapping,
                 "mappings_diverge": pair_res.mappings_diverge,
                 "chains": [

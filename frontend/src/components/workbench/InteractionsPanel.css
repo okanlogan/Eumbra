@@ -10,23 +10,32 @@
   accent-color: var(--color-copper);
 }
 .ia-panel h3 {
-  margin: 12px 0 4px;
-  color: var(--color-ink-2);
-  font-weight: 500;
-  font-size: 11px;
+  margin: 14px 0 6px;
+  color: var(--color-ink-3);
+  font-weight: 600;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
 }
 .ia-panel p { margin: 4px 0; color: var(--color-ink-2); overflow-wrap: anywhere; }
 .ia-panel button, .ia-panel summary, .ia-panel input[type=checkbox] { cursor: pointer; }
 .ia-panel button {
-  padding: 2px 8px;
-  border-radius: 4px;
-  color: var(--color-ink);
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  color: var(--color-ink-2);
   background: var(--color-raised);
+  box-shadow: inset 0 0 0 1px var(--color-hairline);
+  transition: background-color 120ms ease, color 120ms ease;
 }
 .ia-panel button:disabled { opacity: .5; cursor: default; }
-.ia-panel button:hover:enabled, .ia-panel button[aria-pressed=true] {
+.ia-panel button:hover:enabled {
   color: var(--color-ink);
   background: var(--color-lift);
+}
+.ia-panel button[aria-pressed=true] {
+  color: var(--color-copper-hi);
+  background: var(--color-copper-wash);
+  box-shadow: inset 0 0 0 1px var(--color-copper-glow);
 }
 .ia-row, .ia-panel label { display: flex; align-items: center; gap: 4px; }
 .ia-row { justify-content: space-between; margin: 4px 0; }
@@ -35,24 +44,39 @@
 .ia-measures { max-height: 120px; overflow-y: auto; }
 .ia-measures label { overflow-wrap: anywhere; }
 .ia-measures input { flex-shrink: 0; }
-.ia-layer button { flex: 1; text-align: left; background: transparent; }
+.ia-layer button { flex: 1; text-align: left; background: transparent; box-shadow: none; }
 .ia-layer span:last-child { float: right; }
-.ia-settings { padding: 8px 0; margin: 8px 0; border-block: 1px solid var(--color-line); }
+.ia-settings { padding: 8px 0; margin: 8px 0; border-block: 1px solid var(--color-hairline); }
 .ia-settings summary { color: var(--color-copper-hi); }
 .ia-settings form { display: grid; gap: 8px; margin-top: 8px; }
 .ia-settings input:not([type=checkbox]) {
   min-width: 0;
   padding: 2px 4px;
-  background: var(--color-canvas);
-  border-radius: 4px;
-  border: 1px solid var(--color-line-strong);
+  background: var(--color-well);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-hairline);
 }
 .ia-settings input[type=number] { margin-left: auto; width: 42%; }
 .ia-table { overflow: auto; max-height: 42vh; margin-top: 8px; scrollbar-width: thin; }
 .ia-table table { width: 100%; white-space: nowrap; font-size: 10px; text-align: left; }
-.ia-table th { position: sticky; top: 0; background: var(--color-raised); }
+.ia-table th { position: sticky; top: 0; background: var(--color-raised); box-shadow: inset 0 -1px 0 var(--color-hairline); }
+.ia-table th button { box-shadow: none; background: transparent; }
 .ia-table th button { width: 100%; text-align: left; }
-.ia-table td { padding: 4px 6px; border-bottom: 1px solid var(--color-line-soft); }
+.ia-table td { padding: 4px 6px; border-bottom: 1px solid var(--color-hairline-soft); }
 .ia-table tbody tr { cursor: pointer; }
 .ia-table tbody tr:hover, .ia-table tbody tr[aria-selected=true] { background: var(--color-lift); }
 .ia-panel .ia-severe { color: #ff899b; }
+
+/* Light mode: idle buttons get a visible edge, pressed toggles a solid copper outline. */
+:root[data-theme-tone="light"] .ia-panel button {
+  box-shadow: inset 0 0 0 1px var(--color-line);
+}
+:root[data-theme-tone="light"] .ia-panel button:hover:enabled {
+  box-shadow: inset 0 0 0 1px var(--color-line-strong);
+}
+:root[data-theme-tone="light"] .ia-panel button[aria-pressed=true] {
+  color: var(--color-copper-hi);
+  background: var(--color-copper-wash);
+  box-shadow: inset 0 0 0 1px var(--color-copper), 0 1px 2px 0 rgb(48 36 26 / 0.16);
+  font-weight: 600;
+}

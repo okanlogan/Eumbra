@@ -18,6 +18,7 @@
 *.mol2 -text
 *.sdf  -text
 *.pae  -text
+*.data -text
 *.eumbra binary
 
 # Binaries

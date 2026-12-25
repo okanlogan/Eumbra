@@ -1,0 +1,85 @@
+{
+  "dataset": "Top8000 Ramachandran Percentage Contour Grids",
+  "version": "Top8000-2016 (rlabduke/reference_data Top8000_ramachandran_pct_contour_grids)",
+  "source_organization": "Richardson Lab, Department of Biochemistry, Duke University",
+  "source_repository": "https://github.com/rlabduke/reference_data/tree/7b0c33dd2885380f44c49ede639d84d5e87abad9/Top8000/Top8000_ramachandran_pct_contour_grids",
+  "license": "CC-BY-4.0",
+  "license_url": "https://creativecommons.org/licenses/by/4.0/",
+  "modified": false,
+  "modification_note": "All six rama8000-*.data tables are redistributed unmodified from rlabduke/reference_data. Periodic bilinear interpolation and Favored/Allowed/Outlier classification thresholds follow MolProbity / cctbx mmtbx.validation.ramalyze.",
+  "citations": [
+    "Williams CJ, Headd JJ, Moriarty NW, Prisant MG, Videau LL, Deis LN, Verma V, Keedy DA, Hintze BJ, Chen VB, Jain S, Lewis SM, Arendall WB 3rd, Snoeyink J, Adams PD, Lovell SC, Richardson JS, Richardson DC. MolProbity: More and better reference data for improved all-atom structure validation. Protein Science. 2018;27(1):293-315. doi:10.1002/pro.3330",
+    "Lovell SC, Davis IW, Arendall WB 3rd, de Bakker PIW, Word JM, Prisant MG, Richardson JS, Richardson DC. Structure validation by Calpha geometry: phi,psi and Cbeta deviation. Proteins. 2003;50(3):437-450. doi:10.1002/prot.10286"
+  ],
+  "grid_specification": {
+    "dimensions": [180, 180],
+    "bounds_deg": [-180.0, 180.0],
+    "step_deg": 2.0,
+    "node_centers_deg": [-179.0, 179.0],
+    "periodic_wrapping": true,
+    "unlisted_bin_value": 0.0,
+    "interpolation": "periodic_bilinear"
+  },
+  "tables": {
+    "General": {
+      "filename": "rama8000-general-noGPIVpreP.data",
+      "upstream_description": "General (no G/P/I/V/preP), 70%, B<30",
+      "source_url": "https://raw.githubusercontent.com/rlabduke/reference_data/7b0c33dd2885380f44c49ede639d84d5e87abad9/Top8000/Top8000_ramachandran_pct_contour_grids/rama8000-general-noGPIVpreP.data",
+      "sha256": "ccdbc6a201ca2510119e77b0dd169ca2cdea7f2c9ed348555a3b1129f8c2b00a",
+      "bytes": 891343,
+      "nonzero_bins": 27151,
+      "favored_threshold": 0.02,
+      "allowed_threshold": 0.0005
+    },
+    "Glycine": {
+      "filename": "rama8000-gly-sym.data",
+      "upstream_description": "Gly (sym), 70%, B<30",
+      "source_url": "https://raw.githubusercontent.com/rlabduke/reference_data/7b0c33dd2885380f44c49ede639d84d5e87abad9/Top8000/Top8000_ramachandran_pct_contour_grids/rama8000-gly-sym.data",
+      "sha256": "89c75a5ac036ff3309c51b46a2412f30137827abaff4606209ed41e04fcba637",
+      "bytes": 946529,
+      "nonzero_bins": 29072,
+      "favored_threshold": 0.02,
+      "allowed_threshold": 0.001
+    },
+    "Trans-Proline": {
+      "filename": "rama8000-transpro.data",
+      "upstream_description": "trans Pro, 70%, B<30",
+      "source_url": "https://raw.githubusercontent.com/rlabduke/reference_data/7b0c33dd2885380f44c49ede639d84d5e87abad9/Top8000/Top8000_ramachandran_pct_contour_grids/rama8000-transpro.data",
+      "sha256": "092b4c0bcd2fe846a063000c83d13cbe62ff43b2dafd67ecb8a47042cce747ec",
+      "bytes": 308700,
+      "nonzero_bins": 9276,
+      "favored_threshold": 0.02,
+      "allowed_threshold": 0.001
+    },
+    "Cis-Proline": {
+      "filename": "rama8000-cispro.data",
+      "upstream_description": "cis Pro, 70%, B<30",
+      "source_url": "https://raw.githubusercontent.com/rlabduke/reference_data/7b0c33dd2885380f44c49ede639d84d5e87abad9/Top8000/Top8000_ramachandran_pct_contour_grids/rama8000-cispro.data",
+      "sha256": "143a3004668baefaf6749bd9c2acbe829d3b1a93059c74ba766b04f1e00f43ab",
+      "bytes": 214777,
+      "nonzero_bins": 6510,
+      "favored_threshold": 0.02,
+      "allowed_threshold": 0.002
+    },
+    "Pre-Proline": {
+      "filename": "rama8000-prepro-noGP.data",
+      "upstream_description": "pre-Pro (no G/P), 70%, B<30",
+      "source_url": "https://raw.githubusercontent.com/rlabduke/reference_data/7b0c33dd2885380f44c49ede639d84d5e87abad9/Top8000/Top8000_ramachandran_pct_contour_grids/rama8000-prepro-noGP.data",
+      "sha256": "1cc10b92911d47ca775f0a8131a029b42634dbe26364cece4cfdc8c85b9c3fab",
+      "bytes": 574864,
+      "nonzero_bins": 17410,
+      "favored_threshold": 0.02,
+      "allowed_threshold": 0.001
+    },
+    "Isoleucine / Valine": {
+      "filename": "rama8000-ileval-nopreP.data",
+      "upstream_description": "Ile/Val (no preP), 70%, B<30",
+      "source_url": "https://raw.githubusercontent.com/rlabduke/reference_data/7b0c33dd2885380f44c49ede639d84d5e87abad9/Top8000/Top8000_ramachandran_pct_contour_grids/rama8000-ileval-nopreP.data",
+      "sha256": "567e1318128a50b8f44362427bf717d564749936d22d5dbfd34e5b0c17819276",
+      "bytes": 704470,
+      "nonzero_bins": 21272,
+      "favored_threshold": 0.02,
+      "allowed_threshold": 0.001
+    }
+  }
+}

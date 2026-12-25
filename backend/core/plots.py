@@ -4,17 +4,22 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import io
 import math
 import re
 import threading
 from array import array
-from collections import OrderedDict
+from collections import Counter, OrderedDict
+from collections.abc import Sequence
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Literal
 
 import gemmi
 import numpy as np
 from Bio.PDB.SASA import ShrakeRupley
 
+from ..config import get_top8000_dir
 from .structure_io import safe_block_name, to_biopython
 
 # Tien et al. (2013) theoretical maximum ASA (A^2, Wilke/empirical)
@@ -42,86 +47,60 @@ MAX_ASA_TIEN_2013: dict[str, float] = {
     "VAL": 174.0,
 }
 
-_AI_MODEL_MARKERS = (
-    "af-",
-    "_af_",
-    "af_model",
-    "af2",
-    "af3",
-    "fold_",
-    "alphafold",
-    "colabfold",
-    "esmfold",
-    "esm2",
-    "esm3",
-    "boltz",
-    "openfold",
-    "omegafold",
-    "rosettafold",
-    "_unrelaxed",
-    "_relaxed",
-    "rank_00",
-    "model_idx_",
-)
 
-# Multi-basin Ramachandran periodic rotated-Gaussian calibration:
-# (phi0, psi0, sigma_u, sigma_v, theta_deg, weight)
-_RAMA_BASINS: dict[str, list[tuple[float, float, float, float, float, float]]] = {
-    "General": [
-        # Right-handed alpha-helix + extension
-        (-63.0, -41.0, 24.0, 17.0, -24.0, 3.0),
-        (-78.0, -18.0, 23.0, 18.0, -15.0, 2.1),
-        (-95.0, -5.0, 20.0, 15.0, 0.0, 1.5),
-        # Beta-sheet + PPII continuum
-        (-142.0, 154.0, 30.0, 24.0, -18.0, 2.6),
-        (-114.0, 132.0, 30.0, 25.0, -15.0, 2.6),
-        (-74.0, 138.0, 23.0, 23.0, 10.0, 2.6),
-        # Left-handed alpha_L
-        (58.0, 40.0, 17.0, 19.0, 15.0, 2.0),
-        # Broad allowed bridge/gamma/loop envelopes (peak ~0.7 < 1.0 -> Allowed, not Favored)
-        (-78.0, 20.0, 28.0, 34.0, 0.0, 0.65),
-        (-125.0, 35.0, 34.0, 34.0, 0.0, 0.62),
-        (-110.0, 82.0, 42.0, 26.0, 0.0, 0.60),
-        (55.0, 38.0, 26.0, 34.0, 0.0, 0.55),
-        (72.0, -155.0, 24.0, 28.0, 0.0, 0.45),
-    ],
-    "Glycine": [
-        # Four characteristic Gly quadrants
-        (-78.0, 155.0, 30.0, 30.0, -10.0, 2.5),
-        (78.0, -155.0, 30.0, 30.0, -10.0, 2.5),
-        (-75.0, -162.0, 30.0, 28.0, 0.0, 2.3),
-        (75.0, 162.0, 30.0, 28.0, 0.0, 2.3),
-        (-72.0, -30.0, 28.0, 28.0, -15.0, 2.4),
-        (72.0, 30.0, 28.0, 28.0, -15.0, 2.4),
-        (-155.0, 160.0, 34.0, 26.0, 0.0, 1.9),
-        (155.0, -160.0, 34.0, 26.0, 0.0, 1.9),
-        # Allowed symmetric bridge corridors & wide turns
-        (-95.0, 60.0, 36.0, 52.0, 0.0, 0.60),
-        (95.0, -60.0, 36.0, 52.0, 0.0, 0.60),
-        (-102.0, -105.0, 34.0, 32.0, 0.0, 0.52),
-        (102.0, 105.0, 34.0, 32.0, 0.0, 0.52),
-    ],
-    "Proline": [
-        # Alpha-Pro & PPII-Pro restricted to phi ~ -63
-        (-63.0, -34.0, 15.0, 20.0, -10.0, 2.8),
-        (-65.0, 146.0, 15.0, 23.0, 5.0, 2.8),
-        # Allowed Pro bridge & high-psi band (still tightly bound in phi)
-        (-66.0, 20.0, 18.0, 38.0, 0.0, 0.58),
-        (-66.0, -172.0, 16.0, 24.0, 0.0, 0.55),
-    ],
-    "Pre-Pro": [
-        # Pre-Pro: tighter steric constraints near beta / PPII / alpha_R
-        (-63.0, -40.0, 20.0, 15.0, -20.0, 2.8),
-        (-132.0, 144.0, 25.0, 23.0, -15.0, 2.4),
-        (-108.0, 128.0, 23.0, 22.0, -10.0, 2.4),
-        (-72.0, 142.0, 18.0, 20.0, 10.0, 2.4),
-        (56.0, 42.0, 14.0, 15.0, 10.0, 1.7),
-        # Allowed Pre-Pro envelope
-        (-115.0, 48.0, 32.0, 34.0, 0.0, 0.55),
-        (-102.0, -22.0, 28.0, 24.0, 0.0, 0.55),
-        (-78.0, 15.0, 20.0, 22.0, 0.0, 0.48),
-        (56.0, 42.0, 24.0, 28.0, 0.0, 0.48),
-    ],
+# Richardson Lab Top8000 distributions (CC BY 4.0; Williams et al. 2018, Lovell et al. 2003).
+# Classification thresholds and residue-class priority follow MolProbity / cctbx
+# mmtbx/validation/ramalyze.py (evalScore and is_cislike_peptide) and rama_eval.h.
+_RAMA_TABLES: dict[str, tuple[str, float, str]] = {
+    "General": (
+        "general-noGPIVpreP",
+        0.0005,
+        "ccdbc6a201ca2510119e77b0dd169ca2cdea7f2c9ed348555a3b1129f8c2b00a",
+    ),
+    "Glycine": (
+        "gly-sym",
+        0.001,
+        "89c75a5ac036ff3309c51b46a2412f30137827abaff4606209ed41e04fcba637",
+    ),
+    "Trans-Proline": (
+        "transpro",
+        0.001,
+        "092b4c0bcd2fe846a063000c83d13cbe62ff43b2dafd67ecb8a47042cce747ec",
+    ),
+    "Cis-Proline": (
+        "cispro",
+        0.002,
+        "143a3004668baefaf6749bd9c2acbe829d3b1a93059c74ba766b04f1e00f43ab",
+    ),
+    "Pre-Proline": (
+        "prepro-noGP",
+        0.001,
+        "1cc10b92911d47ca775f0a8131a029b42634dbe26364cece4cfdc8c85b9c3fab",
+    ),
+    "Isoleucine / Valine": (
+        "ileval-nopreP",
+        0.001,
+        "567e1318128a50b8f44362427bf717d564749936d22d5dbfd34e5b0c17819276",
+    ),
+}
+_RAMA_FAVORED = 0.02
+
+TOP8000_PROVENANCE: dict[str, Any] = {
+    "dataset": "Top8000 Ramachandran Percentage Contour Grids",
+    "version": "Top8000-2016 (rlabduke/reference_data Top8000_ramachandran_pct_contour_grids)",
+    "source": "https://github.com/rlabduke/reference_data/tree/master/Top8000/Top8000_ramachandran_pct_contour_grids",
+    "license": "CC-BY-4.0",
+    "attribution": "Richardson Lab at Duke University (Williams et al., Protein Sci. 2018; Lovell et al., Proteins 2003)",
+    "interpolation": "periodic_bilinear_2deg_odd_nodes",
+    "tables": {
+        cls_name: {
+            "filename": f"rama8000-{stem}.data",
+            "sha256": sha256_hex,
+            "favored_threshold": _RAMA_FAVORED,
+            "allowed_threshold": allowed,
+        }
+        for cls_name, (stem, allowed, sha256_hex) in _RAMA_TABLES.items()
+    },
 }
 
 
@@ -173,13 +152,14 @@ def compute_secondary_structure_5state(
     chain_spans: dict[str, list[int]] = {}
 
     def _xyz(res: gemmi.Residue, name: str):
-        atom = res.find_atom(name, "\0")
+        # "\0" matches only unlabelled atoms; take the first conformer of an altLoc-only backbone.
+        atom = res.find_atom(name, "\0") or res.find_atom(name, "*")
         return None if atom is None else (atom.pos.x, atom.pos.y, atom.pos.z)
 
     for ch in model:
         poly = ch.get_polymer()
         res_iter = list(poly) if len(poly) > 0 else [
-            r for r in ch if not r.is_water() and r.find_atom("CA", "\0") is not None
+            r for r in ch if not r.is_water() and r.find_atom("CA", "*") is not None
         ]
         idxs: list[int] = []
         for p_i, res in enumerate(res_iter):
@@ -242,27 +222,27 @@ def compute_secondary_structure_5state(
 
     states = ["C"] * n
 
-    header_helix: dict[tuple[str, int], str] = {}
-    for hx in work.helices:
-        ch_id = hx.start.chain_name.strip()
-        s_num = hx.start.res_id.seqid.num
-        e_num = hx.end.res_id.seqid.num
-        lo, hi = min(s_num, e_num), max(s_num, e_num)
-        code = "G" if int(hx.pdb_helix_class.value) == 5 else "H"
-        for i in chain_spans.get(ch_id, []):
-            if lo <= seqs[i] <= hi:
-                header_helix[(ch_id, seqs[i])] = code
+    index_of = {key: i for i, key in enumerate(keys)}
 
-    header_sheet: set[tuple[str, int]] = set()
+    def _header_span(start: gemmi.AtomAddress, end: gemmi.AtomAddress) -> list[int]:
+        """Residues covered by a HELIX/SHEET record, honouring insertion codes at both ends."""
+        ch_id = start.chain_name.strip()
+        span = chain_spans.get(ch_id, [])
+        ends = [index_of.get((ch_id, a.res_id.seqid.num, _res_icode(a.res_id))) for a in (start, end)]
+        if None not in ends:
+            return [i for i in span if min(ends) <= i <= max(ends)]
+        nums = [a.res_id.seqid.num for a in (start, end)]
+        return [i for i in span if min(nums) <= seqs[i] <= max(nums)]
+
+    header_helix: dict[int, str] = {}
+    for hx in work.helices:
+        code = "G" if int(hx.pdb_helix_class.value) == 5 else "H"
+        header_helix.update(dict.fromkeys(_header_span(hx.start, hx.end), code))
+
+    header_sheet: set[int] = set()
     for sh in work.sheets:
         for strand in sh.strands:
-            ch_id = strand.start.chain_name.strip()
-            s_num = strand.start.res_id.seqid.num
-            e_num = strand.end.res_id.seqid.num
-            lo, hi = min(s_num, e_num), max(s_num, e_num)
-            for i in chain_spans.get(ch_id, []):
-                if lo <= seqs[i] <= hi:
-                    header_sheet.add((ch_id, seqs[i]))
+            header_sheet.update(_header_span(strand.start, strand.end))
 
     # Sparse H-bonds: (acceptor i: C=O, donor j: N-H) with E < -0.5 kcal/mol.
     hb: set[tuple[int, int]] = set()
@@ -313,7 +293,7 @@ def compute_secondary_structure_5state(
             for k in range(i, min(n, i + 4)):
                 states[k] = "H"
     for i in range(n):
-        if header_helix.get((chain_names[i], seqs[i])) == "H":
+        if header_helix.get(i) == "H":
             states[i] = "H"
 
     # 2. Beta-sheet (E): antiparallel / parallel bridges (j - i >= 3)
@@ -348,7 +328,7 @@ def compute_secondary_structure_5state(
         if states[i] == "C" and prev_linked[i] and prev_linked[i + 1] and states[i - 1] == "E" and states[i + 1] == "E":
             states[i] = "E"
     for i in range(n):
-        if (chain_names[i], seqs[i]) in header_sheet and states[i] != "H":
+        if i in header_sheet and states[i] != "H":
             states[i] = "E"
 
     # 3. 3_10 helix (G): consecutive 3-turns not already H or E
@@ -358,7 +338,7 @@ def compute_secondary_structure_5state(
                 if states[k] not in ("H", "E"):
                     states[k] = "G"
     for i in range(n):
-        if header_helix.get((chain_names[i], seqs[i])) == "G" and states[i] not in ("H", "E"):
+        if header_helix.get(i) == "G" and states[i] not in ("H", "E"):
             states[i] = "G"
 
     # 4. Turns (T): internal residues of 3/4/5-turns or tight CA bend > 70 deg near an H-bond
@@ -388,28 +368,193 @@ def compute_secondary_structure_5state(
     return {keys[i]: states[i] for i in range(n)}
 
 
-def _eval_rama_grid(phi: np.ndarray, psi: np.ndarray, res_type: str) -> np.ndarray:
-    """Evaluate periodic Lovell-style multi-basin density at arrays (phi, psi) in degrees."""
-    basins = _RAMA_BASINS.get(res_type, _RAMA_BASINS["General"])
-    score = np.zeros_like(phi, dtype=np.float64)
-    for phi0, psi0, su, sv, theta_deg, weight in basins:
-        dphi = ((phi - phi0 + 180.0) % 360.0) - 180.0
-        dpsi = ((psi - psi0 + 180.0) % 360.0) - 180.0
-        rad = math.radians(theta_deg)
-        ct = math.cos(rad)
-        st_v = math.sin(rad)
-        u = dphi * ct + dpsi * st_v
-        v = -dphi * st_v + dpsi * ct
-        score += weight * np.exp(-0.5 * ((u / su) ** 2 + (v / sv) ** 2))
-    return score
+@lru_cache(maxsize=12)
+def _load_rama_grid(res_type: str, data_dir: Path) -> np.ndarray:
+    """Load and SHA-256-verify sparse (phi, psi, probability) Top8000 rows offline."""
+    stem, _, expected_sha256 = _RAMA_TABLES[res_type]
+    path = data_dir / f"rama8000-{stem}.data"
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != expected_sha256:
+        raise ValueError(
+            f"Top8000 checksum mismatch for {path.name}: expected {expected_sha256}, got {digest}"
+        )
+    rows = np.loadtxt(io.StringIO(raw.decode("utf-8")), dtype=np.float64, ndmin=2)
+    bins = (rows[:, :2] + 179.0) / 2.0
+    if (
+        rows.shape[1] != 3
+        or not np.isfinite(rows).all()
+        or not np.all(bins == np.floor(bins))
+        or np.any((bins < 0) | (bins >= 180))
+        or np.any((rows[:, 2] < 0) | (rows[:, 2] > 1))
+    ):
+        raise ValueError(f"Invalid Top8000 table: {path.name}")
+    x, y = bins.astype(np.intp).T
+    flat = y * 180 + x
+    if len(np.unique(flat)) != len(flat):
+        raise ValueError(f"Duplicate (phi, psi) bin in Top8000 table: {path.name}")
+    grid = np.zeros((180, 180), dtype=np.float64)
+    grid[y, x] = rows[:, 2]
+    grid.setflags(write=False)
+    return grid
 
 
-def _classify_rama_region(score: float) -> Literal["Favored", "Allowed", "Outlier"]:
-    if score >= 1.0:
+def _rama_grid(res_type: str) -> np.ndarray:
+    """Return immutable 180x180 Top8000 probability grid from bundled offline resources."""
+    return _load_rama_grid(res_type, get_top8000_dir())
+
+
+def _eval_rama_grid(phi: np.ndarray | float, psi: np.ndarray | float, res_type: str) -> np.ndarray:
+    """Periodic bilinear interpolation on odd-degree nodes (-179..179, step 2°), wrapping across ±180°."""
+    grid = _rama_grid(res_type)
+    x = (np.asarray(phi, dtype=np.float64) + 179.0) / 2.0
+    y = (np.asarray(psi, dtype=np.float64) + 179.0) / 2.0
+    ix, iy = np.floor(x).astype(np.intp), np.floor(y).astype(np.intp)
+    dx, dy = x - ix, y - iy
+    x0, x1 = ix % 180, (ix + 1) % 180
+    y0, y1 = iy % 180, (iy + 1) % 180
+    lo = grid[y0, x0] * (1.0 - dx) + grid[y0, x1] * dx
+    hi = grid[y1, x0] * (1.0 - dx) + grid[y1, x1] * dx
+    return lo * (1.0 - dy) + hi * dy
+
+
+def _classify_rama_region(score: float, res_type: str = "General") -> Literal["Favored", "Allowed", "Outlier"]:
+    if score >= _RAMA_FAVORED:
         return "Favored"
-    if score >= 0.22:
-        return "Allowed"
-    return "Outlier"
+    return "Allowed" if score >= _RAMA_TABLES[res_type][1] else "Outlier"
+
+
+def _rama_type(aa: str, following: str, omega: float | None) -> str:
+    """Assign one of the six MolProbity/cctbx Top8000 residue classes.
+
+    Accepts canonical 3-letter residue names (e.g. ``GLY``, ``PRO``, ``ILE``, ``VAL``, ``MSE``,
+    ``UNK``, ``SAR``) as used by ``mmtbx.validation.ramalyze``, as well as canonical 1-letter codes
+    for unit-test convenience.
+    """
+    cur = aa.strip().upper()
+    nxt = following.strip().upper()
+    if cur in ("GLY", "G"):
+        return "Glycine"
+    if cur in ("PRO", "P"):
+        if omega is None:
+            raise ValueError("missing_omega")
+        return "Cis-Proline" if abs(omega) < 90.0 else "Trans-Proline"
+    if nxt in ("PRO", "P"):
+        return "Pre-Proline"
+    if cur in ("ILE", "VAL", "I", "V"):
+        return "Isoleucine / Valine"
+    return "General"
+
+
+def _wrap_angle_deg(rad: float) -> float:
+    return (math.degrees(rad) + 180.0) % 360.0 - 180.0
+
+
+def _rama_conformer(
+    prev: gemmi.Residue | Sequence[gemmi.Residue],
+    curr: gemmi.Residue,
+    nxt: gemmi.Residue | Sequence[gemmi.Residue],
+    proline: bool,
+) -> tuple[float, float, float | None, str, float, str]:
+    """Select one complete, unmixed backbone conformer and compute (phi, psi, omega, altloc, mean_occ, nxt_resn).
+
+    Blank-altloc atoms are shared across conformers, while distinct non-blank conformers (e.g. A and B)
+    are never mixed. Zero-occupancy modeled backbone coordinates (occ >= 0) are retained to match
+    MolProbity / cctbx ramalyze crystallographic handling; positive occupancy wins via mean occupancy.
+    """
+    prev_group = (prev,) if isinstance(prev, gemmi.Residue) else tuple(prev)
+    nxt_group = (nxt,) if isinstance(nxt, gemmi.Residue) else tuple(nxt)
+    sites = (
+        (prev_group, "C"),
+        ((curr,), "N"),
+        ((curr,), "CA"),
+        ((curr,), "C"),
+        (nxt_group, "N"),
+        (prev_group, "CA"),
+    )
+    choices: list[dict[str, tuple[gemmi.Atom, str]]] = []
+    for res_group, atom_name in sites:
+        by_alt: dict[str, tuple[gemmi.Atom, str]] = {}
+        for residue in res_group:
+            res_label = residue.name.strip().upper()
+            for atom in residue:
+                if (
+                    atom.name == atom_name
+                    and math.isfinite(atom.occ)
+                    and atom.occ >= 0.0
+                    and all(map(math.isfinite, atom.pos.tolist()))
+                ):
+                    alt = atom.altloc.strip(" \x00")
+                    if alt not in by_alt or atom.occ > by_alt[alt][0].occ:
+                        by_alt[alt] = (atom, res_label)
+        choices.append(by_alt)
+
+    req = 6 if proline else 5
+    if not all(choices[:5]):
+        raise ValueError("missing_backbone")
+    if proline and not choices[5]:
+        raise ValueError("missing_omega")
+
+    non_blank = sorted(set().union(*(d.keys() for d in choices[:req])) - {""})
+    labels = (["", *non_blank] if all("" in d for d in choices[:req]) else non_blank) or [""]
+
+    # Gemmi can return zero for a dihedral with a collinear defining plane.
+    def valid_plane(a: gemmi.Atom | None, b: gemmi.Atom | None, c: gemmi.Atom | None) -> bool:
+        return a is not None and b is not None and c is not None and (a.pos - b.pos).cross(c.pos - b.pos).length() > 1e-8
+
+    candidates: list[tuple[float, int, str, list[gemmi.Atom | None], str]] = []
+    has_compatible_altloc = False
+    has_linked_backbone = False
+    for order_idx, label in enumerate(labels):
+        picked = [d.get(label, d.get("")) for d in choices]
+        if any(p is None for p in picked[:req]):
+            continue
+        has_compatible_altloc = True
+        atoms = [p[0] if p is not None else None for p in picked]
+        assert atoms[0] is not None and atoms[1] is not None and atoms[3] is not None and atoms[4] is not None
+        if not (0.0 < atoms[0].pos.dist(atoms[1].pos) < 2.0 and 0.0 < atoms[3].pos.dist(atoms[4].pos) < 2.0):
+            continue
+        has_linked_backbone = True
+        if not all(valid_plane(*atoms[i : i + 3]) for i in range(3)):
+            continue
+        if proline and not valid_plane(atoms[5], atoms[0], atoms[1]):
+            continue
+        # Mean occupancy over the required dihedral atoms prevents optional prev.CA from biasing non-Proline.
+        mean_occ = sum(a.occ for a in atoms[:req] if a is not None) / float(req)
+        nxt_resn = picked[4][1] if picked[4] is not None else ""
+        candidates.append((mean_occ, -order_idx, label, atoms, nxt_resn))
+
+    if not candidates:
+        if has_linked_backbone:
+            raise ValueError("undefined_angle")
+        if has_compatible_altloc:
+            raise ValueError("chain_break")
+        raise ValueError("incompatible_altloc")
+
+    mean_occ, _, label, atoms, nxt_resn = max(candidates, key=lambda c: (c[0], c[1]))
+
+    left, middle, right = gemmi.Residue(), gemmi.Residue(), gemmi.Residue()
+    for residue, atom in zip((left, middle, middle, middle, right, left), atoms):
+        if atom is not None:
+            residue.add_atom(atom).altloc = "\x00"
+    phi, psi = gemmi.calculate_phi_psi(left, middle, right)
+    if not (math.isfinite(phi) and math.isfinite(psi)):
+        raise ValueError("undefined_angle")
+    has_omega = atoms[5] is not None and valid_plane(atoms[5], atoms[0], atoms[1])
+    omega_rad = gemmi.calculate_omega(left, middle) if has_omega else math.nan
+    omega_deg = _wrap_angle_deg(omega_rad) if math.isfinite(omega_rad) else None
+    return _wrap_angle_deg(phi), _wrap_angle_deg(psi), omega_deg, label, mean_occ, nxt_resn
+
+
+def _rama_angles(
+    prev: gemmi.Residue | Sequence[gemmi.Residue],
+    curr: gemmi.Residue,
+    nxt: gemmi.Residue | Sequence[gemmi.Residue],
+    proline: bool,
+) -> tuple[float, float, float | None, str]:
+    """Use one complete backbone conformer, sharing blank atoms. Never mix A and B."""
+    phi, psi, omega, label, _, _ = _rama_conformer(prev, curr, nxt, proline)
+    return phi, psi, omega, label
 
 
 def _histogram2d_rama(
@@ -424,135 +569,123 @@ def _histogram2d_rama(
     return counts.astype(int).tolist()
 
 
+def _group_polymer_positions(poly: gemmi.ResidueSpan) -> list[list[gemmi.Residue]]:
+    """Group consecutive polymer records sharing (seqid.num, icode) to preserve microheterogeneity."""
+    groups: list[list[gemmi.Residue]] = []
+    for res in poly:
+        pos_key = (res.seqid.num, _res_icode(res))
+        if groups and (groups[-1][0].seqid.num, _res_icode(groups[-1][0])) == pos_key:
+            groups[-1].append(res)
+        else:
+            groups.append([res])
+    return groups
+
+
 def compute_ramachandran(
     st: gemmi.Structure, session_id: str, name: str
 ) -> dict[str, Any]:
-    """Compute backbone (phi, psi) torsion angles, residue classes, contours, and 36x36 density."""
+    """Compute backbone (phi, psi) torsion angles, Top8000 residue classes, contours, and 36x36 density."""
     hist_bins = list(range(-175, 180, 10))
     hist_edges = np.linspace(-180.0, 180.0, 37)
-
-    if len(st) == 0:
-        empty_hist = [[0] * 36 for _ in range(36)]
-        return {
-            "session_id": session_id,
-            "name": name,
-            "total_evaluated": 0,
-            "favored_count": 0,
-            "allowed_count": 0,
-            "outlier_count": 0,
-            "favored_pct": 0.0,
-            "allowed_pct": 0.0,
-            "outlier_pct": 0.0,
-            "outliers": [],
-            "points": [],
-            "grid_axes": list(range(-180, 181, 5)),
-            "contours": {},
-            "histogram_bins": hist_bins,
-            "histogram_counts": empty_hist,
-            "histogram_by_type": {
-                tname: [row[:] for row in empty_hist]
-                for tname in ("General", "Glycine", "Proline", "Pre-Pro")
-            },
-        }
 
     work = st.clone()
     if len(work) > 1:
         del work[1:]
+    work.merge_chain_parts()
     work.setup_entities()
 
     points: list[dict[str, Any]] = []
-    outliers: list[dict[str, Any]] = []
-    favored_count = 0
-    allowed_count = 0
-    outlier_count = 0
-
-    for ch in work[0]:
-        poly = ch.get_polymer()
-        if len(poly) < 3:
-            continue
-        for idx in range(1, len(poly) - 1):
-            r_prev, r_curr, r_next = poly[idx - 1], poly[idx], poly[idx + 1]
-            c_prev = _atom_xyz(r_prev, "C")
-            n_curr = _atom_xyz(r_curr, "N")
-            c_curr = _atom_xyz(r_curr, "C")
-            n_next = _atom_xyz(r_next, "N")
-            if c_prev is None or n_curr is None or c_curr is None or n_next is None:
-                continue
-            if (
-                float(np.linalg.norm(n_curr - c_prev)) > 2.0
-                or float(np.linalg.norm(n_next - c_curr)) > 2.0
-            ):
-                continue
-
-            phi_rad, psi_rad = gemmi.calculate_phi_psi(r_prev, r_curr, r_next)
-            if math.isnan(phi_rad) or math.isnan(psi_rad):
-                continue
-            phi_deg = ((math.degrees(phi_rad) + 180.0) % 360.0) - 180.0
-            psi_deg = ((math.degrees(psi_rad) + 180.0) % 360.0) - 180.0
-
-            curr_name = r_curr.name.strip().upper()
-            next_name = r_next.name.strip().upper()
-            if curr_name == "GLY":
-                res_type = "Glycine"
-            elif curr_name == "PRO":
-                res_type = "Proline"
-            elif next_name == "PRO":
-                res_type = "Pre-Pro"
+    skipped: Counter[str] = Counter()
+    # cctbx's common_amino_acid selection includes the canonical 20 and MSE.
+    common_amino_acids = {
+        "ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
+        "LEU", "LYS", "MET", "MSE", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL",
+    }
+    for ch in work[0] if len(work) else ():
+        groups = []
+        for position in _group_polymer_positions(ch.get_polymer()):
+            eligible = [r for r in position if r.name in common_amino_acids]
+            if not eligible:
+                skipped["unsupported_residue"] += 1
             else:
-                res_type = "General"
+                groups.append(eligible)
+        for idx, eligible in enumerate(groups):
+            if idx == 0 or idx == len(groups) - 1:
+                skipped["terminus"] += 1
+                continue
+            prev_group, nxt_group = groups[idx - 1], groups[idx + 1]
 
-            sc = float(
-                _eval_rama_grid(
-                    np.array([phi_deg], dtype=np.float64),
-                    np.array([psi_deg], dtype=np.float64),
-                    res_type,
-                )[0]
-            )
-            region = _classify_rama_region(sc)
-            if region == "Favored":
-                favored_count += 1
-            elif region == "Allowed":
-                allowed_count += 1
-            else:
-                outlier_count += 1
+            best_candidate: tuple[float, int, gemmi.Residue, float, float, float | None, str, str] | None = None
+            first_error: str | None = None
+            for res_order, curr in enumerate(eligible):
+                resn = curr.name.strip().upper()
+                try:
+                    phi, psi, omega, alt, mean_occ, nxt_resn = _rama_conformer(
+                        prev_group, curr, nxt_group, resn == "PRO"
+                    )
+                    res_type = _rama_type(resn, nxt_resn, omega)
+                except ValueError as exc:
+                    if first_error is None:
+                        first_error = str(exc)
+                    continue
+                cand = (mean_occ, -res_order, curr, phi, psi, omega, alt, res_type)
+                if best_candidate is None or (cand[0], cand[1]) > (best_candidate[0], best_candidate[1]):
+                    best_candidate = cand
 
-            pt = {
+            if best_candidate is None:
+                skipped[first_error or "missing_backbone"] += 1
+                continue
+
+            _, _, curr, phi, psi, omega, alt, res_type = best_candidate
+            score = float(_eval_rama_grid(phi, psi, res_type))
+            points.append({
                 "chain": ch.name,
-                "seq": r_curr.seqid.num,
-                "icode": _res_icode(r_curr),
-                "resn": curr_name,
-                "phi": round(phi_deg, 2),
-                "psi": round(psi_deg, 2),
+                "seq": curr.seqid.num,
+                "icode": _res_icode(curr),
+                "resn": curr.name.strip().upper(),
+                "altloc": alt,
+                "phi": phi,
+                "psi": psi,
+                "omega": omega,
                 "type": res_type,
-                "region": region,
-            }
-            points.append(pt)
-            if region == "Outlier":
-                outliers.append(pt)
+                "score": score,
+                "region": _classify_rama_region(score, res_type),
+            })
 
+    outliers = [p for p in points if p["region"] == "Outlier"]
+    favored_count = sum(p["region"] == "Favored" for p in points)
+    outlier_count = len(outliers)
+    allowed_count = len(points) - favored_count - outlier_count
     total = len(points)
     fav_pct = round(100.0 * favored_count / total, 2) if total else 0.0
     all_pct = round(100.0 * allowed_count / total, 2) if total else 0.0
     out_pct = round(100.0 * outlier_count / total, 2) if total else 0.0
 
-    grid_axes = list(range(-180, 181, 5))
+    grid_axes = [-180, *range(-179, 180, 2), 180]
     gx = np.array(grid_axes, dtype=np.float64)
     gxx, gyy = np.meshgrid(gx, gx)
     contours: dict[str, list[list[float]]] = {}
-    for tname in ("General", "Glycine", "Proline", "Pre-Pro"):
+    for tname in _RAMA_TABLES:
         z = _eval_rama_grid(gxx, gyy, tname)
-        contours[tname] = np.round(z, 3).tolist()
+        contours[tname] = z.tolist()
 
     histogram_counts = _histogram2d_rama(points, hist_edges)
     histogram_by_type = {
         tname: _histogram2d_rama([p for p in points if p["type"] == tname], hist_edges)
-        for tname in ("General", "Glycine", "Proline", "Pre-Pro")
+        for tname in _RAMA_TABLES
     }
 
     return {
         "session_id": session_id,
         "name": name,
+        "reference": copy.deepcopy(TOP8000_PROVENANCE),
         "total_evaluated": total,
+        "skipped_count": sum(skipped.values()),
+        "skip_reasons": dict(skipped),
+        "contour_thresholds": {
+            key: {"favored": _RAMA_FAVORED, "allowed": allowed}
+            for key, (_, allowed, _) in _RAMA_TABLES.items()
+        },
         "favored_count": favored_count,
         "allowed_count": allowed_count,
         "outlier_count": outlier_count,
@@ -706,7 +839,8 @@ def compute_contact_map(
             "residues_x": res_x,
             "residues_y": res_y,
             "chain_boundaries": boundaries,
-            "matrix": np.round(dists, 2).tolist(),
+            # Clients reapply a slider cutoff to the same distances for plots and CSV.
+            "matrix": dists.tolist(),
             "contacts": None,
             "contact_count": contact_count,
         }
@@ -722,7 +856,7 @@ def compute_contact_map(
     valid_y = np.flatnonzero(np.isfinite(coords_y).all(axis=1))
     tree = cKDTree(coords_x[valid_x])
     # Pad only the candidate search. Apply both inclusive thresholds to the
-    # same float64 Euclidean norm as the dense implementation before rounding.
+    # same float64 Euclidean norm as the dense implementation.
     radius = np.nextafter(max_r, np.inf)
     for start in range(0, len(valid_y), 256):
         rows = valid_y[start:start + 256]
@@ -735,7 +869,7 @@ def compute_contact_map(
                 xs = xs[xs > y]
             distances = np.linalg.norm(coords_y[y] - coords_x[xs], axis=1)
             contact_count += int(np.count_nonzero(distances <= cutoff))
-            contacts.extend([int(x), int(y), round(float(d), 2)]
+            contacts.extend([int(x), int(y), float(d)]
                             for x, d in zip(xs, distances) if d <= max_r)
 
     return {
@@ -758,7 +892,6 @@ def compute_contact_map(
     }
 
 
-_CHAI_TOKEN = re.compile(r"(?<![a-z0-9])chai(?:[-_]?1)?(?![a-z0-9])", re.I)
 _EXPERIMENT_METHOD = re.compile(r"X[- ]?RAY|ELECTRON|NMR|NEUTRON|FIBER|DIFFRACTION|SOLUTION SCATTERING", re.I)
 _EXPERIMENT_REMARK = re.compile(
     r"\bRESOLUTION\.?\s*[:=]?\s*[0-9.]+\s+ANGSTROMS?\b"
@@ -787,7 +920,7 @@ def _has_experimental_data(st: gemmi.Structure) -> bool:
 
 
 def _unit_confidence(values: list[float]) -> bool:
-    return bool(values) and min(values) >= 0.0 and max(values) <= 1.05
+    return bool(values) and min(values) >= 0.0 and max(values) <= 1.0
 
 
 def _confidence_values(values: list[float]) -> list[float]:
@@ -795,55 +928,33 @@ def _confidence_values(values: list[float]) -> list[float]:
     return [min(100.0, max(0.0, v * scale)) for v in values]
 
 
+_PLDDT_SOFTWARE = {"alphafold", "alphafold2", "alphafold3", "colabfold"}
+_PLDDT_REMARK = re.compile(r"\bB[-_ ]?FACTORS?\s*(?:=|:|CONTAIN[S]?|STORE[S]?)\s*PLDDT\b", re.I)
+# AlphaFold DB PDB files carry no software record, only "TITLE  ALPHAFOLD MONOMER V2.0 PREDICTION FOR ...".
+# Anchored, so titles that merely mention AlphaFold are not taken as evidence.
+_PLDDT_TITLE = re.compile(r"\s*ALPHAFOLD(?:\s+(?:MONOMER|MULTIMER))?(?:\s+V?\d+(?:\.\d+)*)?\s+PREDICTION\s+FOR\b", re.I)
+
+
+def pdb_drops_plddt_metadata(st: gemmi.Structure) -> bool:
+    """True when pLDDT provenance lives only in software metadata omitted by gemmi's PDB writer."""
+    return (
+        any(sw.name.strip().lower() in _PLDDT_SOFTWARE for sw in st.meta.software)
+        and not any(_PLDDT_REMARK.search(line) for line in st.raw_remarks)
+    )
+
+
 def _detect_bfactor_mode(
     st: gemmi.Structure, name: str, source_path: str, b_vals: list[float]
 ) -> Literal["plddt", "bfactor"]:
-    if _has_experimental_data(st):
+    # Names, score distributions and generic ModelCIF tags cannot establish
+    # what was stored in the B column. Prefer experimental evidence.
+    if _has_experimental_data(st) or not b_vals or not all(0 <= b <= 100 for b in b_vals):
         return "bfactor"
-    combined = f"{name} {source_path}".lower()
-    if _CHAI_TOKEN.search(combined) or any(m in combined for m in _AI_MODEL_MARKERS):
+    if any(sw.name.strip().lower() in _PLDDT_SOFTWARE for sw in st.meta.software):
         return "plddt"
-
-    meta_tokens: list[str] = [st.name or ""]
-    try:
-        meta_tokens.extend(f"{k}:{v}" for k, v in st.info.items())
-    except Exception:
-        pass
-    try:
-        meta_tokens.extend(st.raw_remarks)
-    except Exception:
-        pass
-    st_meta = " ".join(meta_tokens).lower()
-    if _CHAI_TOKEN.search(st_meta) or any(
-        m in st_meta
-        for m in (
-            "alphafold",
-            "colabfold",
-            "esmfold",
-            "boltz",
-            "openfold",
-            "omegafold",
-            "rosettafold",
-            "plddt",
-            "ma_qa_metric",
-        )
-    ):
+    if any(_PLDDT_REMARK.search(line) for line in st.raw_remarks):
         return "plddt"
-
-    if not b_vals:
-        return "bfactor"
-    arr = np.asarray(b_vals, dtype=np.float64)
-    min_b = float(np.min(arr))
-    max_b = float(np.max(arr))
-    med_b = float(np.median(arr))
-    pct_ge_70 = float(np.mean(arr >= 70.0))
-    if (
-        0.0 <= min_b
-        and max_b <= 100.05
-        and not st.cell.is_crystal()
-        and float(st.resolution or 0.0) == 0.0
-        and (med_b >= 68.0 or pct_ge_70 >= 0.55 or (max_b > 0 and _unit_confidence(b_vals)))
-    ):
+    if "_struct.title" in st.info and _PLDDT_TITLE.match(st.info["_struct.title"]):
         return "plddt"
     return "bfactor"
 
@@ -861,6 +972,7 @@ def structure_content_fingerprint(st: gemmi.Structure) -> str:
     # without changing any coordinates or atom properties.
     h.update(repr((st.cell.parameters, st.resolution,
                    [e.method for e in st.meta.experiments],
+                   [sw.name for sw in st.meta.software],
                    [(r.resolution_high, r.r_all, r.r_free, r.r_work) for r in st.meta.refinement],
                    [(str(hx.start), str(hx.end), hx.pdb_helix_class.value) for hx in st.helices],
                    [(str(s.start), str(s.end)) for sheet in st.sheets for s in sheet.strands]
@@ -878,7 +990,7 @@ def structure_content_fingerprint(st: gemmi.Structure) -> str:
         pass
     nums = array("d")
     for model in st:
-        h.update(b"\x1dM")
+        h.update(f"\x1dM{model.num}\x1f".encode("ascii"))
         for ch in model:
             h.update(f"\x1dC{ch.name}".encode("utf-8", "replace"))
             for res in ch:
@@ -898,7 +1010,7 @@ def structure_content_fingerprint(st: gemmi.Structure) -> str:
 # window re-requests profiles for unchanged structures; Shrake-Rupley SASA is pure-Python and
 # holds the GIL (~1.4 s for 10k atoms), so recomputing it stalls every concurrent API request.
 _PROFILE_CACHE_MAX = 16
-_profile_cache: "OrderedDict[tuple[str, str, str], dict[str, Any]]" = OrderedDict()
+_profile_cache: "OrderedDict[tuple, dict[str, Any]]" = OrderedDict()
 _profile_cache_lock = threading.Lock()
 
 
@@ -910,8 +1022,11 @@ def clear_residue_profile_cache() -> None:
 def compute_residue_profiles(
     st: gemmi.Structure, session_id: str, name: str, source_path: str = ""
 ) -> dict[str, Any]:
-    """Compute per-residue B-factor/pLDDT, ShrakeRupley SASA, RSA, and 5-state SS (cached)."""
-    key = (structure_content_fingerprint(st), str(name), str(source_path or ""))
+    """Compute cached B-factor/pLDDT, ShrakeRupley SASA, RSA and secondary structure."""
+    from ..engines.dssp import resolve_dssp
+
+    runtime = resolve_dssp()
+    key = (structure_content_fingerprint(st), str(name), str(source_path or ""), runtime)
     with _profile_cache_lock:
         hit = _profile_cache.get(key)
         if hit is not None:
@@ -921,7 +1036,9 @@ def compute_residue_profiles(
         out["session_id"] = session_id
         return out
 
-    result = _compute_residue_profiles_uncached(st, session_id, name, source_path)
+    result = _compute_residue_profiles_uncached(st, session_id, name, source_path, runtime)
+    if runtime.executable is not None and result["ss_method"]["status"] in ("failed", "fallback"):
+        return result  # mkdssp may succeed next time (e.g. after a timeout)
     with _profile_cache_lock:
         _profile_cache[key] = copy.deepcopy(result)
         _profile_cache.move_to_end(key)
@@ -931,8 +1048,12 @@ def compute_residue_profiles(
 
 
 def _compute_residue_profiles_uncached(
-    st: gemmi.Structure, session_id: str, name: str, source_path: str = ""
+    st: gemmi.Structure, session_id: str, name: str, source_path: str = "", runtime=None
 ) -> dict[str, Any]:
+    from ..engines.dssp import DSSP_CODES
+    from .secondary_structure import annotate_secondary_structure
+
+    ss = annotate_secondary_structure(st, runtime)
     if len(st) == 0:
         return {
             "session_id": session_id,
@@ -941,14 +1062,13 @@ def _compute_residue_profiles_uncached(
             "chains": [],
             "chain_boundaries": [],
             "residues": [],
-            "ss_summary": {"counts": {k: 0 for k in "HGETC"}, "pct": {k: 0.0 for k in "HGETC"}},
-            "mean_bfactor": 0.0,
-            "mean_sasa": 0.0,
+            "ss_summary": {"counts": {k: 0 for k in DSSP_CODES}, "pct": {k: 0.0 for k in DSSP_CODES}},
+            "ss_method": ss.method,
+            "mean_bfactor": None,
+            "mean_sasa": None,
             "buried_count": 0,
             "exposed_count": 0,
         }
-
-    ss_map = compute_secondary_structure_5state(st)
 
     work = st.clone()
     if len(work) > 1:
@@ -958,7 +1078,7 @@ def _compute_residue_profiles_uncached(
     work.remove_ligands_and_waters()
     work.remove_empty_chains()
 
-    sasa_map: dict[tuple[str, int, str], float] = {}
+    sasa_map: dict[tuple[str, int, str, str], float] = {}
     if len(work) > 0 and sum(len(r) for c in work[0] for r in c) > 0:
         bio = to_biopython(work, safe_block_name(name))
         bio_model = bio[0]
@@ -966,18 +1086,19 @@ def _compute_residue_profiles_uncached(
         sr.compute(bio_model, level="R")
         for bch in bio_model:
             for bres in bch:
-                het, seq_num, ic = bres.id
-                if het != " ":
+                # The cleaned polymer can still contain HETATM residues such as MSE.
+                _, seq_num, ic = bres.id
+                if getattr(bres, "sasa", None) is None:
                     continue
                 ic_clean = "" if not ic or ic == " " else str(ic).strip()
-                sasa_map[(str(bch.id), int(seq_num), ic_clean)] = float(getattr(bres, "sasa", 0.0))
+                sasa_map[(str(bch.id).strip(), int(seq_num), ic_clean, bres.resname.strip().upper())] = float(bres.sasa)
 
     orig_model = st[0]
     chains: list[str] = []
     chain_boundaries: list[dict[str, Any]] = []
     residues_out: list[dict[str, Any]] = []
     b_vals: list[float] = []
-    ss_counts = {"H": 0, "G": 0, "E": 0, "T": 0, "C": 0}
+    ss_counts = dict.fromkeys(DSSP_CODES, 0)
     buried = 0
     exposed = 0
 
@@ -1000,20 +1121,23 @@ def _compute_residue_profiles_uncached(
                 bfac = float(ca.b_iso)
             else:
                 bs = [float(a.b_iso) for a in res]
-                bfac = float(sum(bs) / len(bs)) if bs else 0.0
-            b_vals.append(bfac)
-
-            sasa_val = float(sasa_map.get(key, 0.0))
-            max_asa = MAX_ASA_TIEN_2013.get(resn, 200.0)
-            rsa_val = round(min(1.5, sasa_val / max_asa), 4) if max_asa > 0 else 0.0
-            if rsa_val < 0.20:
-                buried += 1
+                bfac = float(sum(bs) / len(bs)) if bs else None
+            if bfac is not None and np.isfinite(bfac):
+                b_vals.append(bfac)
             else:
-                exposed += 1
+                bfac = None
 
-            ss_code = ss_map.get(key, "C")
-            if ss_code not in ss_counts:
-                ss_code = "C"
+            sasa_val = sasa_map.get((ch.name.strip(), res.seqid.num, ic, resn))
+            max_asa = MAX_ASA_TIEN_2013.get(resn)
+            rsa_val = None
+            if sasa_val is not None and max_asa is not None:
+                rsa_val = round(min(1.5, sasa_val / max_asa), 4)
+                if rsa_val < 0.20:
+                    buried += 1
+                else:
+                    exposed += 1
+
+            ss_code = ss.assignments.get(key, "?")
             ss_counts[ss_code] += 1
 
             residues_out.append(
@@ -1022,8 +1146,9 @@ def _compute_residue_profiles_uncached(
                     "seq": res.seqid.num,
                     "icode": ic,
                     "resn": resn,
-                    "bfactor": round(bfac, 2),
-                    "sasa": round(sasa_val, 2),
+                    "bfactor": bfac,
+                    "raw_bfactor": bfac,
+                    "sasa": round(sasa_val, 2) if sasa_val is not None else None,
                     "rsa": rsa_val,
                     "ss": ss_code,
                 }
@@ -1035,14 +1160,15 @@ def _compute_residue_profiles_uncached(
             )
 
     n_res = len(residues_out)
-    bfactor_mode = _detect_bfactor_mode(st, name, source_path, b_vals)
+    bfactor_mode = _detect_bfactor_mode(st, name, source_path, b_vals) if len(b_vals) == n_res else "bfactor"
     if bfactor_mode == "plddt":
         b_vals = _confidence_values(b_vals)
         for row, value in zip(residues_out, b_vals):
             row["bfactor"] = round(value, 2)
     ss_pct = {k: round((100.0 * v / n_res) if n_res else 0.0, 2) for k, v in ss_counts.items()}
-    mean_b = round(sum(b_vals) / n_res, 2) if n_res else 0.0
-    mean_sasa = round(sum(r["sasa"] for r in residues_out) / n_res, 2) if n_res else 0.0
+    mean_b = round(sum(b_vals) / len(b_vals), 2) if b_vals else None
+    areas = [r["sasa"] for r in residues_out if r["sasa"] is not None]
+    mean_sasa = round(sum(areas) / len(areas), 2) if areas else None
 
     return {
         "session_id": session_id,
@@ -1052,6 +1178,7 @@ def _compute_residue_profiles_uncached(
         "chain_boundaries": chain_boundaries,
         "residues": residues_out,
         "ss_summary": {"counts": ss_counts, "pct": ss_pct},
+        "ss_method": ss.method,
         "mean_bfactor": mean_b,
         "mean_sasa": mean_sasa,
         "buried_count": buried,
@@ -1061,18 +1188,10 @@ def _compute_residue_profiles_uncached(
 
 def compute_plddt_summary(st: gemmi.Structure) -> dict[str, Any]:
     """Compute AlphaFold pLDDT confidence summary & 4-tier breakdown from residue B-factors."""
+    unavailable = {"residue_count": 0, "mean_plddt": None, "scale": None, "bins": None,
+                   "available": False}
     if len(st) == 0:
-        return {
-            "residue_count": 0,
-            "mean_plddt": 0.0,
-            "scale": "0-100",
-            "bins": {
-                "very_high": {"count": 0, "pct": 0.0, "label": "Very High (>90)", "color": "#0053D6"},
-                "confident": {"count": 0, "pct": 0.0, "label": "Confident (70–90)", "color": "#65CBF3"},
-                "low": {"count": 0, "pct": 0.0, "label": "Low (50–70)", "color": "#FFDB13"},
-                "very_low": {"count": 0, "pct": 0.0, "label": "Very Low (<50)", "color": "#FF7D45"},
-            },
-        }
+        return unavailable
 
     raw_vals: list[float] = []
     for ch in st[0]:
@@ -1089,8 +1208,8 @@ def compute_plddt_summary(st: gemmi.Structure) -> dict[str, Any]:
                 if bs:
                     raw_vals.append(sum(bs) / len(bs))
 
-    if not raw_vals:
-        return compute_plddt_summary(gemmi.Structure())
+    if _detect_bfactor_mode(st, "", "", raw_vals) != "plddt":
+        return unavailable
 
     is_unit = _unit_confidence(raw_vals)
     vals = _confidence_values(raw_vals)
@@ -1104,6 +1223,7 @@ def compute_plddt_summary(st: gemmi.Structure) -> dict[str, Any]:
         return round(100.0 * c / n, 1) if n else 0.0
 
     return {
+        "available": True,
         "residue_count": n,
         "mean_plddt": round(sum(vals) / n, 2),
         "scale": "0-1" if is_unit else "0-100",

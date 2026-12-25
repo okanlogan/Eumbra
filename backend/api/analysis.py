@@ -76,6 +76,17 @@ def get_contact_map(
         raise _handle_err(exc) from exc
 
 
+@router.get("/{sid}/secondary-structure")
+def get_secondary_structure(sid: str):
+    from ..core.secondary_structure import annotate_secondary_structure
+
+    try:
+        _, st = SESSIONS.get_editable_clone(sid)
+        return annotate_secondary_structure(st).response()
+    except Exception as exc:
+        raise _handle_err(exc) from exc
+
+
 @router.get("/{sid}/profiles")
 def get_residue_profiles(sid: str):
     try:

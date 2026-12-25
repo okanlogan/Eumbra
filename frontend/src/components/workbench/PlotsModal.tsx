@@ -1,5 +1,7 @@
 import { useLayoutEffect, useReducer, useMemo, useRef, useState } from "react";
-import { canExportPlot, CONTACT_CUTOFF, contactScope, CONTOUR_NOTE, hasProfileRows, PlotRequests, plotCacheKeys, plotLifetime, plotSizeChanged, profileTrack, RSA_MAX } from "../../lib/plotsStability";
+import { buildRamaUnionContour, canExportPlot, CONTACT_CUTOFF, contactScope, hasProfileRows, PlotRequests, plotCacheKeys, plotLifetime, plotSizeChanged, profileTrack, RSA_MAX, ramaSelection, ramaBinCenter, type RamaAllContourMode, type RamaClassFilter } from "../../lib/plotsStability";
+import { isLightTheme, useTheme, type Theme } from "../../lib/theme";
+import { RAMA_CLASSES } from "../../types/api";
 import Plotly from "plotly.js-dist-min";
 import {
   Box,
@@ -28,6 +30,7 @@ import {
   triggerDataUrlDownload,
 } from "../../lib/native";
 import { VMD_SS_COLORS } from "../../lib/pymolColors";
+import { SECONDARY_STRUCTURE_LABELS, residueProfileCsv, secondaryStructureMethodLabel } from "../../lib/secondaryStructure";
 import type {
   ContactMapResponse,
   EditorSessionBrief,
@@ -62,12 +65,15 @@ interface PlotsModalProps {
   ) => void;
 }
 
-const RAMA_CLASSES = ["All", "General", "Glycine", "Proline", "Pre-Pro"] as const;
-type RamaClassFilter = (typeof RAMA_CLASSES)[number];
-
 interface PlotlyFigure {
   traces: any[];
   layout: Record<string, any>;
+}
+
+// Keep the API's full precision through counting, plotting and CSV export.
+// Only hover labels format distances to two decimal places.
+function isContact(distance: number, cutoff: number): boolean {
+  return distance <= cutoff;
 }
 
 function computeContactCount(cmData: ContactMapResponse | null, cmCutoff: number): number {
@@ -80,74 +86,122 @@ function computeContactCount(cmData: ContactMapResponse | null, cmCutoff: number
     if (cmData.symmetric) {
       for (let r = 0; r < ny; r += 1) {
         for (let c = r + 1; c < nx; c += 1) {
-          if (mat[r][c] <= cmCutoff) cnt += 1;
+          if (isContact(mat[r][c], cmCutoff)) cnt += 1;
         }
       }
     } else {
       for (let r = 0; r < ny; r += 1) {
         for (let c = 0; c < nx; c += 1) {
-          if (mat[r][c] <= cmCutoff) cnt += 1;
+          if (isContact(mat[r][c], cmCutoff)) cnt += 1;
         }
       }
     }
     return cnt;
   }
   const pts = cmData.contacts || [];
-  return pts.filter(([, , d]) => d <= cmCutoff).length;
+  return pts.filter(([, , d]) => isContact(d, cmCutoff)).length;
 }
+
+const RAMA_ANGLE_TICKS = [-180, -120, -60, 0, 60, 120, 180];
 
 function buildRamachandran2DFigure(
   ramaData: RamachandranResponse,
   ramaClass: RamaClassFilter,
-  outliersOnly: boolean
+  outliersOnly: boolean,
+  allContourMode: RamaAllContourMode,
+  unionContour: { z: number[][]; allowed: number; favored: number } | null,
+  theme: Theme
 ): PlotlyFigure {
-  const contourKey = ramaClass === "All" ? "General" : ramaClass;
-  const zContour = ramaData.contours[contourKey] || [];
-  const axes = ramaData.grid_axes || [];
-
-  const filteredPts = ramaData.points.filter((p) => {
-    if (ramaClass !== "All" && p.type !== ramaClass) return false;
-    if (outliersOnly && p.region !== "Outlier") return false;
-    return true;
-  });
+  const isLight = isLightTheme(theme);
+  const selection = ramaSelection(ramaData.points, ramaClass);
+  const filteredPts = outliersOnly ? selection.outliers : selection.rows;
 
   const fav = filteredPts.filter((p) => p.region === "Favored");
   const allow = filteredPts.filter((p) => p.region === "Allowed");
   const outl = filteredPts.filter((p) => p.region === "Outlier");
 
+  let contourSpec: { z: number[][]; allowed: number; favored: number } | null = null;
+  if (ramaClass === "All") {
+    if (allContourMode === "union") {
+      contourSpec = unionContour ?? buildRamaUnionContour(ramaData.contours, ramaData.contour_thresholds);
+    } else if (ramaData.contours.General?.length && ramaData.contour_thresholds.General) {
+      contourSpec = {
+        z: ramaData.contours.General,
+        allowed: ramaData.contour_thresholds.General.allowed,
+        favored: ramaData.contour_thresholds.General.favored,
+      };
+    }
+  } else if (ramaData.contours[ramaClass]?.length && ramaData.contour_thresholds[ramaClass]) {
+    contourSpec = {
+      z: ramaData.contours[ramaClass],
+      allowed: ramaData.contour_thresholds[ramaClass].allowed,
+      favored: ramaData.contour_thresholds[ramaClass].favored,
+    };
+  }
+
   const traces: any[] = [];
-  if (zContour.length > 0 && axes.length > 0) {
+  if (contourSpec) {
+    const { z, allowed, favored } = contourSpec;
+    // Transparent outlier band lets each theme's plotArea chrome (#0c0908 / slate / sage / clay) show cleanly.
+    const contourColorscale = isLight
+      ? [
+          [0, "rgba(0,0,0,0)"],
+          [0.5, "rgba(2,132,199,0.16)"],
+          [1.0, "rgba(5,150,105,0.25)"],
+        ]
+      : [
+          [0, "rgba(0,0,0,0)"],
+          [0.5, "rgba(56,189,248,0.16)"],
+          [1.0, "rgba(52,211,153,0.28)"],
+        ];
     traces.push({
       type: "contour",
-      x: axes,
-      y: axes,
-      z: zContour,
+      x: ramaData.grid_axes,
+      y: ramaData.grid_axes,
+      z,
       showscale: false,
+      autocontour: false,
       contours: {
-        coloring: "heatmap",
+        coloring: "fill",
         showlines: true,
-        start: 0.22,
-        end: 1.0,
-        size: 0.78,
+        start: allowed,
+        end: favored,
+        size: favored - allowed,
       },
-      colorscale: [
-        [0, "rgba(12,9,8,0.95)"],
-        [0.21, "rgba(12,9,8,0.95)"],
-        [0.22, "rgba(14,116,144,0.34)"],
-        [0.99, "rgba(16,185,129,0.28)"],
-        [1.0, "rgba(38,230,38,0.36)"],
-      ],
-      line: { width: 1, color: "rgba(176,161,149,0.4)" },
+      colorscale: contourColorscale,
+      line: {
+        width: 1.25,
+        color: isLight ? "rgba(15,76,92,0.52)" : "rgba(186,230,253,0.55)",
+        smoothing: 0,
+      },
       hoverinfo: "skip",
     });
   }
+
+  const palette = isLight
+    ? {
+        fav: "#047857",
+        allow: "#0284c7",
+        outl: "#dc2626",
+        border: "#f8fafc",
+        outlBorder: "#ffffff",
+      }
+    : {
+        fav: "#34d399",
+        allow: "#38bdf8",
+        outl: "#ff453a",
+        border: "#0c0908",
+        outlBorder: "#f2eae4",
+      };
 
   const mkScatter = (
     name: string,
     pts: typeof filteredPts,
     color: string,
+    borderColor: string,
     symbol: string,
-    size: number
+    size: number,
+    borderWidth: number
   ) => ({
     type: "scatter",
     mode: "markers",
@@ -159,26 +213,33 @@ function buildRamachandran2DFigure(
       (p) =>
         `${p.chain}:${p.resn}${p.seq}${p.icode} (${p.type})<br>φ=${p.phi.toFixed(1)}°, ψ=${p.psi.toFixed(
           1
-        )}° [${p.region}]`
+        )}° [${p.region}]<br>ω=${p.omega == null ? "—" : p.omega.toFixed(1) + "°"} · Score ${p.score.toPrecision(4)}${p.altloc ? " · Alt " + p.altloc : ""}`
     ),
     hoverinfo: "text",
     marker: {
       color,
       symbol,
       size,
-      line: { width: 0.8, color: "#0c0908" },
+      line: { width: borderWidth, color: borderColor },
     },
   });
 
-  traces.push(mkScatter("Favored", fav, "#26e626", "circle", 6.5));
-  traces.push(mkScatter("Allowed", allow, "#00e5ff", "circle", 7));
-  traces.push(mkScatter("Outlier", outl, "#ff3b30", "diamond", 8.5));
+  if (!outliersOnly) {
+    traces.push(mkScatter("Favored", fav, palette.fav, palette.border, "circle", 5.8, 0.7));
+    traces.push(mkScatter("Allowed", allow, palette.allow, palette.border, "circle", 6.5, 0.8));
+  }
+  traces.push(mkScatter("Outlier", outl, palette.outl, palette.outlBorder, "diamond", 8.2, 0.85));
+
+  const scopeTitle =
+    ramaClass === "All"
+      ? `All · ${allContourMode === "union" ? "Sampled union" : "General contours"}`
+      : ramaClass;
 
   return {
     traces,
     layout: {
       title: {
-        text: `${ramaData.name} Ramachandran 2D (${ramaClass}) — Favored ${ramaData.favored_pct}% | Outliers ${ramaData.outlier_count}`,
+        text: `${ramaData.name} Ramachandran 2D (${scopeTitle}) — ${outliersOnly ? "Outliers only" : "Favored " + selection.favoredPct} · ${outl.length} outliers / ${selection.rows.length}`,
         font: { color: "#f2eae4", size: 13 },
       },
       paper_bgcolor: "#120e0c",
@@ -188,6 +249,7 @@ function buildRamachandran2DFigure(
         title: { text: "φ (deg)" },
         range: [-180, 180],
         autorange: false,
+        tickvals: RAMA_ANGLE_TICKS,
         dtick: 60,
         tick0: -180,
         constrain: "domain",
@@ -201,6 +263,7 @@ function buildRamachandran2DFigure(
         title: { text: "ψ (deg)" },
         range: [-180, 180],
         autorange: false,
+        tickvals: RAMA_ANGLE_TICKS,
         dtick: 60,
         tick0: -180,
         scaleanchor: "x",
@@ -220,8 +283,11 @@ function buildRamachandran2DFigure(
 
 function buildRamachandran3DFigure(
   ramaData: RamachandranResponse,
-  ramaClass: RamaClassFilter
+  ramaClass: RamaClassFilter,
+  showBaseContours: boolean,
+  theme: Theme
 ): PlotlyFigure {
+  const isLight = isLightTheme(theme);
   const bins =
     ramaData.histogram_bins && ramaData.histogram_bins.length === 36
       ? ramaData.histogram_bins
@@ -229,41 +295,60 @@ function buildRamachandran3DFigure(
   const counts =
     ramaClass === "All"
       ? ramaData.histogram_counts || []
-      : ramaData.histogram_by_type?.[ramaClass] || ramaData.histogram_counts || [];
+      : ramaData.histogram_by_type[ramaClass];
+
+  // Smooth perceptually graded ramps: copper-ember on Dark Espresso, slate-teal-amber on daylight themes.
+  const colorscale = isLight
+    ? [
+        [0.0, "#d8dde2"],
+        [0.14, "#a8c7c8"],
+        [0.32, "#5ca0ad"],
+        [0.52, "#29738f"],
+        [0.72, "#1c4b6e"],
+        [0.88, "#6e3b5c"],
+        [1.0, "#c86d1f"],
+      ]
+    : [
+        [0.0, "#140e0c"],
+        [0.12, "#2f1918"],
+        [0.28, "#5e2524"],
+        [0.46, "#963b22"],
+        [0.64, "#c9661e"],
+        [0.82, "#eba02f"],
+        [1.0, "#fcf0b2"],
+      ];
 
   const trace = {
     type: "surface",
     x: bins,
     y: bins,
     z: counts,
-    colorscale: [
-      [0, "#0c0908"],
-      [0.06, "#2c1d18"],
-      [0.2, "#2563eb"],
-      [0.42, "#06b6d4"],
-      [0.65, "#10b981"],
-      [0.84, "#facc15"],
-      [1.0, "#f43f5e"],
-    ],
+    colorscale,
+    hidesurface: false,
     colorbar: {
       title: { text: "Count", font: { color: "#ece3dc", size: 10 } },
-      thickness: 14,
-      tickfont: { color: "#ece3dc", size: 10 },
+      thickness: 12,
+      len: 0.72,
+      outlinewidth: 0,
+      tickfont: { color: "#b0a195", size: 10 },
     },
     contours: {
       z: {
         show: true,
         usecolormap: true,
         highlightcolor: "#f2eae4",
-        project: { z: false },
+        project: { z: showBaseContours },
+        width: 1.5,
       },
     },
     lighting: {
-      ambient: 0.62,
-      diffuse: 0.85,
-      specular: 0.45,
-      roughness: 0.35,
+      ambient: 0.55,
+      diffuse: 0.75,
+      specular: 0.25,
+      roughness: 0.5,
+      fresnel: 0.15,
     },
+    lightposition: { x: 120, y: -140, z: 260 },
     hovertemplate: "φ bin: %{x}°<br>ψ bin: %{y}°<br>Residues: %{z}<extra></extra>",
   };
 
@@ -281,16 +366,22 @@ function buildRamachandran3DFigure(
         xaxis: {
           title: { text: "φ (deg)" },
           range: [-180, 180],
+          tickvals: RAMA_ANGLE_TICKS,
           dtick: 60,
           gridcolor: "#29201b",
+          linecolor: "#362b24",
+          zerolinecolor: "#4a3b31",
           backgroundcolor: "#120e0c",
           showbackground: true,
         },
         yaxis: {
           title: { text: "ψ (deg)" },
           range: [-180, 180],
+          tickvals: RAMA_ANGLE_TICKS,
           dtick: 60,
           gridcolor: "#29201b",
+          linecolor: "#362b24",
+          zerolinecolor: "#4a3b31",
           backgroundcolor: "#120e0c",
           showbackground: true,
         },
@@ -298,13 +389,18 @@ function buildRamachandran3DFigure(
           title: { text: "Residue Count" },
           rangemode: "tozero",
           gridcolor: "#29201b",
-          backgroundcolor: "#161210",
+          linecolor: "#362b24",
+          zerolinecolor: "#4a3b31",
+          backgroundcolor: "#120e0c",
           showbackground: true,
         },
-        aspectratio: { x: 1, y: 1, z: 0.7 },
-        camera: { eye: { x: 1.5, y: -1.65, z: 1.15 } },
+        aspectratio: { x: 1, y: 1, z: 0.62 },
+        camera: {
+          eye: { x: 1.75, y: -1.35, z: 0.98 },
+          center: { x: 0, y: 0, z: -0.08 },
+        },
       },
-      margin: { t: 44, r: 18, b: 24, l: 18 },
+      margin: { t: 44, r: 18, b: 20, l: 18 },
     },
   };
 }
@@ -347,7 +443,7 @@ function buildContactMapFigure(
   if (!cmData.sparse && cmData.matrix) {
     const mat = cmData.matrix;
     if (cmMode === "binary") {
-      const zBin = mat.map((row) => row.map((d) => (d <= cmCutoff ? 1 : 0)));
+      const zBin = mat.map((row) => row.map((d) => (isContact(d, cmCutoff) ? 1 : 0)));
       const hover = mat.map((row, ri) =>
         row.map((d, ci) => `${yLabels[ri]} <-> ${xLabels[ci]}<br>${cmAtom} dist: ${d.toFixed(2)} Å`)
       );
@@ -390,7 +486,7 @@ function buildContactMapFigure(
     }
   } else {
     const sparsePts = (cmData.contacts || []).filter(([, , d]) =>
-      cmMode === "binary" ? d <= cmCutoff : d <= Math.max(cmCutoff, 12.0)
+      cmMode === "binary" ? isContact(d, cmCutoff) : d <= Math.max(cmCutoff, 12.0)
     );
     traces = [
       {
@@ -490,15 +586,17 @@ function buildResidueProfilesFigure(
 ): PlotlyFigure {
   const effectiveMode =
     profMetricOverride === "auto" ? profData.bfactor_mode : profMetricOverride;
-  const isPlddt = effectiveMode === "plddt";
-  const rows = profData.residues;
+  const isPlddt = effectiveMode === "plddt" && profData.bfactor_mode === "plddt";
+  const rows = isPlddt ? profData.residues : profData.residues.map(
+    (r) => ({ ...r, bfactor: r.raw_bfactor ?? r.bfactor })
+  );
   const xIdx = profileTrack(rows, rows.map((_, i) => i + 1));
   const custom = rows.map((r) => ({ chain: r.chain, seq: r.seq, icode: r.icode, resn: r.resn }));
   const labels = rows.map(
     (r) =>
       `${r.chain}:${r.resn}${r.seq}${r.icode} | SS=${r.ss}<br>${
         isPlddt ? "pLDDT" : "B-fac"
-      }=${r.bfactor} | SASA=${r.sasa} Å² | RSA=${r.rsa.toFixed(2)}`
+      }=${r.bfactor ?? "N/A"} | SASA=${r.sasa == null ? "N/A" : r.sasa + " Å²"} | RSA=${r.rsa?.toFixed(2) ?? "N/A"}`
   );
 
   const topTrace: any = {
@@ -518,7 +616,7 @@ function buildResidueProfilesFigure(
       size: 4,
       color: isPlddt
         ? profileTrack(rows, rows.map((r) =>
-            r.bfactor >= 90
+            r.bfactor == null ? "transparent" : r.bfactor >= 90
               ? "#0053D6"
               : r.bfactor >= 70
                 ? "#65CBF3"
@@ -762,10 +860,13 @@ export default function PlotsModal({
   const [errMsg, setErrMsg] = useState("");
   const [exportMsg, setExportMsg] = useState("");
 
+  const theme = useTheme();
   const [, onReady] = useReducer((v: number) => v + 1, 0);
   const [ramaClass, setRamaClass] = useState<RamaClassFilter>("All");
+  const [ramaAllContour, setRamaAllContour] = useState<RamaAllContourMode>("union");
   const [ramaViewMode, setRamaViewMode] = useState<"2d" | "3d">("2d");
   const [outliersOnly, setOutliersOnly] = useState(false);
+  const [show3dBaseContours, setShow3dBaseContours] = useState(true);
 
 
   const [cmMode, setCmMode] = useState<"binary" | "distance">("distance");
@@ -850,10 +951,21 @@ export default function PlotsModal({
 
   // Keep mounted charts for the active revision. Changing tabs does not
   // rebuild traces, rebind listeners, reset the camera or force a relayout.
-  const ramaFigure = useMemo(() => !ramaData ? null : ramaViewMode === "3d"
-    ? buildRamachandran3DFigure(ramaData, ramaClass)
-    : buildRamachandran2DFigure(ramaData, ramaClass, outliersOnly),
-    [ramaData, ramaClass, ramaViewMode, outliersOnly]);
+  const ramaStats = useMemo(() => ramaSelection(ramaData?.points ?? [], ramaClass), [ramaData, ramaClass]);
+  const thresholds = ramaClass === "All" ? null : ramaData?.contour_thresholds[ramaClass];
+  const ramaUnionContour = useMemo(
+    () => (ramaData ? buildRamaUnionContour(ramaData.contours, ramaData.contour_thresholds) : null),
+    [ramaData]
+  );
+  const ramaFigure = useMemo(
+    () =>
+      !ramaData
+        ? null
+        : ramaViewMode === "3d"
+          ? buildRamachandran3DFigure(ramaData, ramaClass, show3dBaseContours, theme)
+          : buildRamachandran2DFigure(ramaData, ramaClass, outliersOnly, ramaAllContour, ramaUnionContour, theme),
+    [ramaData, ramaClass, ramaViewMode, outliersOnly, ramaAllContour, ramaUnionContour, show3dBaseContours, theme]
+  );
   const handleRamaClick = (ev: any) => {
     const pt = ev?.points?.[0];
     if (!pt) return;
@@ -861,24 +973,21 @@ export default function PlotsModal({
     if (cd && cd.chain !== undefined && cd.seq !== undefined) {
       onFocusResidue(
         { chain: String(cd.chain), seq: Number(cd.seq), icode: String(cd.icode || "") },
-        `Ramachandran: ${cd.chain}:${cd.resn}${cd.seq}`
+        `Ramachandran: ${cd.chain}:${cd.resn}${cd.seq}${cd.icode || ""}`
       );
       return;
     }
-    // 3D Histogram surface click: match closest residue in clicked (phi, psi) 10x10 deg bin
+    // Use the same bin edges as the backend histogram.
     if (ramaViewMode === "3d" && ramaData && typeof pt.x === "number" && typeof pt.y === "number") {
       const phiC = Number(pt.x);
       const psiC = Number(pt.y);
-      const hit = ramaData.points.find(
-        (p) =>
-          (ramaClass === "All" || p.type === ramaClass) &&
-          Math.abs(p.phi - phiC) <= 5.5 &&
-          Math.abs(p.psi - psiC) <= 5.5
+      const hit = ramaStats.rows.find(
+        (p) => ramaBinCenter(p.phi) === phiC && ramaBinCenter(p.psi) === psiC
       );
       if (hit) {
         onFocusResidue(
           { chain: hit.chain, seq: hit.seq, icode: hit.icode },
-          `Ramachandran 3D bin (${phiC}°, ${psiC}°): ${hit.chain}:${hit.resn}${hit.seq}`
+          `Ramachandran 3D bin (${phiC}°, ${psiC}°): ${hit.chain}:${hit.resn}${hit.seq}${hit.icode}`
         );
       }
     }
@@ -949,10 +1058,10 @@ export default function PlotsModal({
       if (kind === "csv") {
         let csvLines: string[] = [];
         if (activeTab === "ramachandran" && ramaData) {
-          csvLines = ["chain,seq,icode,resn,phi,psi,type,region"];
-          for (const p of ramaData.points) {
+          csvLines = ["chain,seq,icode,resn,phi,psi,type,region,omega,altloc,score"];
+          for (const p of ramaViewMode === "2d" && outliersOnly ? ramaStats.outliers : ramaStats.rows) {
             csvLines.push(
-              `${p.chain},${p.seq},${p.icode},${p.resn},${p.phi},${p.psi},${p.type},${p.region}`
+              `${p.chain},${p.seq},${p.icode},${p.resn},${p.phi},${p.psi},${p.type},${p.region},${p.omega ?? ""},${p.altloc},${p.score}`
             );
           }
         } else if (activeTab === "contact_map" && cmData) {
@@ -962,7 +1071,7 @@ export default function PlotsModal({
               const startX = cmData.symmetric ? yi + 1 : 0;
               for (let xi = startX; xi < cmData.residues_x.length; xi += 1) {
                 const d = cmData.matrix[yi][xi];
-                if (d <= cmCutoff) {
+                if (isContact(d, cmCutoff)) {
                   const r1 = cmData.residues_x[xi];
                   const r2 = cmData.residues_y[yi];
                   csvLines.push(
@@ -973,7 +1082,7 @@ export default function PlotsModal({
             }
           } else if (cmData.contacts) {
             for (const [xi, yi, d] of cmData.contacts) {
-              if (d <= cmCutoff) {
+              if (isContact(d, cmCutoff)) {
                 const r1 = cmData.residues_x[xi];
                 const r2 = cmData.residues_y[yi];
                 csvLines.push(
@@ -983,12 +1092,8 @@ export default function PlotsModal({
             }
           }
         } else if (activeTab === "profiles" && profData) {
-          csvLines = ["chain,seq,icode,resn,ss,bfactor_or_plddt,sasa_A2,rsa"];
-          for (const r of profData.residues) {
-            csvLines.push(
-              `${r.chain},${r.seq},${r.icode},${r.resn},${r.ss},${r.bfactor},${r.sasa},${r.rsa}`
-            );
-          }
+          const confidence = profData.bfactor_mode === "plddt" && profMetricOverride !== "bfactor";
+          csvLines = residueProfileCsv(profData, confidence);
         } else {
           return;
         }
@@ -1052,14 +1157,15 @@ export default function PlotsModal({
       const safeBase = (sessionName || "structure").replace(/[^A-Za-z0-9_.-]+/g, "_") || "structure";
       const cmCount = computeContactCount(cm, cmCutoff);
 
+      const exportUnion = buildRamaUnionContour(rama.contours, rama.contour_thresholds);
       const specs: Array<{ filename: string; figure: PlotlyFigure }> = [
         {
           filename: `${safeBase}_ramachandran_2d.png`,
-          figure: buildRamachandran2DFigure(rama, ramaClass, outliersOnly),
+          figure: buildRamachandran2DFigure(rama, ramaClass, outliersOnly, ramaAllContour, exportUnion, theme),
         },
         {
           filename: `${safeBase}_ramachandran_3d.png`,
-          figure: buildRamachandran3DFigure(rama, ramaClass),
+          figure: buildRamachandran3DFigure(rama, ramaClass, show3dBaseContours, theme),
         },
         {
           filename: `${safeBase}_contact_map.png`,
@@ -1309,7 +1415,7 @@ export default function PlotsModal({
 
                   <span className="mx-0.5 h-4 w-px bg-line" />
 
-                  {RAMA_CLASSES.map((cls) => (
+                  {(["All", ...RAMA_CLASSES] as const).map((cls) => (
                     <button
                       key={cls}
                       type="button"
@@ -1324,7 +1430,34 @@ export default function PlotsModal({
                     </button>
                   ))}
 
-                  {ramaViewMode === "2d" && (
+                  {ramaViewMode === "2d" && ramaClass === "All" && (
+                    <div
+                      className="ml-1 flex rounded border border-line bg-canvas text-[10px]"
+                      title="Background contour for All view (each residue is still classified by its own class)"
+                    >
+                      {(
+                        [
+                          ["union", "Union"],
+                          ["general", "General"],
+                        ] as const
+                      ).map(([mode, label]) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          onClick={() => setRamaAllContour(mode)}
+                          className={`px-1.5 py-0.5 font-medium ${
+                            ramaAllContour === mode
+                              ? "bg-copper-lo text-ink"
+                              : "bg-raised text-ink-2 hover:text-ink"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {ramaViewMode === "2d" ? (
                     <label className="ml-2 flex items-center gap-1 text-ink-2 cursor-pointer">
                       <input
                         type="checkbox"
@@ -1334,46 +1467,70 @@ export default function PlotsModal({
                       />
                       Outliers only
                     </label>
+                  ) : (
+                    <label className="ml-2 flex items-center gap-1 text-ink-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={show3dBaseContours}
+                        onChange={(e) => setShow3dBaseContours(e.target.checked)}
+                        className="accent-copper"
+                      />
+                Project count contours
+                    </label>
                   )}
                 </div>
 
                 {ramaData && (
-                  <div className="flex items-center gap-2 font-mono text-[11px]">
-                    <span className="text-emerald-400">Fav {ramaData.favored_pct}%</span>
-                    <span className="text-copper-hi">All {ramaData.allowed_pct}%</span>
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                    <span>{ramaClass} · n={ramaStats.rows.length}</span>
+                    <span className="text-emerald-400">Favored {ramaStats.favoredPct}</span>
+                    <span className="text-copper-hi">Allowed {ramaStats.allowedPct}</span>
                     <span className="text-danger">
-                      Out {ramaData.outlier_count} ({ramaData.outlier_pct}%)
+                      Outliers {ramaStats.outliers.length} ({ramaStats.outlierPct})
                     </span>
                   </div>
                 )}
               </div>
 
-              <p className="text-[10px] text-ink-2">{CONTOUR_NOTE}</p>
+              <p className="text-[10px] text-ink-2">
+                Top8000 · {ramaViewMode === "3d"
+                  ? "Observed counts in 10°×10° bins"
+                  : thresholds
+                    ? `Allowed ≥ ${thresholds.allowed} · Favored ≥ ${thresholds.favored}`
+                    : ramaAllContour === "union"
+                  ? "Sampled contour union of all 6 classes. Each residue is scored by its own class."
+                      : "General baseline contour (Allowed ≥ 0.0005 · Favored ≥ 0.02; each residue is scored by its own class)"}
+                {ramaData && ramaData.skipped_count > 0 && (
+                  <span title={Object.entries(ramaData.skip_reasons).map(([k, n]) => `${k}: ${n}`).join("\n")}>
+                    {" · Skipped across all classes: "}{ramaData.skipped_count}
+                  </span>
+                )}
+              </p>
               <div className="relative flex-1 min-h-[380px] w-full rounded border border-line bg-well p-1">
                 <PlotHost node={ramaDivRef} figure={ramaFigure} onClick={handleRamaClick}
                   onReady={onReady} onError={setErrMsg} />
               </div>
 
-              {ramaData && ramaData.outliers.length > 0 && (
+              {ramaStats.outliers.length > 0 && (
                 <div className="shrink-0 rounded border border-line bg-well p-2 text-[11px]">
                   <div className="mb-1 text-[10px] font-medium text-copper-hi">
                     Outlier residues (click to highlight and zoom in 3D)
                   </div>
                   <div className="flex flex-wrap gap-1 max-h-20 overflow-y-auto">
-                    {ramaData.outliers.map((o, idx) => (
+                    {ramaStats.outliers.map((o, idx) => (
                       <button
-                        key={`${o.chain}-${o.seq}-${idx}`}
+                        key={`${o.chain}-${o.seq}-${o.icode}-${o.altloc}-${idx}`}
                         type="button"
                         onClick={() =>
                           onFocusResidue(
                             { chain: o.chain, seq: o.seq, icode: o.icode },
-                            `Outlier: ${o.chain}:${o.resn}${o.seq}`
+                            `Outlier: ${o.chain}:${o.resn}${o.seq}${o.icode}`
                           )
                         }
                         className="border border-danger-line/50 bg-danger-wash/70 px-1.5 py-0.5 font-mono text-[10px] text-ink hover:bg-danger-fill"
                       >
                         {o.chain}:{o.resn}
-                        {o.seq} ({o.phi.toFixed(0)}°, {o.psi.toFixed(0)}°)
+                        {o.seq}{o.icode}{o.altloc ? "@" + o.altloc : ""} ({o.phi.toFixed(0)}°, {o.psi.toFixed(0)}°)
                       </button>
                     ))}
                   </div>
@@ -1485,6 +1642,12 @@ export default function PlotsModal({
                         <button
                           key={m}
                           type="button"
+                          disabled={m === "plddt" && profData.bfactor_mode !== "plddt"}
+                          title={
+                            m === "plddt" && profData.bfactor_mode !== "plddt"
+                              ? "No verified pLDDT metadata in this structure; showing raw B-factor."
+                              : undefined
+                          }
                           onClick={() => setProfMetricOverride(m)}
                           className={`border px-2 py-0.5 text-[10px] ${
                             profMetricOverride === m
@@ -1523,18 +1686,14 @@ export default function PlotsModal({
                     </div>
                   </div>
 
-                  {/* 5-state Secondary Structure Composition */}
+                  {/* Secondary structure composition */}
                   <div className="space-y-1">
+                    <div className="text-[10px] text-ink-2" title={profData.ss_method?.reason}>
+                      {secondaryStructureMethodLabel(profData.ss_method)}
+                      {profData.ss_method?.model_id && ` · Model ${profData.ss_method.model_id}`}
+                    </div>
                     <div className="flex flex-wrap items-center gap-2 text-[10px]">
-                      {(
-                        [
-                          ["H", "α-Helix"],
-                          ["G", "3₁₀"],
-                          ["E", "β-Sheet"],
-                          ["T", "Turn"],
-                          ["C", "Coil"],
-                        ] as const
-                      ).map(([code, label]) => (
+                      {SECONDARY_STRUCTURE_LABELS.map(([code, label]) => (
                         <span key={code} className="flex items-center gap-1 font-mono text-ink-2">
                           <span
                             className="inline-block h-2.5 w-2.5 border border-white/20"
@@ -1545,13 +1704,13 @@ export default function PlotsModal({
                       ))}
                     </div>
                     <div className="flex h-2.5 w-full overflow-hidden border border-line">
-                      {(["H", "G", "E", "T", "C"] as const).map((code) => {
+                      {SECONDARY_STRUCTURE_LABELS.map(([code, label]) => {
                         const pct = profData.ss_summary.pct[code] ?? 0;
                         if (pct <= 0) return null;
                         return (
                           <div
                             key={code}
-                            title={`${code}: ${pct}%`}
+                            title={`${label} ${pct}%`}
                             style={{
                               width: `${pct}%`,
                               backgroundColor: VMD_SS_COLORS[code],

@@ -4,6 +4,7 @@
 import type { SyncSessionSnapshotPayload } from "./api";
 import type { DistanceMeasurement, MeasurePoint } from "./measurements";
 import type {
+  NamedScene,
   NamedSelection,
   VisualPreset,
   WorkbenchObject,
@@ -20,10 +21,12 @@ export interface WorkbenchSnapshot {
   selections: Record<string, NamedSelection>;
   measurements: WorkbenchDistanceSnapshot[];
   bgColor: string;
+  bgExplicit?: boolean;
   outlineMode: boolean;
   activePreset: VisualPreset;
   colorCounter: number;
   cameraView?: number[];
+  scenes?: Record<string, NamedScene>;
 }
 
 export interface ShortcutTargetDescriptor {
@@ -141,16 +144,47 @@ export function cloneSnapshot(snap: WorkbenchSnapshot): WorkbenchSnapshot {
     ...(m.objectIds && { objectIds: [...m.objectIds] }),
   }));
 
+  let scenes: Record<string, NamedScene> | undefined;
+  if (snap.scenes) {
+    scenes = {};
+    for (const [k, sc] of Object.entries(snap.scenes)) {
+      let clonedObjs: NamedScene["objects"];
+      if (sc.objects) {
+        clonedObjs = {};
+        for (const [sid, st] of Object.entries(sc.objects)) {
+          Object.defineProperty(clonedObjs, sid, {
+            value: { ...st, layers: cloneLayers(st.layers) },
+            enumerable: true,
+            configurable: true,
+            writable: true,
+          });
+        }
+      }
+      Object.defineProperty(scenes, k, {
+        value: {
+          ...sc,
+          camera_view: [...sc.camera_view],
+          ...(clonedObjs ? { objects: clonedObjs } : {}),
+        },
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
+  }
+
   return {
     objects,
     activeSessionId: snap.activeSessionId,
     selections,
     measurements,
     bgColor: snap.bgColor,
+    ...(typeof snap.bgExplicit === "boolean" ? { bgExplicit: snap.bgExplicit } : {}),
     outlineMode: snap.outlineMode,
     activePreset: snap.activePreset,
     colorCounter: snap.colorCounter,
     cameraView: snap.cameraView ? [...snap.cameraView] : undefined,
+    ...(scenes ? { scenes } : {}),
   };
 }
 

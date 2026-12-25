@@ -40,6 +40,7 @@ from backend.platform_support import (
     missing_bundle_assets,
     platform_icon_path,
     runtime_window_icon,
+    set_window_topmost,
     set_windows_app_user_model_id,
 )
 
@@ -102,6 +103,38 @@ def _dialog_enum(name: str, legacy_name: str):
 
 
 
+# Pop-out console opacity: a fixed 95 % keeps log text crisp over 3D ribbons. The frontend opens
+# the console with this value; ``set_console_opacity`` remains for runtime overrides.
+POPOUT_CONSOLE_DEFAULT_OPACITY = 0.95
+# Earlier shipped defaults (config 0.84, then 0.94) are upgraded to 0.95 when left untouched.
+_LEGACY_CONSOLE_OPACITY_DEFAULTS = (0.84, 0.94)
+
+
+def clamp_console_opacity(value: object) -> float:
+    try:
+        v = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return POPOUT_CONSOLE_DEFAULT_OPACITY
+    if v != v:  # NaN
+        return POPOUT_CONSOLE_DEFAULT_OPACITY
+    return round(min(1.0, max(0.3, v)), 3)
+
+
+def default_console_opacity() -> float:
+    """config.json ``console_opacity`` when customised, else the readable 0.95 default.
+
+    Untouched legacy defaults (0.84, 0.94) are upgraded to 0.95; any other explicit value is
+    respected.
+    """
+    try:
+        cfg = float(get_console_opacity())
+    except Exception:
+        return POPOUT_CONSOLE_DEFAULT_OPACITY
+    if any(abs(cfg - legacy) < 1e-6 for legacy in _LEGACY_CONSOLE_OPACITY_DEFAULTS):
+        return POPOUT_CONSOLE_DEFAULT_OPACITY
+    return clamp_console_opacity(cfg)
+
+
 def apply_window_opacity(win: "webview.Window", opacity: float) -> None:
     """Set WinForms ``Form.Opacity`` on the window's UI thread (Windows only; no-op elsewhere).
 
@@ -145,6 +178,10 @@ class DesktopCoordinator:
         self._console_open_lock = threading.Lock()
         self._console_bounds: dict[str, int | bool] = {}
         self._console_save_timer: threading.Timer | None = None
+        # Runtime opacity override (None = default_console_opacity(), i.e. 0.95).
+        self._console_opacity: float | None = None
+        # Native forms that already carry the pinned-z-order Deactivate guard.
+        self._topmost_guarded: set[int] = set()
         try:
             saved = get_console_window_prefs()
             for key in ("x", "y", "width", "height"):
@@ -258,7 +295,10 @@ class DesktopCoordinator:
         self._schedule_console_prefs_save()
         self._notify_main_console_closed()
 
-    def open_console_window(self, on_top: bool | None = None) -> bool:
+    def open_console_window(self, on_top: bool | None = None, opacity: float | None = None) -> bool:
+        if opacity is not None:
+            with self._lock:
+                self._console_opacity = clamp_console_opacity(opacity)
         # _console_open_lock serializes concurrent opens (e.g. a double-clicked pop-out button) so
         # only one console window is ever created. It is never taken by UI-thread callbacks, so it
         # can safely be held across window API calls; self._lock is only held for state access.
@@ -267,10 +307,9 @@ class DesktopCoordinator:
 
     def _open_console_window_serialized(self, on_top: bool | None) -> bool:
         console_url = f"{self.base_url}/?popout=console"
-        try:
-            opacity = get_console_opacity()
-        except Exception:
-            opacity = 0.84
+        with self._lock:
+            override = self._console_opacity
+        opacity = override if override is not None else default_console_opacity()
         with self._lock:
             saved_on_top = bool(self._console_bounds.get("on_top", False))
             eff_on_top = saved_on_top if on_top is None else bool(on_top)
@@ -337,6 +376,11 @@ class DesktopCoordinator:
         shown_event = getattr(cw.events, "shown", None)
         if shown_event is not None:
             shown_event += lambda *_a: apply_window_opacity(cw, opacity)
+        # Re-assert the pinned z-order whenever focus leaves the console (e.g. a click back into
+        # the main 3D viewport), and apply the initial pin through the same UI-thread path.
+        self._install_topmost_guard(cw)
+        if eff_on_top:
+            self._apply_on_top_async(cw, True)
         if self.win_ico_path is not None:
             apply_windows_icon_async(CONSOLE_WINDOW_TITLE, self.win_ico_path)
         with self._lock:
@@ -375,6 +419,18 @@ class DesktopCoordinator:
         return False
 
     @staticmethod
+    def _native_hwnd(native: object) -> int:
+        """HWND of a WinForms form. Only call on the form's UI thread."""
+        try:
+            handle = getattr(native, "Handle", None)
+            if handle is None:
+                return 0
+            to_int = getattr(handle, "ToInt64", None) or getattr(handle, "ToInt32", None)
+            return int(to_int()) if to_int is not None else int(handle)
+        except Exception:
+            return 0
+
+    @staticmethod
     def _apply_on_top_async(win: "webview.Window", flag: bool) -> None:
         """Apply Always-on-Top without blocking the caller (never call with self._lock held).
 
@@ -382,6 +438,10 @@ class DesktopCoordinator:
         (``set_on_top`` has no ``Invoke``). js_api calls run on a worker thread, and a cross-thread
         ``TopMost`` change (``SetWindowPos``) can block on the UI thread and freeze both windows.
         On WinForms we therefore marshal the change with ``Form.BeginInvoke`` (fire-and-forget).
+        On the UI thread the change is then made twice: ``Form.TopMost`` (WinForms' own state) and
+        an explicit Win32 ``SetWindowPos(HWND_TOPMOST | HWND_NOTOPMOST, SWP_NOACTIVATE)`` so the
+        z-order band is applied live even if WinForms skipped it (layered/opacity window, handle
+        not yet realised when the flag was first set).
         Other backends (GTK ``idle_add``, Cocoa ``callAfter``) already marshal asynchronously.
         """
         native = getattr(win, "native", None)
@@ -394,6 +454,7 @@ class DesktopCoordinator:
                         native.TopMost = flag
                     except Exception:
                         pass
+                    set_window_topmost(DesktopCoordinator._native_hwnd(native), flag)
                     return None
 
                 native.BeginInvoke(Func[Type](_set_topmost))
@@ -410,6 +471,34 @@ class DesktopCoordinator:
         except Exception:
             pass
 
+    def _install_topmost_guard(self, win: "webview.Window") -> None:
+        """WinForms only: on ``Form.Deactivate`` (UI thread) re-pin the console if it is pinned.
+
+        Clicking back into the main window activates it; without this guard a z-order change
+        made by the WebView2 child or the layered-window update could drop the console behind
+        the main window even though ``TopMost`` reads True.
+        """
+        native = getattr(win, "native", None)
+        if sys.platform != "win32" or native is None or not hasattr(native, "Deactivate"):
+            return
+        key = id(native)
+        with self._lock:
+            if key in self._topmost_guarded:
+                return
+            self._topmost_guarded.add(key)
+
+        def _on_deactivate(*_args):
+            with self._lock:
+                pinned = bool(self._console_bounds.get("on_top", False)) and self.console_window is win
+            if pinned:
+                set_window_topmost(DesktopCoordinator._native_hwnd(native), True)
+
+        try:
+            native.Deactivate += _on_deactivate
+        except Exception:
+            with self._lock:
+                self._topmost_guarded.discard(key)
+
     def set_console_on_top(self, enabled: bool) -> bool:
         flag = bool(enabled)
         with self._lock:
@@ -421,12 +510,37 @@ class DesktopCoordinator:
         except Exception:
             pass
         if cw is not None and cw in webview.windows:
+            self._install_topmost_guard(cw)
             self._apply_on_top_async(cw, flag)
         return flag
 
     def get_console_on_top(self) -> bool:
+        """Actual native pin state when the console is open (``Form.TopMost`` is a plain field
+        read, safe off the UI thread), else the saved preference."""
         with self._lock:
-            return bool(self._console_bounds.get("on_top", False))
+            cw = self.console_window
+            pref = bool(self._console_bounds.get("on_top", False))
+        native = getattr(cw, "native", None) if cw is not None else None
+        if native is not None and sys.platform == "win32":
+            try:
+                return bool(native.TopMost)
+            except Exception:
+                pass
+        return pref
+
+    def set_console_opacity(self, opacity: float) -> float:
+        value = clamp_console_opacity(opacity)
+        with self._lock:
+            self._console_opacity = value
+            cw = self.console_window
+        if cw is not None and cw in webview.windows:
+            apply_window_opacity(cw, value)
+        return value
+
+    def get_console_opacity(self) -> float:
+        with self._lock:
+            override = self._console_opacity
+        return override if override is not None else default_console_opacity()
 
     def _on_plots_closed(self) -> None:
         with self._lock:
@@ -567,10 +681,13 @@ class JsApi:
             return False
         return self._coordinator.open_plots_window(sid, tab, cutoff)
 
-    def open_console_window(self, on_top: bool = False) -> bool:
+    def open_console_window(self, on_top: bool | None = None, opacity: float | None = None) -> bool:
         if not self._coordinator:
             return False
-        return self._coordinator.open_console_window(on_top=bool(on_top))
+        return self._coordinator.open_console_window(
+            on_top=None if on_top is None else bool(on_top),
+            opacity=None if opacity is None else clamp_console_opacity(opacity),
+        )
 
     def close_console_window(self) -> bool:
         if not self._coordinator:
@@ -586,6 +703,16 @@ class JsApi:
         if not self._coordinator:
             return False
         return self._coordinator.get_console_on_top()
+
+    def set_console_opacity(self, opacity: float) -> float:
+        if not self._coordinator:
+            return clamp_console_opacity(opacity)
+        return self._coordinator.set_console_opacity(opacity)
+
+    def get_console_opacity(self) -> float:
+        if not self._coordinator:
+            return POPOUT_CONSOLE_DEFAULT_OPACITY
+        return self._coordinator.get_console_opacity()
 
     def close_current_window(self) -> bool:
         win = self._window

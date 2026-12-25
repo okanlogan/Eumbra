@@ -16,7 +16,7 @@ SESSION_MAGIC = "EUMBRA_SESSION"
 SESSION_SCHEMA_VERSION = 1
 
 _VALID_COLOR_METHODS = frozenset(
-    {"chain", "element", "ss", "ss_vmd", "bfactor", "bfactor_thermal", "plddt", "rainbow", "solid"}
+    {"chain", "element", "ss", "ss_vmd", "bfactor", "bfactor_thermal", "plddt", "coulomb", "rainbow", "solid"}
 )
 _VALID_REP_METHODS = frozenset(
     {"cartoon", "stick", "ball_stick", "line", "sphere", "surface"}
@@ -28,6 +28,37 @@ _VALID_PRESETS = frozenset(
 
 class SessionFileError(ValueError):
     """Raised when a .eumbra session file is invalid, corrupted, or unsupported."""
+
+
+_FORBIDDEN_SCENE_KEYS = frozenset({"__proto__", "prototype"})
+
+
+def _finite_number(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        f = float(val)
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) else None
+
+
+# Largest integer the JavaScript frontend represents exactly.
+_MAX_SAFE_INT = 2**53 - 1
+
+
+def _safe_int(val: Any) -> int | None:
+    """`int(val)`, or None for non-numeric, infinite, NaN or out-of-range values."""
+    try:
+        n = int(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return n if abs(n) <= _MAX_SAFE_INT else None
+
+
+def _parse_json_int(text: str) -> int | float:
+    # Python refuses int() beyond 4300 digits. Such a value is out of range everywhere anyway.
+    return int(text) if len(text) <= 400 else float(text)
 
 
 def _normalize_layers(raw_layers: Any, fallback_color: str) -> list[dict[str, Any]]:
@@ -43,11 +74,8 @@ def _normalize_layers(raw_layers: Any, fallback_color: str) -> list[dict[str, An
         color_method = str(item.get("colorMethod") or "chain")
         if color_method not in _VALID_COLOR_METHODS:
             color_method = "chain"
-        try:
-            opacity = float(item.get("opacity", 1.0))
-        except (TypeError, ValueError):
-            opacity = 1.0
-        opacity = max(0.0, min(1.0, opacity)) if math.isfinite(opacity) else 1.0
+        parsed_op = _finite_number(item.get("opacity", 1.0))
+        opacity = max(0.0, min(1.0, parsed_op)) if parsed_op is not None else 1.0
         out.append(
             {
                 "id": str(item.get("id") or f"layer_{uuid.uuid4().hex[:8]}"),
@@ -59,6 +87,55 @@ def _normalize_layers(raw_layers: Any, fallback_color: str) -> list[dict[str, An
                 "visible": bool(item.get("visible", True)),
             }
         )
+    return out
+
+
+def _normalize_scenes(raw_scenes: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw_scenes, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for raw_name, item in list(raw_scenes.items())[:100]:
+        if not isinstance(raw_name, str) or not isinstance(item, dict):
+            continue
+        name = raw_name.strip()
+        if not name or len(name) > 120 or name in _FORBIDDEN_SCENE_KEYS or any(ord(c) < 32 for c in name):
+            continue
+        raw_cam = item.get("camera_view")
+        if not isinstance(raw_cam, list) or len(raw_cam) not in (8, 10):
+            continue
+        cam = [_finite_number(x) for x in raw_cam[:8]]
+        if any(v is None for v in cam):
+            continue
+        scene: dict[str, Any] = {"name": name, "camera_view": [v for v in cam if v is not None]}
+        bg = item.get("bg_color")
+        if isinstance(bg, str) and 0 < len(bg.strip()) <= 32:
+            scene["bg_color"] = bg.strip()
+        if isinstance(item.get("bg_explicit"), bool):
+            scene["bg_explicit"] = item["bg_explicit"]
+        if isinstance(item.get("outline_mode"), bool):
+            scene["outline_mode"] = item["outline_mode"]
+        preset = str(item.get("active_preset") or "")
+        if preset in _VALID_PRESETS:
+            scene["active_preset"] = preset
+        if isinstance(item.get("active_session_id"), str) and item["active_session_id"].strip():
+            scene["active_session_id"] = item["active_session_id"].strip()
+        raw_objs = item.get("objects")
+        if isinstance(raw_objs, dict):
+            norm_objs: dict[str, dict[str, Any]] = {}
+            for sid, obj_state in raw_objs.items():
+                if not isinstance(sid, str) or not sid.strip() or not isinstance(obj_state, dict):
+                    continue
+                entry: dict[str, Any] = {
+                    "visible": bool(obj_state.get("visible", True)),
+                    "layers": _normalize_layers(obj_state.get("layers"), "#26e626"),
+                }
+                obj_name = obj_state.get("name")
+                if isinstance(obj_name, str) and obj_name.strip():
+                    entry["name"] = obj_name.strip()
+                norm_objs[sid.strip()] = entry
+            if norm_objs:
+                scene["objects"] = norm_objs
+        out[name] = scene
     return out
 
 
@@ -135,10 +212,8 @@ def validate_session_payload(raw: Any) -> dict[str, Any]:
             else []
         )
         base_color = str(item.get("baseColor") or "#26e626")
-        try:
-            palette_idx = max(0, int(item.get("paletteIndex", idx)))
-        except (TypeError, ValueError):
-            palette_idx = idx
+        parsed_palette = _safe_int(item.get("paletteIndex", idx))
+        palette_idx = max(0, parsed_palette) if parsed_palette is not None else idx
         label_mode = str(item.get("labelMode") or "none")
         if label_mode not in {"none", "residue", "atom"}:
             label_mode = "none"
@@ -201,17 +276,15 @@ def validate_session_payload(raw: Any) -> dict[str, Any]:
             raw_res = sel.get("residues") if isinstance(sel.get("residues"), list) else []
             res_list: list[dict[str, Any]] = []
             for r in raw_res:
-                if isinstance(r, dict) and "seq" in r:
-                    try:
-                        res_list.append(
-                            {
-                                "chain": str(r.get("chain") or "A"),
-                                "seq": int(r["seq"]),
-                                "icode": str(r.get("icode") or ""),
-                            }
-                        )
-                    except (TypeError, ValueError):
-                        continue
+                seq = _safe_int(r.get("seq")) if isinstance(r, dict) else None
+                if seq is not None:
+                    res_list.append(
+                        {
+                            "chain": str(r.get("chain") or "A"),
+                            "seq": seq,
+                            "icode": str(r.get("icode") or ""),
+                        }
+                    )
             norm_selections[str(k)] = {
                 "name": str(sel.get("name") or k),
                 "expr": str(sel.get("expr") or ""),
@@ -232,13 +305,10 @@ def validate_session_payload(raw: Any) -> dict[str, Any]:
 
     raw_cam = raw.get("camera_view")
     camera_view: list[float] = []
-    if isinstance(raw_cam, list) and len(raw_cam) >= 8:
-        try:
-            vals = [float(x) for x in raw_cam[:8]]
-            if all(math.isfinite(x) for x in vals):
-                camera_view = vals
-        except (TypeError, ValueError):
-            camera_view = []
+    if isinstance(raw_cam, list) and len(raw_cam) in (8, 10):
+        vals = [_finite_number(x) for x in raw_cam[:8]]
+        if all(v is not None for v in vals):
+            camera_view = [v for v in vals if v is not None]
 
     raw_custom_colors = raw.get("custom_colors")
     custom_colors: dict[str, str] = {}
@@ -266,10 +336,15 @@ def validate_session_payload(raw: Any) -> dict[str, Any]:
     if mouse_mode not in {"rotate", "pick", "measure"}:
         mouse_mode = "rotate"
 
-    try:
-        color_counter = max(len(norm_objects), int(raw.get("color_counter", len(norm_objects))))
-    except (TypeError, ValueError):
-        color_counter = len(norm_objects)
+    color_counter = max(len(norm_objects), _safe_int(raw.get("color_counter")) or 0)
+
+    bg_color = str(raw.get("bg_color") or "#000000")
+    raw_bg_explicit = raw.get("bg_explicit")
+    bg_explicit = (
+        raw_bg_explicit
+        if isinstance(raw_bg_explicit, bool)
+        else bg_color.strip().lower() != "#000000"
+    )
 
     return {
         "magic": SESSION_MAGIC,
@@ -278,7 +353,8 @@ def validate_session_payload(raw: Any) -> dict[str, Any]:
         "saved_at": str(raw.get("saved_at") or datetime.now(timezone.utc).isoformat()),
         "active_session_id": str(raw.get("active_session_id") or ""),
         "active_preset": active_preset,
-        "bg_color": str(raw.get("bg_color") or "#000000"),
+        "bg_color": bg_color,
+        "bg_explicit": bg_explicit,
         "outline_mode": bool(raw.get("outline_mode", False)),
         "show_seq": bool(raw.get("show_seq", True)),
         "sequence_mode": "chains" if str(raw.get("sequence_mode") or "").lower() == "chains" else "residues",
@@ -292,6 +368,7 @@ def validate_session_payload(raw: Any) -> dict[str, Any]:
         "console_history": console_history,
         "selections": norm_selections,
         "measurements": norm_measurements,
+        "scenes": _normalize_scenes(raw.get("scenes")),
         "objects": norm_objects,
     }
 
@@ -319,7 +396,7 @@ def decode_session_bytes(raw_bytes: bytes) -> dict[str, Any]:
         except Exception as exc:
             raise SessionFileError(f"Corrupted .eumbra gzip archive: {exc}") from exc
     try:
-        decoded = json.loads(text_bytes.decode("utf-8"))
+        decoded = json.loads(text_bytes.decode("utf-8"), parse_int=_parse_json_int)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise SessionFileError(f"Invalid .eumbra session JSON: {exc}") from exc
     return validate_session_payload(decoded)

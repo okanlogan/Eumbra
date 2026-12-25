@@ -1,4 +1,4 @@
-import type { InteractionAtom, InteractionKind, InteractionPair } from "../types/api";
+import type { InteractionAtom, InteractionKind, InteractionPair, InteractionSummary, MassPropertiesResult } from "../types/api";
 
 export type InteractionLine = { kind: InteractionKind; pair: InteractionPair };
 export const INTERACTION_LIMIT = 750;
@@ -58,4 +58,143 @@ export function interactionCsv(kind: InteractionKind, pairs: InteractionPair[]):
     rows.push([a.sid, atomLabel(a), b.sid, atomLabel(b), distance, ...extra].map(csvField).join(","));
   }
   return rows.join("\r\n") + "\r\n";
+}
+
+const INTERACTION_TITLES: Record<InteractionKind, string> = {
+  hbonds: "H-bonds",
+  clashes: "Clashes",
+  saltbridges: "Salt bridges",
+};
+
+const HIS_NAMES = new Set(["HIS", "HIP", "HSP"]);
+
+function countResiduePairs(pairs: InteractionPair[]): number {
+  const key = (a: InteractionAtom) => [a.sid, a.chain, a.seq, a.icode ?? ""];
+  return new Set(pairs.map((p) => JSON.stringify([key(p.a), key(p.b)]))).size;
+}
+
+export function formatInteractionSummary(
+  kind: InteractionKind,
+  pairs: InteractionPair[],
+  summary?: InteractionSummary
+): string {
+  const title = INTERACTION_TITLES[kind];
+  const count = summary?.count ?? pairs.length;
+  if (!count) return `${title} · 0 pairs`;
+  const quantity = (n: number, noun: string) => `${n.toLocaleString()} ${noun}${n === 1 ? "" : "s"}`;
+  const amount = kind === "saltbridges"
+    ? `${quantity(summary?.residue_pairs ?? countResiduePairs(pairs), "residue pair")}, ${quantity(count, "atom pair")}`
+    : quantity(count, "pair");
+
+  const inter =
+    summary?.inter_chain ?? pairs.filter((p) => p.a.sid !== p.b.sid || p.a.chain !== p.b.chain).length;
+  const intra = summary?.intra_chain ?? count - inter;
+  const details: string[] = [];
+
+  if (kind === "clashes") {
+    const severe = summary?.severe ?? pairs.filter((p) => p.severity === "severe").length;
+    const moderate = summary?.moderate ?? count - severe;
+    const maxOv =
+      summary?.max_overlap ??
+      pairs.reduce((m, p) => Math.max(m, p.overlap ?? 0), 0);
+    details.push(`${severe} severe, ${moderate} moderate`);
+    if (maxOv != null) details.push(`max overlap ${maxOv.toFixed(2)} Å`);
+    details.push(`${inter} inter-chain`);
+  } else {
+    details.push(`${inter} inter-chain, ${intra} intra-chain`);
+    if (kind === "saltbridges") {
+      const his = summary?.his_pairs ?? pairs.filter((p) => HIS_NAMES.has(p.b.resname)).length;
+      if (his > 0) details.push(`${his} HIS`);
+    } else if (kind === "hbonds") {
+      const withAngle = summary?.with_angle ?? pairs.filter((p) => p.angle != null).length;
+      if (withAngle > 0) details.push(`${withAngle} with angle`);
+    }
+    const minD =
+      summary?.min_distance ?? pairs.reduce((m, p) => Math.min(m, p.distance), Infinity);
+    const meanD =
+      summary?.mean_distance ?? pairs.reduce((s, p) => s + p.distance, 0) / count;
+    if (Number.isFinite(minD) && minD != null) {
+      details.push(`min ${minD.toFixed(2)} Å, mean ${meanD.toFixed(2)} Å`);
+    }
+  }
+  return `${title} · ${amount} (${details.join("; ")})`;
+}
+
+export function formatMassPropertiesSummary(res: MassPropertiesResult, label?: string): string {
+  const [cx, cy, cz] = res.center_of_mass;
+  const [i1, i2, i3] = res.principal_moments;
+  const parts = [
+    `${res.mass_weighted ? "CoM" : "Centroid"} (${cx.toFixed(2)}, ${cy.toFixed(2)}, ${cz.toFixed(2)}) Å`,
+    `Rg ${res.rg.toFixed(2)} Å`,
+  ];
+  if (res.mass_weighted && res.total_mass != null) {
+    parts.push(`Mass ${res.total_mass.toFixed(1)} ${res.mass_unit}`);
+  } else {
+    parts.push(`geometric fallback (${res.unknown_mass_count} unknown mass)`);
+  }
+  parts.push(`I = [${i1.toFixed(1)}, ${i2.toFixed(1)}, ${i3.toFixed(1)}] ${res.inertia_unit}`);
+  parts.push(`${res.atom_count.toLocaleString()} atoms`);
+  const excl: string[] = [];
+  if (res.excluded_solvent > 0) excl.push(`${res.excluded_solvent} solvent`);
+  if (res.excluded_hetero > 0) excl.push(`${res.excluded_hetero} hetero`);
+  const prefix = label ? `${label}: ` : "";
+  return `${prefix}${parts.join(" · ")}${excl.length ? ` (excluded ${excl.join(", ")})` : ""}`;
+}
+
+export interface MassRequestTracker {
+  start: (owner: string) => number;
+  isCurrent: (id: number) => boolean;
+  finish: (id: number) => boolean;
+  cancelIfInvalid: (isInvalid: (owner: string) => boolean) => boolean;
+  cancelAll: () => boolean;
+  readonly isBusy: boolean;
+}
+
+/**
+ * Isolated request counter for mass/Rg/inertia calls so measurement-pick cancellations
+ * (`geometryEpoch`) never strand `massPropsBusy` on "Computing…" and stale responses never
+ * overwrite newer results.
+ */
+export function createMassRequestTracker(): MassRequestTracker {
+  let seq = 0;
+  let activeId = 0;
+  let owner: string | null = null;
+  let busy = false;
+  return {
+    start(nextOwner: string): number {
+      seq += 1;
+      activeId = seq;
+      owner = nextOwner;
+      busy = true;
+      return activeId;
+    },
+    isCurrent(id: number): boolean {
+      return busy && activeId === id;
+    },
+    finish(id: number): boolean {
+      if (!busy || activeId !== id) return false;
+      owner = null;
+      busy = false;
+      return true;
+    },
+    cancelIfInvalid(isInvalid: (currentOwner: string) => boolean): boolean {
+      if (!busy || owner === null || !isInvalid(owner)) return false;
+      seq += 1;
+      activeId = seq;
+      owner = null;
+      busy = false;
+      return true;
+    },
+    cancelAll(): boolean {
+      const wasBusy = busy;
+      seq += 1;
+      activeId = seq;
+      owner = null;
+      busy = false;
+      return wasBusy;
+    },
+    get isBusy(): boolean {
+      return busy;
+    },
+  };
 }

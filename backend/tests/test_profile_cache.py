@@ -45,6 +45,40 @@ def test_cached_result_is_isolated_from_caller_mutation():
     assert "ZZ" not in b["chains"]
 
 
+def test_model_number_rebinds_profile_metadata_without_changing_coordinates():
+    clear_residue_profile_cache()
+    structure = _small()
+    structure[0].num = 1
+    structure.add_model(structure[0].clone())
+    structure[1].num = 2
+    original = compute_residue_profiles(structure, "first", "ensemble")
+    assert original["ss_method"]["model_id"] == "1"
+
+    structure[0].num = 7
+    updated = compute_residue_profiles(structure, "second", "ensemble")
+    assert updated["ss_method"]["model_id"] == "7"
+    assert updated["residues"] == original["residues"]
+    assert original["ss_method"]["model_id"] == "1"
+
+    structure[0].num = 1
+    restored = compute_residue_profiles(structure, "restored", "ensemble")
+    assert restored["ss_method"]["model_id"] == "1"
+    assert restored["session_id"] == "restored"
+
+
+def test_fingerprint_includes_later_models_and_their_coordinates():
+    structure = _small()
+    structure.add_model(structure[0].clone())
+    structure[1].num = 2
+    initial = structure_content_fingerprint(structure)
+    structure[1].num = 8
+    assert structure_content_fingerprint(structure) != initial
+    structure[1].num = 2
+    assert structure_content_fingerprint(structure) == initial
+    structure[1][0][0][0].pos.x += 0.01
+    assert structure_content_fingerprint(structure) != initial
+
+
 def test_fingerprint_changes_on_every_relevant_edit():
     base = _small()
     fp0 = structure_content_fingerprint(base)
@@ -76,7 +110,8 @@ def test_cache_is_bounded_and_keyed_on_name_and_source(monkeypatch):
     a = compute_residue_profiles(st, "s", "plain_model")
     b = compute_residue_profiles(st, "s", "alphafold_model")
     assert a["bfactor_mode"] == "bfactor"
-    assert b["bfactor_mode"] == "plddt"
+    assert b["bfactor_mode"] == "bfactor"
+    assert len(plots._profile_cache) == 2
 
     monkeypatch.setattr(plots, "_PROFILE_CACHE_MAX", 3)
     clear_residue_profile_cache()

@@ -10,6 +10,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const suites = [
   ["src/lib/v030SelfTest.ts", "runV030SelfTest"],
   ["src/lib/v031SelfTest.ts", "runV031SelfTest"],
+  ["src/lib/cartoonContinuitySelfTest.ts", "runCartoonContinuitySelfTest"],
 ];
 
 const outDir = mkdtempSync(join(tmpdir(), "eumbra-selftest-"));

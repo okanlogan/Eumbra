@@ -12,14 +12,31 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from ..config import AppConfig, get_bin_dir, get_bundled_bin_dir, load_config
+from ..config import AppConfig, get_bin_dir, get_bundled_bin_dir, get_resource_root, is_frozen, load_config
 
 
-def subprocess_hidden_kwargs() -> dict[str, Any]:
-    """Return subprocess kwargs that suppress console windows on Windows."""
+def subprocess_hidden_kwargs(
+    env: dict[str, str] | None = None, *, exe: str | Path | None = None
+) -> dict[str, Any]:
+    """Return the platform-specific subprocess kwargs for running an external program.
+
+    Windows: suppress the console window. Frozen Linux: PyInstaller's bootloader points
+    LD_LIBRARY_PATH at the bundle, which can make external tools load the wrong libraries, so
+    the user's original value is restored. Pass ``exe`` for programs that may ship inside the
+    bundle: those keep the bundled library path.
+    """
+    kwargs: dict[str, Any] = {} if env is None else {"env": env}
     if sys.platform == "win32":
-        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
-    return {}
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    elif is_frozen() and not (exe is not None and Path(exe).is_relative_to(get_resource_root())):
+        clean = dict(os.environ if env is None else env)
+        original = clean.pop("LD_LIBRARY_PATH_ORIG", None)
+        if original is not None:
+            clean["LD_LIBRARY_PATH"] = original
+        elif sys.platform != "darwin":  # the macOS bootloader leaves the variable alone
+            clean.pop("LD_LIBRARY_PATH", None)
+        kwargs["env"] = clean
+    return kwargs
 
 
 @dataclass
@@ -119,7 +136,7 @@ class Engine(ABC):
                 capture_output=True,
                 text=True,
                 timeout=6,
-                **subprocess_hidden_kwargs(),
+                **subprocess_hidden_kwargs(exe=exe_path),
             )
             combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
             for line in combined.splitlines():

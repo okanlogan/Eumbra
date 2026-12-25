@@ -266,11 +266,10 @@ def run_python_script(req: RunPythonRequest):
             proc = subprocess.run(
                 [sys.executable, str(runner_py)],
                 cwd=str(script_path.parent),
-                env=env,
                 capture_output=True,
                 text=True,
                 timeout=120,
-                **subprocess_hidden_kwargs(),
+                **subprocess_hidden_kwargs(env),
             )
             return {
                 "status": "ok" if proc.returncode == 0 else "error",

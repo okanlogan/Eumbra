@@ -121,11 +121,11 @@ export default function CaDeviationPanel({
   return (
     <div
       data-testid="ca-deviation-panel"
-      className="flex h-56 shrink-0 flex-col border-t border-line bg-panel"
+      className="mt-1.5 flex h-56 shrink-0 flex-col overflow-hidden rounded-[var(--radius-lg)] bg-panel ring-1 ring-inset ring-hairline"
     >
-      <div className="flex items-center justify-between border-b border-line bg-well px-3 py-1 text-[11px]">
+      <div className="flex h-7 shrink-0 items-center justify-between border-b border-hairline bg-panel px-2.5 text-[11px]">
         <div className="flex items-center gap-2 min-w-0 truncate">
-          <span className="font-medium text-ink">
+          <span className="text-[10px] font-semibold uppercase tracking-[0.08em] text-ink-2">
             Per-residue Cα deviation
           </span>
           {data && (
@@ -141,14 +141,14 @@ export default function CaDeviationPanel({
               <button
                 type="button"
                 onClick={() => void handleExport("png")}
-                className="inline-flex items-center gap-0.5 rounded border border-line bg-raised px-1.5 py-0.5 text-[10px] text-ink hover:border-copper"
+                className="inline-flex items-center gap-0.5 rounded-[var(--radius-sm)] bg-raised px-1.5 py-0.5 text-[10px] text-ink ring-1 ring-inset ring-hairline hover:bg-lift"
               >
                 <FileImage className="h-3 w-3" /> PNG
               </button>
               <button
                 type="button"
                 onClick={() => void handleExport("svg")}
-                className="inline-flex items-center gap-0.5 rounded border border-line bg-raised px-1.5 py-0.5 text-[10px] text-ink hover:border-copper"
+                className="inline-flex items-center gap-0.5 rounded-[var(--radius-sm)] bg-raised px-1.5 py-0.5 text-[10px] text-ink ring-1 ring-inset ring-hairline hover:bg-lift"
               >
                 <Download className="h-3 w-3" /> SVG
               </button>

@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import type { WorkbenchViewerHandle } from "../components/workbench/WorkbenchViewer";
-import { analyzeInteractions, measureGeometry } from "./api";
-import { selectInteractionLines, type InteractionLine } from "./interactions";
+import { analyzeInteractions, fetchMassProperties, measureGeometry } from "./api";
+import { createMassRequestTracker, formatInteractionSummary, formatMassPropertiesSummary, selectInteractionLines, type InteractionLine } from "./interactions";
 import { measurementObjectIds, type DistanceMeasurement, type MeasureKind, type PickedMeasurePoint } from "./measurements";
 import { resolveObjectPrefixExpr } from "./selection";
-import type { AtomRef, InteractionKind, InteractionOptions, InteractionPair } from "../types/api";
+import type { AtomRef, InteractionKind, InteractionOptions, InteractionPair, InteractionSummary, MassPropertiesResult } from "../types/api";
 
 interface SceneObject {
-  session: { session_id: string; name: string; data: unknown; editable: boolean };
+  session: { session_id: string; name: string; data: unknown; editable: boolean; format?: string };
   visible: boolean;
 }
 interface Context {
@@ -27,6 +27,7 @@ export type ResultSet = {
   ids: string[];
   visible: boolean;
   pairs: InteractionPair[];
+  summary?: InteractionSummary;
   selections: string[];
   options: InteractionOptions;
 };
@@ -45,8 +46,11 @@ export function useWorkbenchAnalysis(ctx: Context) {
   const [focus, setFocus] = useState<InteractionLine | null>(null);
   const [loading, setLoading] = useState<string[]>([]);
   const [error, setError] = useState("");
+  const [massProps, setMassProps] = useState<{ owner: string; expr: string; data: MassPropertiesResult } | null>(null);
+  const [massPropsBusy, setMassPropsBusy] = useState(false);
   const requests = useRef(new Map<string, { ids: string[] }>());
   const geometryEpoch = useRef(0);
+  const massTrackerRef = useRef(createMassRequestTracker());
   const activeRef = useRef(activeId);
   activeRef.current = activeId;
   const cancelMeasurement = useCallback(() => {
@@ -57,11 +61,14 @@ export function useWorkbenchAnalysis(ctx: Context) {
   const reset = useCallback(() => {
     requests.current.clear();
     geometryEpoch.current++;
+    massTrackerRef.current.cancelAll();
     setLoading([]);
     setResults([]);
     setFocus(null);
     setPending(null);
     setError("");
+    setMassProps(null);
+    setMassPropsBusy(false);
   }, []);
   useEffect(() => {
     setPending(null);
@@ -71,6 +78,7 @@ export function useWorkbenchAnalysis(ctx: Context) {
   useEffect(() => () => {
     requests.current.clear();
     geometryEpoch.current++;
+    massTrackerRef.current.cancelAll();
   }, []);
 
   const commit = useCallback((next: DistanceMeasurement[], label?: string) => {
@@ -96,6 +104,10 @@ export function useWorkbenchAnalysis(ctx: Context) {
     for (const [key, req] of requests.current) if (req.ids.some(invalid)) requests.current.delete(key);
     setLoading([...requests.current.keys()]);
     setResults(old => old.filter(r => !r.ids.some(invalid)));
+    if (massTrackerRef.current.cancelIfInvalid(invalid)) {
+      setMassPropsBusy(false);
+    }
+    setMassProps(old => (old && invalid(old.owner) ? null : old));
     // An undo or session restore supplies fresh, already matching measurements.
     const kept = objects.length ? measurements.filter(m => !prev.measurements.includes(m) ||
       !measurementObjectIds(m).some(invalid)) : [];
@@ -131,7 +143,7 @@ export function useWorkbenchAnalysis(ctx: Context) {
     return { sid, atoms };
   }, [objects, activeId, viewerRef]);
 
-  const geometry = useCallback(async (mode: "angle" | "dihedral", input: string[] | AtomRef[], queryOnly: boolean) => {
+  const geometry = useCallback(async (mode: "angle" | "dihedral", input: string[] | AtomRef[], queryOnly: boolean, name?: string) => {
     const atoms = input.map(a => typeof a === "string" ? resolve(a, true).atoms![0] : a);
     const ids = unique(atoms.map(a => a.sid || activeId));
     const epoch = geometryEpoch.current;
@@ -141,9 +153,10 @@ export function useWorkbenchAnalysis(ctx: Context) {
     if (!queryOnly) {
       if (activeRef.current === activeId && !ids.includes(activeId)) activate(ids[0]);
       const [a, b, c, d] = points;
-      commit([...measurementsRef.current, { kind: mode, a, b, c, d, value, distance: 0, objectIds: ids }], title + " measurement");
+      commit([...measurementsRef.current, { ...(name ? { name } : {}), kind: mode, a, b, c, d, value, distance: 0, objectIds: ids }], title + " measurement");
     }
-    appendLog("ok", title + "(" + points.map(p => p.label).join(", ") + ") = " + value.toFixed(2) + "°");
+    const sign = mode === "dihedral" && value > 0 ? "+" : "";
+    appendLog("ok", (name ? name + ": " : "") + title + "(" + points.map(p => p.label).join(", ") + ") = " + sign + value.toFixed(2) + "°");
   }, [resolve, activeId, activate, commit, measurementsRef, appendLog]);
 
   const pick = useCallback((point: PickedMeasurePoint) => {
@@ -190,12 +203,12 @@ export function useWorkbenchAnalysis(ctx: Context) {
     setSelected(type);
     setOpen(true);
     try {
-      const { pairs } = await analyzeInteractions(sel1.sid, type, { ...options, sel1, sel2 });
+      const { pairs, summary } = await analyzeInteractions(sel1.sid, type, { ...options, sel1, sel2 });
       if (requests.current.get(key) !== req) return;
-      const next = { owner, ids, kind: type, visible: true, pairs, options, selections };
+      const next = { owner, ids, kind: type, visible: true, pairs, summary, options, selections };
       setResults(old => [...old.filter(r => r.owner !== owner || r.kind !== type), next]);
       if (activeRef.current === owner) setFocus(old => old?.kind === type ? null : old);
-      appendLog("ok", type + " · " + pairs.length + " pairs");
+      appendLog("ok", formatInteractionSummary(type, pairs, summary));
     } catch (e) {
       if (requests.current.get(key) === req) {
         if (activeRef.current === owner) throw e;
@@ -209,11 +222,61 @@ export function useWorkbenchAnalysis(ctx: Context) {
     }
   }, [activeId, activate, resolve, appendLog]);
 
+  const inertia = useCallback(
+    async (expr?: string, options?: { include_solvent?: boolean; include_hetero?: boolean }) => {
+      setError("");
+      const rawExpr = (expr || "all").trim() || "all";
+      const { targetSid: sid, innerExpr } = resolveObjectPrefixExpr(
+        rawExpr,
+        objects.map((o) => ({ sessionId: o.session.session_id, name: o.session.name })),
+        activeId
+      );
+      const obj = objects.find((o) => o.session.session_id === sid);
+      if (!sid || !obj) throw new Error("Load a structure first.");
+      if (!obj.session.editable) {
+        const fmt = (obj.session.format || "view-only").toUpperCase();
+        throw new Error(
+          `${obj.session.name} (${fmt}) is view-only without backend atom records. Center of mass, Rg, and inertia require an editable PDB or mmCIF structure.`
+        );
+      }
+      const sel =
+        innerExpr.toLowerCase() === "all"
+          ? { sid }
+          : (() => {
+              const atoms = viewerRef.current?.resolveAtoms(innerExpr, sid) || [];
+              if (!atoms.length) throw new Error(`No atoms matched “${rawExpr}”.`);
+              return { sid, atoms };
+            })();
+      const reqId = massTrackerRef.current.start(sid);
+      setMassPropsBusy(true);
+      setOpen(true);
+      try {
+        const data = await fetchMassProperties(sid, {
+          sel,
+          include_solvent: Boolean(options?.include_solvent),
+          include_hetero: Boolean(options?.include_hetero),
+        });
+        if (!massTrackerRef.current.isCurrent(reqId)) return;
+        setMassProps({ owner: sid, expr: rawExpr, data });
+        const label = innerExpr.toLowerCase() === "all" ? obj.session.name : `${obj.session.name} (${innerExpr})`;
+        appendLog("ok", formatMassPropertiesSummary(data, label));
+      } catch (e) {
+        if (!massTrackerRef.current.isCurrent(reqId)) return;
+        throw e;
+      } finally {
+        if (massTrackerRef.current.finish(reqId)) setMassPropsBusy(false);
+      }
+    },
+    [objects, activeId, viewerRef, appendLog]
+  );
+
   const total = lines.length;
+  const activeMassProps = massProps && massProps.owner === activeId ? massProps : null;
   // One identity per meaningful change, so the memoized InteractionsPanel skips
   // unrelated Workbench renders (picks, status updates, color previews).
-  return useMemo(() => ({ open, setOpen, kind, setKind, pending, setPending, pick, geometry, run, reset, commit,
+  return useMemo(() => ({ open, setOpen, kind, setKind, pending, setPending, pick, geometry, run, inertia, reset, commit,
     cancelMeasurement, current, visibleMeasurements, rendered, focused, selected, setSelected, total, error,
+    massProps: activeMassProps, massPropsBusy,
     busy: (type: InteractionKind) => loading.includes(keyFor(activeId, type)),
     report: (e: unknown) => { setError(messageOf(e)); appendLog("err", messageOf(e)); },
     toggle: (type: InteractionKind) => {
@@ -227,7 +290,7 @@ export function useWorkbenchAnalysis(ctx: Context) {
       setFocus(line);
       viewerRef.current?.focusInteraction(line.pair);
     },
-  }), [open, kind, pending, pick, geometry, run, reset, commit, cancelMeasurement, current, visibleMeasurements,
-    rendered, focused, selected, total, error, loading, activeId, appendLog, viewerRef]);
+  }), [open, kind, pending, pick, geometry, run, inertia, reset, commit, cancelMeasurement, current, visibleMeasurements,
+    rendered, focused, selected, total, error, activeMassProps, massPropsBusy, loading, activeId, appendLog, viewerRef]);
 }
 export type WorkbenchAnalysis = ReturnType<typeof useWorkbenchAnalysis>;

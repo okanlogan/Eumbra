@@ -21,6 +21,7 @@ import type {
   RecentSessionEntry,
   ResidueKey,
   ResidueProfilesResponse,
+  SecondaryStructureResponse,
   ScriptPythonResponse,
   ScriptReadResponse,
   SuperposeResponse,
@@ -313,7 +314,7 @@ export async function fetchCaDeviation(payload: {
 
 export async function fetchPlddtSummary(
   sid: string
-): Promise<import("../types/api").PlddtSummary> {
+): Promise<import("../types/api").PlddtSummary | { available: false; residue_count: 0; mean_plddt: null; bins: null; scale: null }> {
   return requestJson(`/api/analysis/${encodeURIComponent(sid)}/plddt`);
 }
 
@@ -415,6 +416,10 @@ export async function fetchEditorSessions(): Promise<{ sessions: EditorSessionBr
 
 export async function fetchEditorSession(sid: string): Promise<EditorSessionSummary> {
   return requestJson(`/api/editor/${encodeURIComponent(sid)}`);
+}
+
+export async function fetchSecondaryStructure(sid: string): Promise<SecondaryStructureResponse> {
+  return requestJson(`/api/analysis/${encodeURIComponent(sid)}/secondary-structure`);
 }
 
 export async function editorApplyOp(
@@ -703,8 +708,19 @@ export async function analyzeInteractions(
   sid: string,
   kind: InteractionKind,
   body: InteractionOptions & { sel1?: InteractionSelection; sel2?: InteractionSelection }
-): Promise<{ pairs: InteractionPair[] }> {
+): Promise<{ pairs: InteractionPair[]; summary?: import("../types/api").InteractionSummary }> {
   return requestJson(`/api/analysis/${encodeURIComponent(sid)}/${kind}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+export async function fetchMassProperties(
+  sid: string,
+  body: { sel?: InteractionSelection; include_solvent?: boolean; include_hetero?: boolean }
+): Promise<import("../types/api").MassPropertiesResult> {
+  return requestJson(`/api/analysis/${encodeURIComponent(sid)}/inertia`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),

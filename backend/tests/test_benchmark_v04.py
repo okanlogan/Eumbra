@@ -74,6 +74,19 @@ def _dataset(root: Path) -> Path:
     return root
 
 
+def test_tm_requires_unambiguous_reference_normalization():
+    from backend.engines.usalign import _parse_tm_norm_ref
+
+    native = "TM-score= 0.875 (normalized by length of Structure_2: L=50)"
+    mobile = "TM-score= 0.425 (normalized by length of Structure_1: L=100)"
+    assert _parse_tm_norm_ref(native + "\n" + mobile) == 0.875
+    assert _parse_tm_norm_ref(mobile + "\n" + native) == 0.875
+    for wrong in (mobile, "TM-score= 0.3", native.replace("Structure_2", "Structure_20"),
+                  native.replace("0.875", "1.25"), native + "\n" + native.replace("0.875", "0.4")):
+        with pytest.raises(RuntimeError, match="Structure_2"):
+            _parse_tm_norm_ref(wrong)
+
+
 def test_analyzer_without_usalign_still_reports_builtin_metrics(tmp_path: Path, monkeypatch):
     from backend.engines import usalign as us
 
@@ -89,6 +102,10 @@ def test_analyzer_without_usalign_still_reports_builtin_metrics(tmp_path: Path, 
     assert len(r.chains) == 4 and all(c.tm_score is None and c.rmsd is not None for c in r.chains)
     lite = analyze_structure_pair(rigid, tmp_path / "w2", load_config(), AnalysisOptions(tm=False, lddt=False, sasa=False))
     assert lite.complex_rmsd == pytest.approx(r.complex_rmsd)
+    for result in (r, lite):
+        assert result.rmsd_chain_mapping
+        assert not result.tm_chain_mapping and not result.chain_mapping
+        assert not result.mappings_diverge
     assert lite.complex_lddt is None and lite.native_complex_sasa is None and lite.sasa_engine == "skipped"
 
 

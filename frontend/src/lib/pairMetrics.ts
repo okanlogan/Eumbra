@@ -32,6 +32,7 @@ export interface SuperposeViewState {
   active: boolean;
   mode: "complex" | "chain";
   frame: "tm" | "rmsd";
+  tmFrameAvailable?: boolean;
   mappingsDiverge: boolean;
   tmMapping: string;
   rmsdMapping: string;

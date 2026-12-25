@@ -66,7 +66,7 @@ export default function MenuBar(props: MenuBarProps) {
   } = props;
 
   const menuBtnCls =
-    "px-2.5 py-1 text-[12px] font-medium text-ink-2 hover:bg-lift hover:text-ink";
+    "h-7 rounded-[var(--radius-sm)] px-2 text-[12px] font-medium text-ink-2 transition-colors hover:bg-raised hover:text-ink aria-expanded:bg-raised aria-expanded:text-ink";
 
   const recentChildren: DropdownItem[] =
     recentSessions.length > 0
@@ -249,13 +249,13 @@ export default function MenuBar(props: MenuBarProps) {
   ];
 
   return (
-    <div className="flex items-center border-b border-line bg-well px-2 select-none">
+    <nav aria-label="Application menu" className="flex shrink-0 items-center select-none">
       <Dropdown trigger="File" items={fileItems} triggerClassName={menuBtnCls} />
       <Dropdown trigger="Edit" items={editItems} triggerClassName={menuBtnCls} />
       <Dropdown trigger="Select" items={selectItems} triggerClassName={menuBtnCls} />
       <Dropdown trigger="Analysis" items={analysisItems} triggerClassName={menuBtnCls} />
       <Dropdown trigger="Display" items={displayItems} triggerClassName={menuBtnCls} />
       <Dropdown trigger="Help" items={helpItems} triggerClassName={menuBtnCls} />
-    </div>
+    </nav>
   );
 }

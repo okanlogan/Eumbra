@@ -5,6 +5,19 @@
 export type Quat4 = [number, number, number, number];
 export type View8 = [number, number, number, number, number, number, number, number];
 
+/**
+ * Camera to persist (undo, scenes, sessions): a queued restore first, then the end point of a
+ * running animation, then the live view. Never a mid-flight frame.
+ */
+export function resolveTargetCameraView(
+  queued: readonly number[] | null | undefined,
+  animationTarget: readonly number[] | null | undefined,
+  live: readonly number[] | null | undefined
+): number[] | undefined {
+  const view = queued ?? animationTarget ?? live;
+  return view && view.length >= 8 ? view.slice(0, 8) : undefined;
+}
+
 export interface Vec3Like {
   x: number;
   y: number;

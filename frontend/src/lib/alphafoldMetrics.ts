@@ -1,7 +1,7 @@
 /** Pure helpers for AlphaFold pLDDT legends, client-side PAE parsing/validation, and publication topology SVG export. */
 
 import { getPymolChainColor } from "./pymolColors";
-import type { PaeData, PlddtSummary, SubunitTopology } from "../types/api";
+import type { BfactorInfo, PaeData, PlddtSummary, SubunitTopology } from "../types/api";
 
 export const ALPHAFOLD_PLDDT_BINS = [
   { key: "very_high", label: "Very High (>90)", color: "#0053D6", min: 90 },
@@ -9,6 +9,17 @@ export const ALPHAFOLD_PLDDT_BINS = [
   { key: "low", label: "Low (50–70)", color: "#FFDB13", min: 50 },
   { key: "very_low", label: "Very Low (<50)", color: "#FF7D45", min: 0 },
 ] as const;
+
+/**
+ * The pLDDT overlay turns on only for verified pLDDT values. It can always be turned off, because
+ * the palette may have been applied from the Objects menu, the layer panel or the console.
+ */
+export function canTogglePlddt(
+  session: { editable: boolean; bfactor?: BfactorInfo } | null | undefined,
+  active: boolean
+): boolean {
+  return Boolean(session?.editable) && (active || session?.bfactor?.kind === "plddt");
+}
 
 export function emptyPlddtSummary(): PlddtSummary {
   return {
@@ -85,6 +96,7 @@ export function parsePlddtFromStructureText(data: string, format: string): Plddt
       if (line.startsWith("ENDMDL")) break;
       if (!line.startsWith("ATOM  ")) continue;
       const bStr = line.slice(60, 66).trim();
+      if (!bStr) continue;
       const bNum = Number(bStr);
       if (!Number.isFinite(bNum)) continue;
       const atomName = line.slice(12, 16).trim();
@@ -110,7 +122,7 @@ export function parsePlddtFromStructureText(data: string, format: string): Plddt
     if (v < minV) minV = v;
     if (v > maxV) maxV = v;
   }
-  const isUnit = minV >= 0 && maxV <= 1.05;
+  const isUnit = minV >= 0 && maxV <= 1.0;
   let sum = 0;
   let cVh = 0;
   let cCf = 0;
@@ -144,15 +156,22 @@ export function parsePaeJson(rawText: string, expectedResidues?: number): PaeDat
   if (!rawText || !rawText.trim()) {
     throw new Error("PAE JSON file is empty.");
   }
+  if (new TextEncoder().encode(rawText).length > 50 * 1024 * 1024) throw new Error("PAE JSON payload exceeds size limit.");
   let parsed: any;
   try {
     parsed = JSON.parse(rawText);
   } catch (err) {
     throw new Error(`Invalid PAE JSON: ${(err as Error).message}`);
   }
+  if (Array.isArray(parsed) && parsed.length !== 1) throw new Error("Expected exactly one PAE object.");
   const obj = Array.isArray(parsed) ? parsed[0] : parsed;
   if (!obj || typeof obj !== "object") {
     throw new Error("PAE JSON must be an object or single-element list.");
+  }
+
+  if ("max_predicted_aligned_error" in obj &&
+      (!Number.isFinite(obj.max_predicted_aligned_error) || obj.max_predicted_aligned_error < 0)) {
+    throw new Error("Reported maximum PAE must be a finite non-negative number.");
   }
 
   let schema: PaeData["schema"] = "af2";
@@ -174,8 +193,8 @@ export function parsePaeJson(rawText: string, expectedResidues?: number): PaeDat
     let minIdx = Infinity;
     let maxIdx = -Infinity;
     for (let k = 0; k < m; k += 1) {
-      const i = Number(obj.residue1[k]);
-      const j = Number(obj.residue2[k]);
+      const i = obj.residue1[k];
+      const j = obj.residue2[k];
       if (!Number.isInteger(i) || !Number.isInteger(j) || i < 0 || j < 0) {
         throw new Error("Sparse PAE indices must be non-negative integers.");
       }
@@ -186,14 +205,17 @@ export function parsePaeJson(rawText: string, expectedResidues?: number): PaeDat
     }
     const offset = minIdx === 1 ? 1 : 0;
     const n = maxIdx - offset + 1;
-    if (n <= 0 || m !== n * n || n > 6000) {
+    if (minIdx > 1 || n <= 0 || m !== n * n || n > 6000) {
       throw new Error(`Invalid or incomplete sparse PAE matrix (entries=${m}, dim=${n}).`);
     }
-    mat = Array.from({ length: n }, () => new Array<number>(n).fill(0));
+    mat = Array.from({ length: n }, () => new Array<number>(n).fill(NaN));
     for (let k = 0; k < m; k += 1) {
-      const v = Number(obj.distance[k]);
+      const v = obj.distance[k];
       if (!Number.isFinite(v)) throw new Error("Sparse PAE contains NaN or Infinity.");
-      mat[obj.residue1[k] - offset][obj.residue2[k] - offset] = v;
+      const row = mat[obj.residue1[k] - offset];
+      const col = obj.residue2[k] - offset;
+      if (!Number.isNaN(row[col])) throw new Error("Duplicate sparse PAE index pair.");
+      row[col] = v;
     }
   } else {
     throw new Error(
@@ -216,13 +238,14 @@ export function parsePaeJson(rawText: string, expectedResidues?: number): PaeDat
       throw new Error(`PAE matrix must be square (row ${i} length mismatch).`);
     }
     for (let j = 0; j < n; j += 1) {
-      const v = Number(row[j]);
-      if (!Number.isFinite(v)) throw new Error("PAE matrix contains non-numeric or infinite values.");
+      const v = row[j];
+      if (!Number.isFinite(v) || v < 0) throw new Error("PAE values must be finite non-negative numbers.");
       sum += v;
       if (v > maxVal) maxVal = v;
     }
   }
 
+  if (!Number.isFinite(sum)) throw new Error("PAE values exceed the supported numeric range.");
   if (schema === "af3" && Array.isArray(obj.token_chain_ids) && obj.token_chain_ids.length === n) {
     let cur = String(obj.token_chain_ids[0]);
     let start = 1;
@@ -242,7 +265,7 @@ export function parsePaeJson(rawText: string, expectedResidues?: number): PaeDat
   const axisIndices: number[] = [];
   let dispMatrix: number[][] = [];
   if (step === 1) {
-    dispMatrix = mat.map((row) => row.map((v) => Math.round(v * 100) / 100));
+    dispMatrix = mat;
     for (let i = 1; i <= n; i += 1) axisIndices.push(i);
   } else {
     const idxList: number[] = [];
@@ -266,11 +289,11 @@ export function parsePaeJson(rawText: string, expectedResidues?: number): PaeDat
     downsample_step: step,
     axis_indices: axisIndices,
     matrix: dispMatrix,
-    mean_pae: Math.round((100 * sum) / (n * n)) / 100,
-    max_pae: Math.round(100 * maxVal) / 100,
+    mean_pae: sum / (n * n),
+    max_pae: maxVal,
     reported_max_pae:
       typeof obj.max_predicted_aligned_error === "number" && Number.isFinite(obj.max_predicted_aligned_error)
-        ? Math.round(100 * obj.max_predicted_aligned_error) / 100
+        ? obj.max_predicted_aligned_error
         : null,
     chain_boundaries: chainBoundaries.length > 1 ? chainBoundaries : [],
     length_mismatch_warning: lengthMismatch,

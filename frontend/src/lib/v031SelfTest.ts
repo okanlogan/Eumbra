@@ -7,6 +7,11 @@
  * cases, camera math edge cases, non-destructive layer coloring, and 50-step undo/redo endurance with
  * backend sync diffs.
  */
+import { CONSOLE_OPACITY } from "./consoleOpacity";
+import { clampConsoleFontSize, consoleLineHeight, CONSOLE_FONT_MAX, CONSOLE_FONT_MIN } from "./consoleFontSize";
+import { PLOT_CHROME, themePlotValue } from "./plotChrome";
+import { isLightTheme, parseTheme, THEME_OPTIONS } from "./theme";
+import { isLightBackground, isLightViewerBackground, themedViewerBackground } from "./viewerBackground";
 import type {
   EditorSessionSummary,
   NamedSelection,
@@ -25,6 +30,8 @@ import {
   interpolateView,
   normalizeQuat,
   projectOrientationAxes,
+  resolveTargetCameraView,
+  rotatePointByQuat,
   slerpQuaternion,
   stepDampedSpin,
   stepSpinView,
@@ -32,7 +39,13 @@ import {
   type View8,
 } from "./cameraMath";
 import { completeConsoleInput, CONSOLE_COMMAND_NAMES } from "./autocomplete";
-import { atomLabel, interactionCsv, INTERACTION_LIMIT, selectInteractionLines, type InteractionLine } from "./interactions";
+import { cameraMotionAngle, matchMorphAtoms, morphElapsed, morphFraction, nextTourLeg } from "./movie";
+import { applyMorphFrame, buildMorphPlan, fitRigid } from "./morph";
+import { atomLabel, createMassRequestTracker, formatInteractionSummary, formatMassPropertiesSummary, interactionCsv, INTERACTION_LIMIT, selectInteractionLines, type InteractionLine } from "./interactions";
+import { BFACTOR_ROYGB_GRADIENT, resolveActiveLegends, roygbHex } from "./colorLegend";
+import { applyCoulombToLayers, computeCoulombPotentials, coulombColor, hasPqrChargesInText, parsePqrAtoms } from "./coulomb";
+import { applySceneToObjects, getScene, isValidSceneName, removeScene, setScene } from "./scenes";
+import { atomOpacityStyle } from "./viewerStyle";
 import { measurementLabel, measurementObjectIds } from "./measurements";
 import "./batchRecoverySelfTest";
 import "./plotsStabilitySelfTest";
@@ -96,6 +109,7 @@ import {
 } from "./chainSelection";
 import {
   buildTopologyPublicationSvg,
+  canTogglePlddt,
   parsePaeJson,
   parsePlddtFromStructureText,
 } from "./alphafoldMetrics";
@@ -133,6 +147,7 @@ import {
   stripGzSuffix,
   stripStructureSuffix,
 } from "./structureFormats";
+import { residueProfileCsv, secondaryStructureMethodLabel } from "./secondaryStructure";
 import {
   bumpRestoredVersions,
   cloneSnapshot,
@@ -1262,6 +1277,20 @@ function testPhase1MetricsHelpers(): void {
   const unitRes = parsePlddtFromStructureText(unitPdb, "pdb");
   check(unitRes.scale === "0-1" && Math.abs(unitRes.mean_plddt - 67.0) < 0.2, "parsePlddt unit scale");
 
+  // pLDDT overlay button: verified values only, but an active palette can always be switched off.
+  const withKind = (kind: "plddt" | "experimental" | "unknown" | "none", editable = true) => ({
+    editable,
+    bfactor: { kind, min: 17.5, max: 98, mean: 34, method: "" },
+  });
+  check(canTogglePlddt(withKind("plddt"), false), "pLDDT toggle enabled for verified pLDDT");
+  for (const kind of ["experimental", "unknown", "none"] as const) {
+    check(!canTogglePlddt(withKind(kind), false), `pLDDT toggle disabled for ${kind} B-factors`);
+    check(canTogglePlddt(withKind(kind), true), `active pLDDT palette can be switched off for ${kind}`);
+  }
+  check(!canTogglePlddt({ editable: true }, false), "pLDDT toggle disabled without B-factor info");
+  check(!canTogglePlddt(withKind("plddt", false), true), "pLDDT toggle disabled for view-only objects");
+  check(!canTogglePlddt(null, false), "pLDDT toggle disabled without an active object");
+
   // 2. PAE JSON parsing (AF2 list, AF3 object with chain boundaries, sparse triplet, errors)
   const af2 = parsePaeJson(JSON.stringify([{ predicted_aligned_error: [[0, 2], [2, 0]], max_predicted_aligned_error: 31.75 }]), 2);
   check(af2.schema === "af2" && af2.length === 2 && af2.mean_pae === 1 && af2.length_mismatch_warning === null, "PAE AF2 valid");
@@ -1278,6 +1307,11 @@ function testPhase1MetricsHelpers(): void {
   for (const [label, badJson] of [
     ["empty", ""],
     ["non-square", JSON.stringify({ pae: [[0, 1], [1]] })],
+    ["negative", JSON.stringify({ pae: [[-1]] })],
+    ["invalid maximum", JSON.stringify({ pae: [[1]], max_predicted_aligned_error: false })],
+    ["null", JSON.stringify({ pae: [[null]] })],
+    ["duplicate", JSON.stringify({ residue1:[1,1,1,2], residue2:[1,1,2,2], distance:[0,1,2,0] })],
+    ["fractional", JSON.stringify({ residue1:[1,1,2,2], residue2:[1,1.5,1,2], distance:[0,1,2,0] })],
     ["nan-like", '{"pae": [[0, "NaN"], [1, 0]]}'],
     ["wrong-keys", JSON.stringify({ hello: "world" })],
   ]) {
@@ -1854,7 +1888,7 @@ function testPickSelection(): void {
 }
 
 function testInteractionCommands(): void {
-  for (const cmd of ["angle", "get_angle", "dihedral", "get_dihedral"]) {
+  for (const cmd of ["angle", "get_angle", "dihedral", "get_dihedral", "torsion", "get_torsion"]) {
     const kind = cmd.endsWith("angle") ? "angle" : "dihedral";
     const args = ["chain A and resi 9 and name C", "/A/10/N", "/A/10/CA"];
     if (kind === "dihedral") args.push("/A/10/C");
@@ -1862,13 +1896,40 @@ function testInteractionCommands(): void {
       p.type === "measure_geometry" && p.kind === kind && p.queryOnly === cmd.startsWith("get_") &&
       p.selections.join(",") === args.join(","));
   }
-  for (const cmd of ["hbonds", "clashes", "saltbridges"]) {
-    parses(cmd, (p) => p.type === "interactions" && p.kind === cmd && !p.clear && !p.selections.length);
-    parses(cmd + " CLEAR", (p) => p.type === "interactions" && p.kind === cmd && p.clear);
+  // dist-compatible geometry forms: bare pick mode, named prefix, space-separated, and `measure <subcmd>`.
+  parses("angle", (p) => p.type === "measure_geometry" && p.kind === "angle" && !p.queryOnly && !p.selections.length);
+  parses("dihedral", (p) => p.type === "measure_geometry" && p.kind === "dihedral" && !p.queryOnly && !p.selections.length);
+  parses("torsion", (p) => p.type === "measure_geometry" && p.kind === "dihedral" && !p.queryOnly && !p.selections.length);
+  parses("measure angle", (p) => p.type === "measure_geometry" && p.kind === "angle" && !p.selections.length);
+  parses("measure torsion phi1, /A/9/C, /A/10/N, /A/10/CA, /A/10/C", (p) =>
+    p.type === "measure_geometry" && p.kind === "dihedral" && p.name === "phi1" && p.selections.length === 4);
+  parses("angle a1, /A/10/N, /A/10/CA, /A/10/C", (p) =>
+    p.type === "measure_geometry" && p.kind === "angle" && p.name === "a1" && p.selections[0] === "/A/10/N");
+  parses("angle /A/10/N /A/10/CA /A/10/C", (p) =>
+    p.type === "measure_geometry" && p.kind === "angle" && !p.name && p.selections.length === 3);
+  parses("torsion /A/9/C /A/10/N /A/10/CA /A/10/C", (p) =>
+    p.type === "measure_geometry" && p.kind === "dihedral" && !p.name && p.selections.length === 4);
+  // An extra atom must never be taken for the measurement name.
+  const four = "/A/9/C, /A/10/N, /A/10/CA, /A/10/C";
+  for (const bad of [
+    `angle ${four}`, `measure angle ${four}`, `dihedral ${four}, /A/11/N`, `torsion ${four}, /A/11/N`,
+    "angle chain A and resi 9, a, b, c", "angle (a), a, b, c", "angle 5FJV/A/9/C, a, b, c", "angle a1, a, b, c, d",
+  ]) rejects(bad);
+  let nameError = "";
+  try { parseCommand(`angle ${four}`); } catch (err) { nameError = (err as Error).message; }
+  check(nameError.includes("exactly 3 atoms") && nameError.includes("/A/9/C"), `extra atom error names the cause (got ${nameError})`);
+  for (const name of ["a1", "phi_10", "A-10.phi", "1", "açı1"]) {
+    parses(`dihedral ${name}, ${four}`, (p) =>
+      p.type === "measure_geometry" && p.kind === "dihedral" && p.name === name && p.selections.join(", ") === four);
   }
-  parses("HBONDS protein, ligand cutoff=3.2 angle=135 inter_chain=ON", (p) =>
+  for (const cmd of ["hbonds", "clashes", "saltbridges", "salt_bridges"]) {
+    const expectedKind = cmd === "salt_bridges" ? "saltbridges" : cmd;
+    parses(cmd, (p) => p.type === "interactions" && p.kind === expectedKind && !p.clear && !p.selections.length);
+    parses(cmd + " CLEAR", (p) => p.type === "interactions" && p.kind === expectedKind && p.clear);
+  }
+  parses("HBONDS protein, ligand cutoff=3.2 angle=135 exclude_14=off inter_chain=ON", (p) =>
     p.type === "interactions" && p.selections.join("/") === "protein/ligand" &&
-    p.options.cutoff === 3.2 && p.options.angle === 135 && p.options.inter_chain === true);
+    p.options.cutoff === 3.2 && p.options.angle === 135 && p.options.exclude_14 === false && p.options.inter_chain === true);
   parses("clashes 5FJV chain A, overlap = .6, exclude_14=1", (p) =>
     p.type === "interactions" && p.selections[0] === "5FJV chain A" &&
     p.options.overlap === 0.6 && p.options.exclude_14 === true);
@@ -1877,19 +1938,580 @@ function testInteractionCommands(): void {
   check(parseSelectionExpr("protein").hetflag === false && parseSelectionExpr("ligand").hetflag === true,
     "protein/ligand scope uses complementary hetflag selectors");
   for (const bad of [
-    "angle a,b", "get_angle a,,c", "dihedral a,b,c", "get_dihedral a,b,c,d,e",
+    "angle a,b", "get_angle", "get_angle a,,c", "get_angle a,b,c,d",
+    "dihedral a,b,c", "get_dihedral", "get_dihedral a,b,c,d,e", "get_torsion",
     "hbonds cutoff=NaN", "hbonds cutoff=Infinity", "hbonds angle=181", "hbonds angle=-1",
     "hbonds chain A,,chain B", "hbonds clear cutoff=3", "hbonds unknown=2", "hbonds cutoff=0",
     "clashes overlap=-.4", "clashes cutoff=3.5", "clashes overlap=.4 overlap=.6",
     "saltbridges a,b,c", "saltbridges include_his=maybe", "saltbridges cutoff=",
   ]) rejects(bad);
   const ctx = { objectNames: ["obj"], selectionNames: ["pocket"] };
-  for (const cmd of ["angle", "get_angle", "dihedral", "get_dihedral", "hbonds", "clashes", "saltbridges"]) {
+  for (const cmd of ["angle", "get_angle", "dihedral", "get_dihedral", "torsion", "get_torsion", "hbonds", "clashes", "saltbridges", "salt_bridges"]) {
     check(Boolean(COMMAND_TOPIC_HELP[cmd]) && CONSOLE_COMMAND_NAMES.includes(cmd), `${cmd} help + completion`);
     const prefix = cmd + " chain A, poc";
     check(completeConsoleInput(prefix, prefix.length, ctx).matches.includes("pocket"), `${cmd} selection completion`);
   }
   check(completeConsoleInput("hbonds cut", 10, ctx).nextInput === "hbonds cutoff=", "interaction option completion");
+  check(completeConsoleInput("measure an", 10, ctx).matches.includes("angle"), "measure angle completion");
+  check(completeConsoleInput("measure tor", 11, ctx).matches.includes("torsion"), "measure torsion completion");
+  check(completeConsoleInput("salt_bridges inc", 16, ctx).nextInput === "salt_bridges include_his=", "salt_bridges option completion");
+  check(formatInteractionSummary("saltbridges", []) === "Salt bridges · 0 pairs", "empty saltbridges summary");
+  const sbPair = {
+    a: { sid: "s1", chain: "A", seq: 1, resname: "ASP", name: "OD1", x: 0, y: 0, z: 0 },
+    b: { sid: "s1", chain: "B", seq: 2, resname: "HIS", name: "NE2", x: 0, y: 3, z: 0 },
+    distance: 3.0,
+  };
+  const sbText = formatInteractionSummary("saltbridges", [sbPair]);
+  check(sbText.startsWith("Salt bridges · 1 residue pair, 1 atom pair (") && sbText.includes("1 inter-chain") && sbText.includes("1 HIS") && sbText.includes("min 3.00 Å"),
+    `saltbridges summary format (got ${sbText})`);
+  const bidentate = [sbPair, { ...sbPair, a: { ...sbPair.a, name: "OD2" } }, { ...sbPair, b: { ...sbPair.b, icode: "A" } }];
+  check(formatInteractionSummary("saltbridges", bidentate).startsWith("Salt bridges · 2 residue pairs, 3 atom pairs ("),
+    "saltbridges summary counts unique residue pairs without a server summary");
+  check(formatInteractionSummary("saltbridges", bidentate, {
+    count: 33, residue_pairs: 18, inter_chain: 3, intra_chain: 30, min_distance: 2.382, mean_distance: 3.224, his_pairs: 0,
+  }) === "Salt bridges · 18 residue pairs, 33 atom pairs (3 inter-chain, 30 intra-chain; min 2.38 Å, mean 3.22 Å)",
+    "saltbridges summary uses the server counts");
+  check(formatInteractionSummary("hbonds", [sbPair]).startsWith("H-bonds · 1 pair ("), "other summaries keep plain pair counts");
+  const clText = formatInteractionSummary("clashes", [{ ...sbPair, overlap: 0.75, severity: "severe" }]);
+  check(clText.includes("1 severe, 0 moderate") && clText.includes("max overlap 0.75 Å"),
+    `clashes summary format (got ${clText})`);
+
+  // Per-representation opacity/transparency console parsing
+  parses("opacity 0.5", (p) => p.type === "set_opacity" && p.opacity === 0.5 && !p.rep && !p.expr);
+  parses("opacity 40%, surface", (p) => p.type === "set_opacity" && p.opacity === 0.4 && p.rep === "surface");
+  parses("transparency 0.7, cartoon, 5FJV", (p) =>
+    p.type === "set_opacity" && p.opacity === 0.3 && p.rep === "cartoon" && p.expr === "5FJV");
+  parses("transparency 25%", (p) => p.type === "set_opacity" && p.opacity === 0.75);
+  for (const bad of [
+    "opacity", "opacity -0.1", "opacity 1.5", "opacity 120%", "transparency NaN",
+    "opacity 0.5, bogus, 5FJV", "opacity +0.5", "opacity 50 %", "opacity 0x1",
+    "opacity 1e-2", "opacity .", "opacity 1.", "opacity %",
+  ]) {
+    rejects(bad);
+  }
+  parses("opacity .5", (p) => p.type === "set_opacity" && p.opacity === 0.5);
+  parses("opacity .5%", (p) => p.type === "set_opacity" && p.opacity === 0.005);
+
+  // Named scenes/views console parsing + autocomplete
+  parses("scene", (p) => p.type === "scene" && p.action === "list");
+  parses("view list", (p) => p.type === "scene" && p.action === "list");
+  parses("scene save overview", (p) => p.type === "scene" && p.action === "save" && p.name === "overview");
+  parses("scene pocket, store", (p) => p.type === "scene" && p.action === "save" && p.name === "pocket");
+  parses("scene pocket", (p) => p.type === "scene" && p.action === "recall" && p.name === "pocket");
+  parses("scene pocket, recall", (p) => p.type === "scene" && p.action === "recall" && p.name === "pocket");
+  parses("view restore overview", (p) => p.type === "scene" && p.action === "recall" && p.name === "overview");
+  parses("scene delete pocket", (p) => p.type === "scene" && p.action === "delete" && p.name === "pocket");
+  parses("scene pocket, delete", (p) => p.type === "scene" && p.action === "delete" && p.name === "pocket");
+  parses("scene *, clear", (p) => p.type === "scene" && p.action === "clear");
+  for (const bad of ["scene save", "scene delete", "scene a, b, c", "scene a, bogus", "scene save __proto__", "scene prototype, store"]) rejects(bad);
+  check(completeConsoleInput("opacity 0.5, sur", 16, ctx).matches.includes("surface"), "opacity rep completion");
+  check(completeConsoleInput("scene sa", 8, ctx).matches.includes("save"), "scene subcommand completion");
+
+  // Snapshot history preserves and deep-clones named scenes
+  const origSceneSnap: WorkbenchSnapshot = {
+    objects: [],
+    activeSessionId: "",
+    selections: {},
+    measurements: [],
+    bgColor: "#000000",
+    outlineMode: false,
+    activePreset: "pymol",
+    colorCounter: 0,
+    scenes: {
+      overview: {
+        name: "overview",
+        camera_view: [0, 0, 0, -50, 0, 0, 0, 1],
+        objects: { s1: { visible: true, layers: [{ id: "l1", selection: "all", method: "cartoon", colorMethod: "chain", solidColor: "#0f0", opacity: 0.5, visible: true }] } },
+      },
+    },
+  };
+  let scStacks = pushHistory(createEmptyHistory(), "Save scene", origSceneSnap);
+  origSceneSnap.scenes!.overview.camera_view[0] = 999;
+  origSceneSnap.scenes!.overview.objects!.s1.layers[0].opacity = 1;
+  const undoneSc = popUndo(scStacks, { ...origSceneSnap, scenes: {} });
+  check(
+    undoneSc?.restored.scenes?.overview.camera_view[0] === 0 &&
+      undoneSc?.restored.scenes?.overview.objects?.s1.layers[0].opacity === 0.5,
+    "undo snapshot deep-clones named scenes"
+  );
+
+  // Unified global color legend resolver
+  const expBf = { kind: "experimental" as const, min: 10, max: 80, mean: 35, p05: 15, p95: 70, method: "X-RAY" };
+  const legends = resolveActiveLegends(
+    [
+      { visible: true, colorMethod: "rainbow" },
+      { visible: true, colorMethod: "bfactor" },
+      { visible: true, colorMethod: "bfactor_thermal" },
+      { visible: true, colorMethod: "plddt" },
+      { visible: false, colorMethod: "solid" },
+    ],
+    expBf,
+    true
+  );
+  check(legends.join(",") === "plddt,bfactor_thermal,bfactor,rainbow", `legend stack order (got ${legends.join(",")})`);
+  check(resolveActiveLegends([{ visible: false, colorMethod: "rainbow" }], expBf, false).length === 0, "hidden layers emit no legend");
+  // ROYGB matches 3Dmol.js endpoints and midpoint (red -> green -> blue)
+  check(roygbHex(0) === "#ff0000" && roygbHex(0.5) === "#00ff00" && roygbHex(1) === "#0000ff", "roygbHex matches 3Dmol");
+  check(BFACTOR_ROYGB_GRADIENT.includes("#00ff00") && BFACTOR_ROYGB_GRADIENT.includes("#00ffff"), "BFACTOR_ROYGB_GRADIENT includes green/cyan");
+
+  // 0% atom opacity pairs hidden: true
+  check(atomOpacityStyle(0).hidden === true && atomOpacityStyle(0).opacity === 0, "0% opacity sets hidden=true");
+  check(atomOpacityStyle(0.2).hidden === false && atomOpacityStyle(1).hidden === false, "non-zero opacity sets hidden=false");
+
+  // Prototype-safe scene storage (constructor, toString, __proto__)
+  check(!isValidSceneName("__proto__") && !isValidSceneName("prototype") && isValidSceneName("constructor") && isValidSceneName("toString"), "scene name validation");
+  const emptyScenes = {};
+  check(getScene(emptyScenes, "constructor") === undefined && getScene(emptyScenes, "toString") === undefined, "getScene ignores Object.prototype");
+  const ctorScene = { name: "constructor", camera_view: [1, 2, 3, -10, 0, 0, 0, 1] };
+  const withCtor = setScene(emptyScenes, "constructor", ctorScene);
+  check(getScene(withCtor, "constructor")?.camera_view[0] === 1, "setScene stores constructor safely");
+  check(getScene(removeScene(withCtor, "constructor"), "constructor") === undefined, "removeScene deletes constructor safely");
+
+  // Scene restore: exact ID, reloaded name fallback, extra/copy hidden, missing reported
+  const liveReloaded = makeObject(makeSession("new-1", "5FJV", ["A"]));
+  const liveExtra = makeObject(makeSession("copy-1", "5FJV_chain_A", ["A"]));
+  const resScene = applySceneToObjects(
+    [liveReloaded, liveExtra],
+    {
+      "old-1": { name: "5FJV", visible: true, layers: [{ ...liveReloaded.layers[0], opacity: 0.35 }] },
+      "gone-1": { name: "4L0P", visible: true, layers: [] },
+    },
+    "old-1"
+  );
+  check(resScene.resolvedActiveSid === "new-1", "scene restore remaps active_session_id for reloaded object");
+  check(resScene.objects[0].layers[0].opacity === 0.35 && resScene.objects[0].visible === true, "scene restore applies layers by name fallback");
+  check(resScene.objects[1].visible === false && resScene.hiddenExtra === 1, "scene restore hides extra/copy object");
+  check(resScene.missing.length === 1 && resScene.missing[0] === "4L0P", "scene restore reports missing object");
+
+  // bgExplicit preserved in undo/redo snapshot
+  const bgSnap: WorkbenchSnapshot = { ...origSceneSnap, bgColor: "#000000", bgExplicit: false };
+  const bgUndo = popUndo(pushHistory(createEmptyHistory(), "bg", bgSnap), { ...bgSnap, bgExplicit: true, bgColor: "#ffffff" });
+  check(bgUndo?.restored.bgExplicit === false, "undo preserves bgExplicit=false");
+
+  // Coulombic ESP (PQR parsing, potential sign/recompute, color mapping, surface scoping, CLI)
+  const pqrText = [
+    "ATOM 1 OD1 ASP A 1 0.0 0.0 0.0 -0.80 1.52",
+    "ATOM 2 NZ LYS A 2 20.0 0.0 0.0 +1.00 1.55",
+  ].join("\n");
+  check(hasPqrChargesInText(pqrText, "pqr") && !hasPqrChargesInText(pqrText, "pdb"), "hasPqrChargesInText checks PQR");
+  const pqrAtoms = parsePqrAtoms(pqrText);
+  check(pqrAtoms.length === 2 && pqrAtoms[0].charge === -0.8 && pqrAtoms[1].charge === 1.0, "parsePqrAtoms reads charges");
+  const esp = computeCoulombPotentials(pqrAtoms);
+  check(esp.hasCharges && esp.potentials[0] < 0 && esp.potentials[1] > 0, "Coulomb potentials have expected signs");
+  check(coulombColor(-10) === "#e02424" && coulombColor(0) === "#ffffff" && coulombColor(10) === "#1d4ed8", "coulombColor endpoints");
+  check(
+    !resolveActiveLegends([{ visible: true, method: "cartoon", colorMethod: "coulomb" }], undefined, false).includes("coulomb"),
+    "coulomb legend omitted on non-surface layer"
+  );
+  check(
+    resolveActiveLegends([{ visible: true, method: "surface", colorMethod: "coulomb" }], undefined, false).includes("coulomb"),
+    "coulomb legend shown on surface layer"
+  );
+  parses("color coulomb", (p) => p.type === "color" && p.colorMethod === "coulomb");
+  parses("colour esp, 5FJV", (p) => p.type === "color" && p.colorMethod === "coulomb" && p.expr === "5FJV");
+
+  // Glued HETATM10000 serials and first-model scoping in PQR parsing
+  const gluedPqr = "HETATM10000 O HOH A 1 0.0 0.0 0.0 -0.834 1.768\n";
+  check(hasPqrChargesInText(gluedPqr, "pqr"), "hasPqrChargesInText handles HETATM10000");
+  const gluedAtoms = parsePqrAtoms(gluedPqr);
+  check(gluedAtoms.length === 1 && gluedAtoms[0].serial === 10000 && gluedAtoms[0].charge === -0.834, "parsePqrAtoms handles HETATM10000");
+
+  const multiModelPqr = [
+    "MODEL 1",
+    "ATOM 1 OD1 ASP A 1 0.0 0.0 0.0 0.00 1.52",
+    "ENDMDL",
+    "MODEL 2",
+    "ATOM 1 OD1 ASP A 1 0.0 0.0 0.0 -0.80 1.52",
+    "ENDMDL",
+  ].join("\n");
+  check(!hasPqrChargesInText(multiModelPqr, "pqr"), "hasPqrChargesInText ignores MODEL 2");
+  check(parsePqrAtoms(multiModelPqr).length === 1 && parsePqrAtoms(multiModelPqr)[0].charge === 0, "parsePqrAtoms stops at ENDMDL");
+
+  // Selection/chain scoping and preserving hidden surfaces in applyCoulombToLayers
+  let cSeq = 0;
+  const baseLayers = [
+    { id: "c1", selection: "protein", method: "cartoon", colorMethod: "chain", opacity: 1, visible: true },
+    { id: "s_hidden", selection: "hetatm", method: "surface", colorMethod: "element", opacity: 1, visible: false },
+    { id: "s_vis", selection: "all", method: "surface", colorMethod: "chain", opacity: 1, visible: true },
+  ];
+  const allColored = applyCoulombToLayers(baseLayers, "all", "#0f0", () => `n${++cSeq}`);
+  check(allColored[1].visible === false && allColored[1].colorMethod === "element", "color coulomb keeps hidden surface hidden");
+  check(allColored[2].colorMethod === "coulomb", "color coulomb updates visible surface");
+  const chainColored = applyCoulombToLayers(baseLayers, "chain A", "#0f0", () => `n${++cSeq}`);
+  check(chainColored[1].visible === false && chainColored[2].colorMethod === "chain", "color coulomb, chain A leaves unrelated surfaces untouched");
+  check(chainColored.length === 4 && chainColored[3].selection === "chain A" && chainColored[3].method === "surface" && chainColored[3].colorMethod === "coulomb", "color coulomb, chain A adds scoped surface layer");
+
+  // CoM / Rg / Inertia commands, autocomplete, and summary formatter
+  for (const cmd of ["com", "centerofmass", "rg", "inertia", "measure com", "measure rg", "measure inertia"]) {
+    parses(cmd, (p) => p.type === "measure_inertia" && !p.expr && p.include_solvent === undefined && p.include_hetero === undefined);
+  }
+  parses("com chain A include_solvent=on include_hetero=1", (p) =>
+    p.type === "measure_inertia" && p.expr === "chain A" && p.include_solvent === true && p.include_hetero === true);
+  parses("measure rg 5FJV and chain B, include_hetero=off", (p) =>
+    p.type === "measure_inertia" && p.expr === "5FJV and chain B" && p.include_hetero === false);
+  for (const bad of ["com include_solvent=maybe", "rg bogus=1", "inertia include_hetero=on include_hetero=off"]) {
+    rejects(bad);
+  }
+  check(completeConsoleInput("measure in", 10, ctx).matches.includes("inertia"), "measure inertia completion");
+  check(completeConsoleInput("com include_s", 13, ctx).nextInput === "com include_solvent=", "com option completion");
+  const mpSummary = formatMassPropertiesSummary({
+    atom_count: 100,
+    mass_weighted: true,
+    unknown_mass_count: 0,
+    total_mass: 1200.5,
+    center_of_mass: [1.23, -2.34, 3.45],
+    centroid: [1.23, -2.34, 3.45],
+    rg: 14.56,
+    inertia_tensor: [[1, 0, 0], [0, 2, 0], [0, 0, 3]],
+    principal_moments: [100, 200, 300],
+    principal_axes: [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+    mass_unit: "Da",
+    inertia_unit: "Da·Å²",
+    include_solvent: false,
+    include_hetero: false,
+    excluded_solvent: 12,
+    excluded_hetero: 0,
+  }, "4L0P");
+  check(mpSummary.includes("4L0P:") && mpSummary.includes("CoM (1.23, -2.34, 3.45)") && mpSummary.includes("Rg 14.56 Å") && mpSummary.includes("excluded 12 solvent"), `mass props summary (got ${mpSummary})`);
+}
+
+function testMassRequestTracker(): void {
+  const t = createMassRequestTracker();
+  const first = t.start("s1");
+  check(t.isBusy && t.isCurrent(first), "mass request starts busy");
+  const second = t.start("s1");
+  check(!t.isCurrent(first) && !t.finish(first) && t.isBusy, "superseded request cannot publish or clear busy");
+  check(t.isCurrent(second) && t.finish(second) && !t.isBusy, "latest request publishes and clears busy");
+  check(!t.finish(second), "finishing twice is inert");
+  const third = t.start("s1");
+  check(!t.cancelIfInvalid((id) => id === "other") && t.isCurrent(third), "unrelated object change keeps the request");
+  check(t.cancelIfInvalid((id) => id === "s1") && !t.isBusy && !t.isCurrent(third), "changed structure cancels the request");
+  const fourth = t.start("s2");
+  check(t.cancelAll() && !t.isCurrent(fourth) && !t.cancelAll(), "reset cancels everything once");
+}
+
+function testTargetCamera(): void {
+  const view = (z: number) => [0, 0, 0, z, 0, 0, 0, 1];
+  check(resolveTargetCameraView(view(1), view(2), view(3))?.[3] === 1, "queued restore wins");
+  check(resolveTargetCameraView(null, view(2), view(3))?.[3] === 2, "save mid-animation stores the end point");
+  check(resolveTargetCameraView(null, null, view(3))?.[3] === 3, "camera at rest stores the live view");
+  check(resolveTargetCameraView(null, null, []) === undefined && resolveTargetCameraView(null, undefined, undefined) === undefined, "viewer not ready");
+  const source = view(4);
+  const saved = resolveTargetCameraView(source, null, null)!;
+  saved[3] = 9;
+  check(source[3] === 4, "saved camera is a copy");
+}
+
+function testMovieAndMorph(): void {
+  const near = (a: number, b: number) => Math.abs(a - b) < 1e-9;
+  parses("roll", (p) => p.type === "roll" && p.action === "toggle" && p.axis === "y" && p.degPerSec === 30);
+  parses("roll x, -45", (p) => p.type === "roll" && p.axis === "x" && p.degPerSec === -45);
+  parses("roll stop", (p) => p.type === "roll" && p.action === "stop");
+  parses("movie", (p) => p.type === "movie" && p.action === "play" && p.scenes.length === 0);
+  parses("movie open state, closed, seconds=1.5 loop=on", (p) =>
+    p.type === "movie" && p.action === "play" && p.scenes.join("|") === "open state|closed" && p.seconds === 1.5 && p.loop === true);
+  parses("movie play a, b", (p) => p.type === "movie" && p.scenes.join("|") === "a|b");
+  parses("movie stop", (p) => p.type === "movie" && p.action === "stop");
+  parses("morph", (p) => p.type === "morph" && p.action === "start" && !p.objA);
+  parses("morph 1AKE, 4AKE loop=on seconds=6", (p) =>
+    p.type === "morph" && p.action === "start" && p.objA === "1AKE" && p.objB === "4AKE" && p.loop === true && p.seconds === 6);
+  parses("morph 25%", (p) => p.type === "morph" && p.action === "seek" && p.fraction === 0.25);
+  parses("morph pause", (p) => p.type === "morph" && p.action === "pause");
+  for (const bad of ["roll w", "roll y 0", "roll y 9999", "roll y 1 2", "movie only", "movie a, b seconds=0",
+    "movie a, b seconds=1e999", "movie a, b loop=maybe", "morph a", "morph a, b, c", "morph 150%", "morph a, b loop=on loop=off"]) {
+    rejects(bad);
+  }
+
+  const rock = { kind: "rock", axis: "y" } as const;
+  check(cameraMotionAngle(rock, 0) === 0 && Math.abs(cameraMotionAngle(rock, 7.3)) <= 12, "rock stays within its amplitude");
+  check(near(cameraMotionAngle({ kind: "roll", axis: "x", degPerSec: -30 }, 2), -60), "roll angle");
+  check(nextTourLeg(0, 3, false) === 1 && nextTourLeg(2, 3, false) === null && nextTourLeg(2, 3, true) === 0, "tour order");
+
+  check(morphFraction(0, 4, false).t === 0 && morphFraction(4, 4, false).t === 1 && morphFraction(4, 4, false).done, "morph plays once");
+  check(morphFraction(6, 4, true).t === 0.5 && morphFraction(8, 4, true).t === 0 && !morphFraction(400, 4, true).done, "looping morph goes back and forth");
+  for (const t of [0, 0.1, 0.5, 0.83, 1]) {
+    check(near(morphFraction(morphElapsed(t, 3), 3, false).t, t), `resume from scrubbed ${t}`);
+  }
+
+  const residue = (chain: string, resi: number, resn: string, names: string[], x: number) =>
+    names.map((atom, i) => ({ chain, resi, resn, atom, x: x + i, y: 0, z: 0 }));
+  const first = [...residue("A", 1, "ALA", ["N", "CA", "CB"], 0), ...residue("A", 2, "SER", ["CA", "CB", "OG"], 10),
+    ...residue("A", 9, "HOH", ["O"], 50), ...residue("A", 3, "GLY", ["CA"], 20)];
+  // Other order, other chain name, a mutation, a duplicate atom and a missing residue.
+  const second = [...residue("B", 2, "CYS", ["CB", "CA", "OG"], 10), ...residue("B", 1, "ALA", ["CB", "CA", "N", "CA"], 0),
+    ...residue("B", 9, "HOH", ["O"], 50)];
+  const m = matchMorphAtoms(first, second);
+  const named = m.pairs.map(([i, j]) => `${first[i].resi}${first[i].atom}:${second[j].resi}${second[j].atom}`).join(" ");
+  check(named === "1N:1N 1CA:1CA 1CB:1CB 2CA:2CA 2CB:2CB", `morph atom pairing (got ${named})`);
+  check(m.tracePairs === 2 && near(m.traceRmsd, Math.sqrt(0.5)), "morph trace RMSD");
+  const shifted = matchMorphAtoms(first, first.map((a) => ({ ...a, z: 3 })));
+  check(near(shifted.traceRmsd, 3), "morph trace RMSD is unfitted");
+  check(matchMorphAtoms(first, [...second, ...residue("C", 1, "ALA", ["CA"], 0)]).pairs.length === 0, "ambiguous chains are not guessed");
+  check(matchMorphAtoms([], []).pairs.length === 0, "empty morph");
+}
+
+function testSideChainMorph(): void {
+  type P = [number, number, number];
+  const rad = Math.PI / 180;
+  const sub = (a: P, b: P): P => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const dist = (a: P, b: P) => Math.hypot(...sub(a, b));
+  const unit = (v: P): P => v.map((x) => x / Math.hypot(...v)) as P;
+  const cross = (a: P, b: P): P => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const dot = (a: P, b: P) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  /** Point bonded to c with the given length, angle b-c-x and torsion a-b-c-x. */
+  const place = (a: P, b: P, c: P, length: number, angle: number, torsion: number): P => {
+    const bc = unit(sub(c, b));
+    const n = unit(cross(sub(b, a), bc));
+    const m = cross(n, bc);
+    const [x, y, z] = [-Math.cos(angle * rad), Math.sin(angle * rad) * Math.cos(torsion * rad), Math.sin(angle * rad) * Math.sin(torsion * rad)];
+    return [0, 1, 2].map((k) => c[k] + length * (x * bc[k] + y * m[k] + z * n[k])) as P;
+  };
+  const torsion = (a: P, b: P, c: P, d: P) => {
+    const [u, v, w] = [sub(b, a), sub(c, b), sub(d, c)];
+    return Math.atan2(Math.hypot(...v) * dot(u, cross(v, w)), dot(cross(u, v), cross(v, w))) / rad;
+  };
+  type Residue = { resn: string; xyz: Record<string, P>; altLoc?: string };
+  const backbone = (): Record<string, P> => {
+    const [N, CA, C]: P[] = [[-1.46, 0, 0], [0, 0, 0], [0.55, 1.42, 0]];
+    return { N, CA, C, O: [1.77, 1.6, 0], CB: place(C, N, CA, 1.53, 110, -122) };
+  };
+  const leu = (chi1: number, chi2: number): Residue => {
+    const x = backbone();
+    x.CG = place(x.N, x.CA, x.CB, 1.53, 116, chi1);
+    x.CD1 = place(x.CA, x.CB, x.CG, 1.52, 110, chi2);
+    x.CD2 = place(x.CA, x.CB, x.CG, 1.52, 110, chi2 + 122);
+    return { resn: "LEU", xyz: x };
+  };
+  const phe = (chi1: number, chi2: number): Residue => {
+    const x = backbone();
+    x.CG = place(x.N, x.CA, x.CB, 1.5, 114, chi1);
+    x.CD1 = place(x.CA, x.CB, x.CG, 1.39, 120, chi2);
+    x.CD2 = place(x.CA, x.CB, x.CG, 1.39, 120, chi2 + 180);
+    x.CE1 = place(x.CB, x.CG, x.CD1, 1.39, 120, 180);
+    x.CE2 = place(x.CB, x.CG, x.CD2, 1.39, 120, 180);
+    x.CZ = place(x.CG, x.CD1, x.CE1, 1.39, 120, 0);
+    return { resn: "PHE", xyz: x };
+  };
+  const run = (start: Residue, end: Residue, skip: string[] = [], move: (p: P) => P = (p) => p) => {
+    const names = Object.keys(start.xyz).filter((k) => end.xyz[k] && !skip.includes(k));
+    const from = names.map((k) => start.xyz[k]);
+    const to = names.map((k) => move(end.xyz[k]));
+    const plan = buildMorphPlan(
+      names.map((atom) => ({ chain: "A", resi: 1, resn: start.resn, atom, altLoc: start.altLoc, x: 0, y: 0, z: 0 })),
+      Float64Array.from(from.flat()), Float64Array.from(to.flat()));
+    const at = (t: number) => {
+      const out = names.map(() => ({ x: NaN, y: NaN, z: NaN }));
+      applyMorphFrame(out, plan, t);
+      return Object.fromEntries(names.map((k, i) => [k, [out[i].x, out[i].y, out[i].z] as P]));
+    };
+    const exact = [[0, from], [1, to]].every(([t, want]) =>
+      names.every((k, i) => (at(t as number)[k]).every((v, c) => v === (want as P[])[i][c])));
+    const near1 = at(1 - 1e-9);
+    const near0 = at(1e-9);
+    const continuous = names.every((k, i) => dist(near1[k], to[i]) < 1e-5 && dist(near0[k], from[i]) < 1e-5);
+    const linear = (t: number) => names.every((k, i) =>
+      dist(at(t)[k], from[i].map((v, c) => v + t * (to[i][c] - v)) as P) < 1e-9);
+    return { at, plan, exact, continuous, linear };
+  };
+  const stretch = (xyz: Record<string, P>, ref: Record<string, P>, bonds: string) =>
+    Math.max(...bonds.split(" ").map((b) => b.split("-")).map(([i, j]) => Math.abs(dist(xyz[i], xyz[j]) - dist(ref[i], ref[j]))));
+  const ts = [0.1, 0.25, 0.5, 0.75, 0.9];
+
+  const rotamer = run(leu(-65, 175), leu(60, 60));
+  const leuBonds = "CA-CB CB-CG CG-CD1 CG-CD2 CA-CG CB-CD1 CB-CD2 CD1-CD2";
+  check(rotamer.plan.sideChains.length === 1 && rotamer.exact && rotamer.continuous, "rotamer change: ends exact and continuous");
+  check(ts.every((t) => stretch(rotamer.at(t), leu(-65, 175).xyz, leuBonds) < 1e-6), "rotamer change keeps bond lengths and angles");
+  const mid = rotamer.at(0.5);
+  check(Math.abs(torsion(mid.N, mid.CA, mid.CB, mid.CG) + 2.5) < 1e-6, "chi1 is half way at the midpoint");
+  const wrapped = run(leu(170, 60), leu(-170, 60)).at(0.5);
+  check(Math.abs(Math.abs(torsion(wrapped.N, wrapped.CA, wrapped.CB, wrapped.CG)) - 180) < 1e-6, "torsions take the short way round");
+
+  const ring = run(phe(-60, 90), phe(180, 20));
+  const ringBonds = "CB-CG CG-CD1 CG-CD2 CD1-CE1 CD2-CE2 CE1-CZ CE2-CZ CG-CZ CD1-CE2";
+  check(ring.plan.sideChains.length === 1 && ring.exact && ring.continuous, "aromatic side chain turns");
+  check(ts.every((t) => stretch(ring.at(t), phe(-60, 90).xyz, ringBonds) < 1e-6), "aromatic ring stays rigid");
+
+  // Equivalent atoms named the other way round: the short turn is taken and the end picture is exact.
+  const swapNames = (r: Residue, pairs: string[][]): Residue => {
+    const xyz = { ...r.xyz };
+    for (const [i, j] of pairs) if (xyz[i]) [xyz[i], xyz[j]] = [xyz[j], xyz[i]];
+    return { ...r, xyz };
+  };
+  const ringPairs = [["CD1", "CD2"], ["CE1", "CE2"], ["HD1", "HD2"]];
+  const acid = (resn: "ASP" | "GLU", chi: number): Residue => {
+    const x = backbone();
+    x.CG = place(x.N, x.CA, x.CB, 1.52, 113, -65);
+    const [a, b, c, o] = resn === "ASP" ? ["CA", "CB", "CG", "OD"] : ["CB", "CG", "CD", "OE"];
+    if (resn === "GLU") x.CD = place(x.CA, x.CB, x.CG, 1.52, 113, 175);
+    x[`${o}1`] = place(x[a], x[b], x[c], 1.25, 118, chi);
+    x[`${o}2`] = place(x[a], x[b], x[c], 1.25, 118, chi + 180);
+    return { resn, xyz: x };
+  };
+  const withH = (r: Residue): Residue => ({ ...r, xyz: { ...r.xyz,
+    HD1: place(r.xyz.CB, r.xyz.CG, r.xyz.CD1, 0.95, 120, 0), HD2: place(r.xyz.CB, r.xyz.CG, r.xyz.CD2, 0.95, 120, 0) } });
+  const spin = (r: ReturnType<typeof run>, axis: string[], lead: string) => {
+    const chi = (t: number) => { const p = r.at(t); return torsion(p[axis[0]], p[axis[1]], p[axis[2]], p[lead]); };
+    let total = 0;
+    for (let k = 1; k <= 20; k += 1) { const d = chi(k / 20) - chi((k - 1) / 20); total += Math.abs(d - 360 * Math.round(d / 360)); }
+    return total;
+  };
+  const flips: Array<[string, Residue, Residue, string[][], string[], string]> = [
+    ["PHE", phe(-60, 85), phe(-60, 95), ringPairs, ["CA", "CB", "CG"], "CD1"],
+    ["TYR", { ...phe(-60, 85), resn: "TYR" }, { ...phe(-60, 95), resn: "TYR" }, ringPairs, ["CA", "CB", "CG"], "CD1"],
+    ["PHE with hydrogens", withH(phe(-60, 85)), withH(phe(-60, 95)), ringPairs, ["CA", "CB", "CG"], "CD1"],
+    ["ASP", acid("ASP", -10), acid("ASP", 0), [["OD1", "OD2"]], ["CA", "CB", "CG"], "OD1"],
+    ["GLU", acid("GLU", -10), acid("GLU", 0), [["OE1", "OE2"]], ["CB", "CG", "CD"], "OE1"],
+  ];
+  for (const [label, start, end, pairs, axis, lead] of flips) {
+    const plain = run(start, end);
+    const flipped = run(start, swapNames(end, pairs));
+    check(Math.abs(spin(plain, axis, lead) - 10) < 1e-6 && Math.abs(spin(flipped, axis, lead) - 10) < 1e-6,
+      `${label}: swapped names turn 10 degrees, not 170 (got ${spin(flipped, axis, lead).toFixed(1)})`);
+    const last = flipped.at(1);
+    check(Object.keys(end.xyz).every((k) => dist(last[k], end.xyz[k]) === 0), `${label}: the end shows the second structure exactly`);
+    check(Object.keys(start.xyz).every((k) => dist(flipped.at(0)[k], start.xyz[k]) === 0), `${label}: the start is exact`);
+    check(Object.keys(end.xyz).every((k) => dist(flipped.at(1 - 1e-9)[k], last[k]) < 1e-5), `${label}: no jump at the end`);
+    check(flipped.plan.sideChains.length === 1, `${label}: still turns about its bonds`);
+  }
+  const beyond = run(phe(-60, 0), phe(-60, 100));
+  check(Math.abs(spin(beyond, ["CA", "CB", "CG"], "CD1") - 80) < 1e-6, "a turn of 100 degrees becomes 80 the other way");
+  const leuTurn = run(leu(-65, 0), leu(-65, 170));
+  check(leuTurn.exact && Math.abs(spin(leuTurn, ["CA", "CB", "CG"], "CD1") - 170) < 1e-6, "LEU methyls are not interchangeable");
+  const proton = (r: Residue): Residue => ({ ...r, xyz: { ...r.xyz, HD2: place(r.xyz.CB, r.xyz.CG, r.xyz.OD2, 0.97, 110, 0) } });
+  const acidH = run(proton(acid("ASP", 0)), proton(acid("ASP", 170)));
+  check(acidH.exact && Math.abs(spin(acidH, ["CA", "CB", "CG"], "OD1") - 170) < 1e-6, "a protonated acid keeps its oxygens apart");
+  const halfRing = run(phe(-60, 0), phe(-60, 170), ["CE2"]);
+  check(halfRing.exact, "an incomplete ring is not re-paired");
+  const alt = run({ ...phe(-60, 85), altLoc: "A" }, swapNames(phe(-60, 95), ringPairs));
+  check(alt.plan.sideChains.length === 0 && stretch(alt.at(0.5), phe(-60, 85).xyz, ringBonds) < 0.02, "a linear ring no longer collapses through a flip");
+  const caller = Float64Array.from(Object.values(swapNames(phe(-60, 95), ringPairs).xyz).flat());
+  const copy = caller.slice();
+  buildMorphPlan(Object.keys(phe(0, 0).xyz).map((atom) => ({ chain: "A", resi: 1, resn: "PHE", atom, x: 0, y: 0, z: 0 })),
+    Float64Array.from(Object.values(phe(-60, 85).xyz).flat()), caller);
+  check(caller.every((v, i) => v === copy[i]), "the caller's coordinates are not modified");
+
+  // Everything that cannot be rebuilt reliably moves exactly as before.
+  const turned = run(leu(-65, 175), leu(60, 60), [], ([x, y, z]) => [-y + 20, x, z + 3]);
+  check(turned.plan.sideChains.length === 1 && turned.exact && turned.continuous, "side chain follows a turning backbone");
+  const falls = (label: string, r: ReturnType<typeof run>) =>
+    check(r.plan.sideChains.length === 0 && r.exact && ts.every(r.linear), `${label} stays linear`);
+  // A single residue has no trace body, so its fallback is plain linear motion in space.
+  falls("missing CB", run(leu(-65, 175), leu(60, 60), ["CB"]));
+  falls("missing CG", run(leu(-65, 175), leu(60, 60), ["CG"]));
+  falls("missing backbone N", run(leu(-65, 175), leu(60, 60), ["N"]));
+  falls("alternate location", run({ ...leu(-65, 175), altLoc: "A" }, leu(60, 60)));
+  check(run({ ...leu(-65, 175), altLoc: " " }, leu(60, 60)).plan.sideChains.length === 1, "a blank altLoc is not an alternate location");
+  const pro = (pucker: number): Residue => {
+    const x = backbone();
+    x.CD = [-1.9, -1.2, -0.75];
+    x.CG = [-0.85, -2 + pucker, -1.5];
+    x.CB = [0.3, -1.1, -1.05];
+    return { resn: "PRO", xyz: x };
+  };
+  falls("proline ring", run(pro(0), pro(0.4)));
+  const broken = phe(180, 20);
+  broken.xyz.CZ = [9, 9, 9];
+  falls("ring bonded in one structure only", run(phe(-60, 90), broken));
+  // Disulfide: both partners stay linear so the bond between them cannot open.
+  const cys = (dx: number, chi: number) => {
+    const x = backbone();
+    x.SG = place(x.N, x.CA, x.CB, 1.81, 114, chi);
+    return Object.entries(x).map(([atom, p]) => ({ atom, p: [p[0] + dx, p[1], p[2]] as P }));
+  };
+  const sg = cys(0, -60).find((a) => a.atom === "SG")!.p;
+  const pair = (chi: number, partner: P) => [
+    ...cys(0, chi).map((a) => ({ ...a, resi: 1 })),
+    ...cys(30, -60).map((a) => ({ ...a, resi: 2, p: a.atom === "SG" ? partner : a.p })),
+  ];
+  const linkedPair = pair(-60, [sg[0], sg[1], sg[2] - 2.03]);
+  const coords = (v: Array<{ p: P }>) => Float64Array.from(v.flatMap((a) => a.p));
+  const cystine = buildMorphPlan(
+    linkedPair.map((a) => ({ chain: "A", resi: a.resi, resn: "CYS", atom: a.atom, x: 0, y: 0, z: 0 })),
+    coords(linkedPair), coords(linkedPair));
+  check(cystine.sideChains.length === 0, "disulfide-linked side chains stay linear");
+}
+
+function testRigidMorph(): void {
+  type P = [number, number, number];
+  type A = { chain: string; resi: number; resn: string; atom: string };
+  const turn = (p: P, axis: P, deg: number, about: P = [0, 0, 0], shift: P = [0, 0, 0]): P => {
+    const q = axisAngleToQuat(axis, (deg * Math.PI) / 180);
+    const r = rotatePointByQuat({ x: p[0] - about[0], y: p[1] - about[1], z: p[2] - about[2] }, q);
+    return [r[0] + about[0] + shift[0], r[1] + about[1] + shift[1], r[2] + about[2] + shift[2]];
+  };
+  const dist = (a: P, b: P) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+  const flat = (v: P[]) => Float64Array.from(v.flat());
+  const frame = (atoms: A[], from: P[], to: P[], t: number) => {
+    const out = from.map(() => ({ x: 0, y: 0, z: 0 }));
+    const plan = buildMorphPlan(atoms.map((a) => ({ ...a, x: 0, y: 0, z: 0 })), flat(from), flat(to));
+    applyMorphFrame(out, plan, t);
+    return { plan, at: out.map((o): P => [o.x, o.y, o.z]) };
+  };
+  /** Largest change of any distance between atoms of the same group. */
+  const strain = (from: P[], now: P[], same: (i: number, j: number) => boolean) => {
+    let worst = 0;
+    for (let i = 0; i < from.length; i += 1) {
+      for (let j = 0; j < i; j += 1) if (same(i, j)) worst = Math.max(worst, Math.abs(dist(from[i], from[j]) - dist(now[i], now[j])));
+    }
+    return worst;
+  };
+  const helix = (chain: string, n: number, origin: P = [0, 0, 0]) => ({
+    atoms: Array.from({ length: n }, (_, i): A => ({ chain, resi: i + 1, resn: "ALA", atom: "CA" })),
+    xyz: Array.from({ length: n }, (_, i): P => [
+      origin[0] + 2.3 * Math.cos(i * 1.745) + 4 * Math.sin(i / 7), origin[1] + 2.3 * Math.sin(i * 1.745), origin[2] + 1.5 * i]),
+  });
+
+  // A whole-body turn: linear interpolation would collapse it onto the axis at the midpoint.
+  const one = helix("A", 60);
+  for (const deg of [30, 120, 179]) {
+    const to = one.xyz.map((p) => turn(p, [1, 2, 3], deg, [5, 5, 5], [30, -10, 4]));
+    for (const t of [0.25, 0.5, 0.9]) {
+      const { at, plan } = frame(one.atoms, one.xyz, to, t);
+      check(plan.bodies.length === 1 && strain(one.xyz, at, () => true) < 1e-9, `rigid turn of ${deg} keeps every distance at ${t}`);
+    }
+  }
+  const half = frame(one.atoms, one.xyz, one.xyz.map((p) => turn(p, [0, 0, 1], 80)), 0.5).at;
+  check(Math.abs(strain(half, one.xyz.map((p) => turn(p, [0, 0, 1], 40)), () => true)) < 1e-9, "half way is half the angle");
+
+  // Hinge: 60 residues stay, 40 turn by 70 degrees about the residue between them.
+  const two = helix("A", 100);
+  const hinge = two.xyz[60];
+  const bent = two.xyz.map((p, i) => (i < 60 ? p : turn(p, [1, 0, 0], 70, hinge)));
+  const mid = frame(two.atoms, two.xyz, bent, 0.5);
+  check(mid.plan.bodies.length === 2, `two domains (got ${mid.plan.bodies.length})`);
+  const drift = Math.max(...two.xyz.slice(0, 55).map((p, i) => dist(p, mid.at[i])));
+  check(drift < 0.01, `the static domain does not move (got ${drift})`);
+  check(strain(two.xyz, mid.at, (i, j) => Math.min(i, j) >= 65) < 0.01, "the moving domain stays rigid");
+  check(strain(two.xyz, mid.at, (i, j) => Math.abs(i - j) === 1) < 0.3, "the chain stays connected at the hinge");
+
+  // Separate chains: each is rigid, a static one stays put and a ligand follows its chain.
+  const b = helix("B", 40, [25, 0, 0]);
+  const ligand: P[] = [[27, 4, 20], [28.4, 4, 20], [29.1, 5.2, 20], [28.4, 6.4, 20.5]];
+  const atoms = [...one.atoms, ...b.atoms, ...ligand.map((_, i): A => ({ chain: "L", resi: 900, resn: "LIG", atom: `C${i}` }))];
+  const start = [...one.xyz, ...b.xyz, ...ligand];
+  const end = start.map((p, i) => (i < 60 ? p : turn(p, [0, 1, 0], 100, [25, 0, 30], [10, 0, 0])));
+  const complex = frame(atoms, start, end, 0.5);
+  check(Math.max(...one.xyz.map((p, i) => dist(p, complex.at[i]))) < 1e-9, "static chain stays put");
+  check(strain(start, complex.at, (i, j) => Math.min(i, j) >= 60) < 1e-9, "moving chain keeps its ligand rigidly attached");
+
+  // Exact ends, including unrelated per-atom noise, and no NaN in between.
+  const noisy = bent.map((p, i): P => [p[0] + Math.sin(i * 7), p[1] + Math.cos(i * 3), p[2]]);
+  check(strain(noisy, frame(two.atoms, two.xyz, noisy, 1).at, () => true) === 0 && dist(noisy[7], frame(two.atoms, two.xyz, noisy, 1).at[7]) === 0, "end is exact");
+  check(dist(two.xyz[7], frame(two.atoms, two.xyz, noisy, 0).at[7]) === 0, "start is exact");
+  const almost = frame(two.atoms, two.xyz, noisy, 1 - 1e-9).at;
+  check(Math.max(...noisy.map((p, i) => dist(p, almost[i]))) < 1e-5, "frames approach the end continuously");
+
+  // Undetermined rotations fall back to linear motion.
+  const line = [0, 1, 2, 3, 4].map((i): P => [i, 0, 0]);
+  const lineEnd = line.map((p): P => [0, p[0], 6]);
+  const ids = [0, 1, 2, 3, 4];
+  check(fitRigid(flat(line), flat(lineEnd), ids) === null, "collinear atoms give no rotation");
+  check(fitRigid(flat(line), flat(lineEnd), [0, 1]) === null && fitRigid(flat(line.map((): P => [1, 1, 1])), flat(line), ids) === null, "too few or coincident atoms give no rotation");
+  const fallback = frame(helix("A", 5).atoms, line, lineEnd, 0.5);
+  check(fallback.plan.bodies.length === 0 && fallback.at.every((p, i) => dist(p, [i / 2, i / 2, 3]) < 1e-12), "degenerate sets move linearly");
+  const mirrored = fitRigid(flat(one.xyz), flat(one.xyz.map((p): P => [-p[0], p[1], p[2]])), one.xyz.map((_, i) => i));
+  check(!mirrored || Math.abs(Math.hypot(...mirrored.q) - 1) < 1e-9, "mirror images still give a proper rotation");
+  check(frame([], [], [], 0.5).at.length === 0, "empty plan");
 }
 
 function testInteractionResults(): void {
@@ -1931,12 +2553,79 @@ function testInteractionResults(): void {
     copy.objectIds?.join(",") === "s1,s2", "history deep copies all points, atom references and ownership");
 }
 
+
+function testThemeAndConsoleOpacity(): void {
+  // Detached console: fixed 95 % opacity; console font zoom clamped to 10-22px (default 11px).
+  check(CONSOLE_OPACITY === 0.95, "detached console opacity fixed at 0.95");
+  check(clampConsoleFontSize(null) === 11 && clampConsoleFontSize("") === 11 && clampConsoleFontSize("abc") === 11, "console font size default 11px");
+  check(clampConsoleFontSize(4) === 10 && clampConsoleFontSize(99) === 22 && clampConsoleFontSize("-3") === 10, "console font size clamps to 10-22px");
+  check(clampConsoleFontSize("14") === 14 && clampConsoleFontSize(13.6) === 14 && clampConsoleFontSize(NaN) === 11, "console font size parses and rounds");
+  check(clampConsoleFontSize(CONSOLE_FONT_MAX + 1) === CONSOLE_FONT_MAX && clampConsoleFontSize(CONSOLE_FONT_MIN - 1) === CONSOLE_FONT_MIN, "console zoom steps stop at bounds");
+  check(consoleLineHeight(11) === 16 && consoleLineHeight(22) === 32, "console line height scales from 11/16");
+  // Themes: four options, dark default, legacy "light" -> "slate".
+  check(THEME_OPTIONS.map((o) => o.id).join(",") === "dark,slate,sage,clay", "four themes in picker order");
+  check(THEME_OPTIONS.map((o) => o.label).join("|") === "Dark Espresso|Studio Slate|Soft Sage|Warm Clay", "theme labels");
+  check(parseTheme("light") === "slate", "legacy light theme maps to slate");
+  check(parseTheme("sage") === "sage" && parseTheme("clay") === "clay" && parseTheme("dark") === "dark", "theme ids round-trip");
+  check(parseTheme(null) === "dark" && parseTheme("x") === "dark" && parseTheme("") === "dark", "theme parse defaults to dark");
+  check(!isLightTheme("dark") && isLightTheme("slate") && isLightTheme("sage") && isLightTheme("clay"), "isLightTheme");
+  check(THEME_OPTIONS.every((o) => o.isLight === isLightTheme(o.id)), "THEME_OPTIONS isLight matches isLightTheme");
+  // Viewer background: only the untouched default black is swapped, per theme.
+  const backdrops: Record<string, string> = { dark: "#000000", slate: "#c5cad1", sage: "#c4cac2", clay: "#c2bab0" };
+  for (const o of THEME_OPTIONS) {
+    check(themedViewerBackground("#000000", o.id, false) === backdrops[o.id], `${o.id} default backdrop`);
+    check(themedViewerBackground("#000000", o.id, true) === "#000000", `${o.id} keeps explicit black background`);
+    check(themedViewerBackground("#1e3a5f", o.id, false) === "#1e3a5f", `${o.id} never swaps a custom background`);
+  }
+  check(["#c5cad1", "#c4cac2", "#c2bab0"].every((h) => isLightViewerBackground(h)), "daylight backdrops count as light for overlays");
+  check(!isLightViewerBackground("#000000") && !isLightViewerBackground("#14110e") && isLightViewerBackground("#fff"), "viewer light-background test");
+  check(isLightBackground("#f0eee9") && !isLightBackground("#000000"), "background luminance test");
+  // Plotly chrome: every hex belongs to exactly one role; any theme -> any theme by role.
+  const roleOf = new Map<string, string>();
+  let roleConflict = false;
+  for (const table of Object.values(PLOT_CHROME)) {
+    for (const [role, hex] of Object.entries(table)) {
+      const prev = roleOf.get(hex.toLowerCase());
+      if (prev && prev !== role) roleConflict = true;
+      roleOf.set(hex.toLowerCase(), role);
+    }
+  }
+  check(!roleConflict, "plot chrome hex values map to a single role");
+  check(THEME_OPTIONS.every((o) => PLOT_CHROME[o.id].paper === (o.id === "dark" ? "#120e0c" : o.swatch)), "plot paper matches each theme panel");
+  check(Object.values(PLOT_CHROME).every((t) => Object.values(t).every((c) => c !== "#ffffff")), "plot chrome has no pure white");
+  const layout = {
+    paper_bgcolor: "#120e0c",
+    plot_bgcolor: "#0C0908",
+    font: { color: "#ece3dc" },
+    title: { font: { color: "#f2eae4" } },
+    xaxis: { gridcolor: "#29201b", linecolor: "#362b24", zerolinecolor: "#4a3b31" },
+  };
+  const data = [{ x: [1, 2], y: [3, 4], marker: { color: "#d9a06c" }, colorscale: [[0, "#120e0c"], [1, "#fff"]] }];
+  const slateLayout = themePlotValue(layout, "slate");
+  check(slateLayout.paper_bgcolor === "#cfd4da" && slateLayout.plot_bgcolor === "#e2e6eb" && slateLayout.font.color === "#2c333d" && slateLayout.title.font.color === "#111418" && slateLayout.xaxis.linecolor === "#818b98", "slate plot chrome applied");
+  const sageLayout = themePlotValue(slateLayout, "sage");
+  check(sageLayout.paper_bgcolor === "#d0d5ce" && sageLayout.xaxis.gridcolor === "#c3c9c1" && sageLayout.xaxis.zerolinecolor === "#6c766a", "slate -> sage by role");
+  const clayLayout = themePlotValue(sageLayout, "clay");
+  check(clayLayout.paper_bgcolor === "#cdc5bc" && clayLayout.plot_bgcolor === "#dfd9d1" && clayLayout.font.color === "#302721", "sage -> clay by role");
+  const back = themePlotValue(clayLayout, "dark");
+  check(JSON.stringify(back) === JSON.stringify({ ...layout, plot_bgcolor: "#0c0908" }), "clay -> dark restores the authored chrome");
+  const clayData = themePlotValue(data, "clay");
+  check(clayData[0].marker.color === "#d9a06c", "data palette colour untouched");
+  check(clayData[0].colorscale === data[0].colorscale && clayData[0].x === data[0].x, "colorscale and data arrays passed through");
+  check(layout.paper_bgcolor === "#120e0c", "themePlotValue does not mutate its input");
+}
+
 export function runV031SelfTest(): string {
   failures.length = 0;
   checks = 0;
   const sections: Array<[string, () => void]> = [
     ["commands", testCommandParsing],
     ["interaction-commands", testInteractionCommands],
+    ["mass-request-tracker", testMassRequestTracker],
+    ["target-camera", testTargetCamera],
+    ["movie-morph", testMovieAndMorph],
+    ["rigid-morph", testRigidMorph],
+    ["side-chain-morph", testSideChainMorph],
     ["interaction-results", testInteractionResults],
     ["invalid", testInvalidCommands],
     ["color-scoping", testColorScoping],
@@ -1955,6 +2644,32 @@ export function runV031SelfTest(): string {
     ["vmd-axes-flick-gpu", testVmdAxesFlickAndGpuCommand],
     ["pick-highlight-helpers", testPickHighlightHelpers],
     ["pick-selection", testPickSelection],
+    ["theme-console-opacity", testThemeAndConsoleOpacity],
+    ["secondary-structure-csv", () => {
+      const residues = [{
+        chain: "Long", seq: 13, icode: "A", resn: "PRO", ss: "P",
+        bfactor: 95, raw_bfactor: 12, sasa: 0, rsa: 0,
+      }];
+      const native = {
+        name: "mkdssp", status: "assigned", version: "4.6.1", model_id: "7",
+        parameters: { min_pp_stretch: 3 },
+      } as const;
+      const [header, row] = residueProfileCsv({ residues, ss_method: native }, true);
+      check(header.includes("ss_method,ss_status,dssp_version,ss_model_id"), "profile CSV method fields");
+      check(row.startsWith("Long,13,A,PRO,P,95,0,0,mkdssp,assigned,4.6.1,7,"), "native identity and metrics");
+      check(row.includes('"{""min_pp_stretch"":3}"'), "CSV parameters preserve JSON");
+      check(row.endsWith(secondaryStructureMethodLabel(native)!), "CSV matches panel method");
+      const fallback = { ...native, name: "eumbra_5state", status: "fallback", reason: 'failed, "test"' } as const;
+      const estimate = residueProfileCsv({ residues, ss_method: fallback }, false)[1];
+      check(estimate.includes('P,12,0,0,eumbra_5state,fallback,,7,"failed, ""test"""'), "fallback has no assigned DSSP version");
+      check(estimate.endsWith(`,4.6.1,${secondaryStructureMethodLabel(fallback)}`), "attempted version and fallback label");
+      check(residueProfileCsv({ residues }, false)[1].includes(",unknown,unknown,"), "older profiles have no assumed provenance");
+    }],
+    ["secondary-structure-label", () => {
+      const label = (reason: string) => secondaryStructureMethodLabel({ name: "eumbra_5state", status: "fallback", reason });
+      check(label("mkdssp_not_found")?.endsWith("mkdssp unavailable") === true, "missing mkdssp is labelled unavailable");
+      check(label("mkdssp calculation failed (exit 1)")?.endsWith("mkdssp failed") === true, "failed mkdssp is labelled failed");
+    }],
   ];
   for (const [name, fn] of sections) {
     try {

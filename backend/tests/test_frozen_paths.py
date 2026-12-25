@@ -328,3 +328,96 @@ def test_deb_staging_layout(tmp_path):
         assert mode("usr/share/icons/hicolor/256x256/apps/eumbra.png") == 0o644
         assert mode("opt/eumbra/_internal/frontend/index.html") == 0o644
         assert mode("DEBIAN/control") == 0o644
+
+
+# --- Child processes and the bundled USalign ---------------------------------------------------
+
+
+@pytest.fixture
+def frozen_linux(frozen, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("LD_LIBRARY_PATH", str(frozen / "_internal"))
+    monkeypatch.delenv("LD_LIBRARY_PATH_ORIG", raising=False)
+    return frozen
+
+
+def _captured_env(monkeypatch, call):
+    """Run ``call`` with subprocess.run replaced and return the env each child would get."""
+    import subprocess
+
+    seen = []
+
+    def fake_run(args, **kwargs):
+        seen.append(kwargs.get("env"))
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    call()
+    assert len(seen) == 1
+    return seen[0]
+
+
+@pytest.mark.parametrize("original", [None, "/opt/site/lib"])
+def test_frozen_linux_tools_get_the_users_library_path(frozen_linux, monkeypatch, original):
+    from backend.engines.dssp import DSSP_ENGINE, DsspRuntime, _run
+
+    if original:
+        monkeypatch.setenv("LD_LIBRARY_PATH_ORIG", original)
+    tool = Path("/usr/bin/mkdssp")
+    runtime = DsspRuntime(tool, Path("/data/libcifpp"), ())
+    for call in (lambda: DSSP_ENGINE.probe_version(tool), lambda: _run(runtime, ["--version"], 5)):
+        env = _captured_env(monkeypatch, call)
+        assert env.get("LD_LIBRARY_PATH") == original
+        assert "LD_LIBRARY_PATH_ORIG" not in env
+        assert env["PATH"] == os.environ["PATH"]
+    assert env["LIBCIFPP_DATA_DIR"] == str(Path("/data/libcifpp"))
+    # The app itself still needs the bundled libraries.
+    assert os.environ["LD_LIBRARY_PATH"] == str(frozen_linux / "_internal")
+
+
+def test_frozen_linux_bundled_usalign_keeps_the_bundled_libraries(frozen_linux, monkeypatch):
+    from backend.engines.usalign import USALIGN_ENGINE
+
+    bundled = frozen_linux / "_internal" / "bin" / "USalign"
+    env = _captured_env(monkeypatch, lambda: USALIGN_ENGINE._run_usalign([str(bundled)]))
+    assert env is None  # inherited unchanged
+    env = _captured_env(monkeypatch, lambda: USALIGN_ENGINE._run_usalign(["/usr/bin/USalign"]))
+    assert "LD_LIBRARY_PATH" not in env
+
+
+def test_source_run_leaves_the_library_path_alone(monkeypatch):
+    from backend.engines.base import subprocess_hidden_kwargs
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/opt/site/lib")
+    assert subprocess_hidden_kwargs() == {}
+    assert subprocess_hidden_kwargs({"A": "1"}) == {"env": {"A": "1"}}
+
+
+@pytest.mark.parametrize("platform, name", [("win32", "USalign.exe"), ("linux", "USalign"), ("darwin", "USalign")])
+def test_frozen_bundle_reports_missing_usalign(frozen, monkeypatch, platform, name):
+    from backend.platform_support import missing_bundle_assets
+
+    monkeypatch.setattr(sys, "platform", platform)
+    bin_dir = frozen / "_internal" / "bin"
+    bin_dir.mkdir()
+    (bin_dir / ("USalign" if platform == "win32" else "USalign.exe")).write_bytes(b"x")  # wrong platform
+    assert f"bin/{name}" in missing_bundle_assets()
+    (bin_dir / name).write_bytes(b"x")
+    assert f"bin/{name}" not in missing_bundle_assets()
+
+
+def test_build_stops_before_packaging_without_usalign(monkeypatch, tmp_path):
+    import importlib.util
+    import subprocess
+
+    spec = importlib.util.spec_from_file_location("eumbra_build_usalign", ROOT / "packaging" / "build.py")
+    build = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build)
+    monkeypatch.setattr(build, "ROOT", tmp_path)
+    monkeypatch.setattr(build, "ensure_icons", lambda *_: None)
+    monkeypatch.setattr(build, "generate_command_reference_pdf", lambda *_: pytest.fail("build continued"))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("build continued"))
+    with pytest.raises(RuntimeError, match="USalign"):
+        build.main([])
+    assert build.main(["--icons-only"]) == 0

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 from typing import Any
 
 import numpy as np
@@ -31,14 +32,18 @@ def _validate_matrix_rows(raw_rows: Any, *, max_dim: int) -> np.ndarray:
             raise PAEError(
                 f"PAE matrix must be square (expected row {idx} length {n}, got {row_len})."
             )
+        if any(type(value) not in (float, int) for value in row):
+            raise PAEError("PAE values must be numbers.")
     try:
         arr = np.asarray(raw_rows, dtype=np.float64)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise PAEError(f"PAE matrix contains non-numeric values: {exc}") from exc
     if arr.ndim != 2 or arr.shape != (n, n):
         raise PAEError(f"PAE matrix must be 2D square, got shape {arr.shape}.")
     if not np.all(np.isfinite(arr)):
         raise PAEError("PAE matrix contains NaN or infinite values.")
+    if np.any(arr < 0):
+        raise PAEError("PAE values cannot be negative.")
     return arr
 
 
@@ -52,11 +57,16 @@ def _extract_from_sparse_triplets(obj: dict[str, Any], *, max_dim: int) -> np.nd
     if m == 0 or len(r1) != m or len(r2) != m:
         raise PAEError("Sparse PAE arrays residue1, residue2, distance must have equal non-zero lengths.")
 
+    if any(type(v) not in (int, float) or not 0 <= v <= max_dim or int(v) != v
+           for indices in (r1, r2) for v in indices):
+        raise PAEError("Sparse PAE indices must be non-negative integers within the dimension limit.")
+    if any(type(v) not in (int, float) or v < 0 for v in dist):
+        raise PAEError("Sparse PAE distances must be non-negative numbers.")
     try:
         i_arr = np.asarray(r1, dtype=np.int64)
         j_arr = np.asarray(r2, dtype=np.int64)
         v_arr = np.asarray(dist, dtype=np.float64)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise PAEError(f"Sparse PAE arrays contain invalid values: {exc}") from exc
 
     if not np.all(np.isfinite(v_arr)):
@@ -73,8 +83,11 @@ def _extract_from_sparse_triplets(obj: dict[str, Any], *, max_dim: int) -> np.nd
         raise PAEError(
             f"Incomplete sparse PAE matrix: expected {n * n} entries for length {n}, got {len(v_arr)}."
         )
-    mat = np.zeros((n, n), dtype=np.float64)
+    mat = np.full((n, n), np.nan, dtype=np.float64)
     mat[i_arr - offset, j_arr - offset] = v_arr
+    # Exactly n^2 assignments and finite inputs: a hole proves a repeated pair.
+    if np.isnan(mat).any():
+        raise PAEError("Duplicate sparse PAE index pair leaves an entry missing.")
     return mat
 
 
@@ -82,8 +95,7 @@ def _downsample_matrix(arr: np.ndarray, max_display_dim: int) -> tuple[list[list
     """Block-average / stride an (N, N) PAE matrix to <= max_display_dim for snappy interactive rendering."""
     n = arr.shape[0]
     if n <= max_display_dim:
-        rounded = np.round(arr, 2)
-        return rounded.tolist(), list(range(1, n + 1)), 1
+        return arr.tolist(), list(range(1, n + 1)), 1
 
     step = max(2, math.ceil(n / max_display_dim))
     trimmed = n // step * step
@@ -149,13 +161,13 @@ def parse_pae_json(
 
     try:
         parsed = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise PAEError(f"Invalid PAE JSON: {exc.msg} (line {exc.lineno}, col {exc.colno}).") from exc
+    except (ValueError, RecursionError) as exc:
+        raise PAEError(f"Invalid PAE JSON: {exc}") from exc
 
     obj: Any = parsed
     if isinstance(parsed, list):
-        if not parsed:
-            raise PAEError("PAE JSON array is empty.")
+        if len(parsed) != 1:
+            raise PAEError("PAE JSON array must contain exactly one object.")
         obj = parsed[0]
 
     if not isinstance(obj, dict):
@@ -181,8 +193,16 @@ def parse_pae_json(
 
     length = int(mat.shape[0])
     max_pae_field = obj.get("max_predicted_aligned_error")
-    reported_max = float(max_pae_field) if isinstance(max_pae_field, (int, float)) and math.isfinite(max_pae_field) else None
+    reported_max = None
+    if "max_predicted_aligned_error" in obj:
+        if type(max_pae_field) not in (int, float) or not 0 <= max_pae_field <= sys.float_info.max:
+            raise PAEError("Reported maximum PAE must be a finite non-negative number.")
+        reported_max = float(max_pae_field)
 
+    with np.errstate(over="ignore"):
+        mean = float(np.mean(mat))
+    if not math.isfinite(mean):
+        raise PAEError("PAE values exceed the supported numeric range.")
     disp_matrix, axis_indices, step = _downsample_matrix(mat, max_display_dim)
     mismatch_warning: str | None = None
     if expected_residues is not None and expected_residues > 0 and expected_residues != length:
@@ -198,9 +218,9 @@ def parse_pae_json(
         "downsample_step": step,
         "axis_indices": axis_indices,
         "matrix": disp_matrix,
-        "mean_pae": round(float(np.mean(mat)), 2),
-        "max_pae": round(float(np.max(mat)), 2),
-        "reported_max_pae": round(reported_max, 2) if reported_max is not None else None,
+        "mean_pae": mean,
+        "max_pae": float(np.max(mat)),
+        "reported_max_pae": reported_max,
         "chain_boundaries": chain_boundaries,
         "length_mismatch_warning": mismatch_warning,
     }

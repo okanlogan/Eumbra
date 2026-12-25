@@ -15,7 +15,7 @@ import threading
 import time
 from pathlib import Path
 
-from .config import get_frontend_dist_dir, get_resource_root
+from .config import get_frontend_dist_dir, get_resource_root, is_frozen
 
 APP_USER_MODEL_ID = "org.eumbra.desktop"
 
@@ -75,6 +75,11 @@ def runtime_window_icon(platform: str | None = None, root: Path | None = None) -
     return candidate if candidate.is_file() else None
 
 
+def usalign_binary_name(platform: str | None = None) -> str:
+    """Return the file name of the USalign binary that ships in ``bin/``."""
+    return "USalign.exe" if _platform(platform) == "win32" else "USalign"
+
+
 def missing_bundle_assets(platform: str | None = None, root: Path | None = None) -> list[str]:
     """Return human-readable names of required runtime assets that are missing."""
     res_root = root if root is not None else get_resource_root()
@@ -93,6 +98,24 @@ def missing_bundle_assets(platform: str | None = None, root: Path | None = None)
         blosum62 = res_root / "Bio" / "Align" / "substitution_matrices" / "data" / "BLOSUM62"
         if not blosum62.is_file():
             missing.append("Bio/Align/substitution_matrices/data/BLOSUM62")
+    if (res_root / "backend").is_dir():
+        top8000 = res_root / "backend" / "data" / "top8000"
+        for rama_file in (
+            "rama8000-general-noGPIVpreP.data",
+            "rama8000-gly-sym.data",
+            "rama8000-transpro.data",
+            "rama8000-cispro.data",
+            "rama8000-prepro-noGP.data",
+            "rama8000-ileval-nopreP.data",
+            "PROVENANCE.json",
+            "LICENSE.md",
+        ):
+            if not (top8000 / rama_file).is_file():
+                missing.append(f"backend/data/top8000/{rama_file}")
+    # Source checkouts may use USalign from PATH; a packaged app must bring its own.
+    usalign = usalign_binary_name(platform)
+    if root is None and is_frozen() and not (res_root / "bin" / usalign).is_file():
+        missing.append(f"bin/{usalign}")
     return missing
 
 
@@ -194,3 +217,42 @@ def apply_windows_icon_async(
     )
     t.start()
     return t
+
+
+_HWND_TOPMOST = -1
+_HWND_NOTOPMOST = -2
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOACTIVATE = 0x0010
+_SWP_ASYNCWINDOWPOS = 0x4000
+
+
+def set_window_topmost(hwnd: int, enabled: bool, platform: str | None = None) -> bool:
+    """Pin / unpin a top-level window in the Win32 z-order (``HWND_TOPMOST`` / ``HWND_NOTOPMOST``).
+
+    Belt-and-braces companion to WinForms ``Form.TopMost``: it re-asserts the topmost band without
+    moving, resizing or activating the window. ``SWP_ASYNCWINDOWPOS`` makes the call post (never
+    block) when it is issued from a thread other than the window's owner. Returns False off Windows
+    or on any failure; never raises.
+    """
+    if _platform(platform) != "win32" or not hwnd:
+        return False
+    try:
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
+        insert_after = wintypes.HWND(_HWND_TOPMOST if enabled else _HWND_NOTOPMOST)
+        flags = _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE | _SWP_ASYNCWINDOWPOS
+        return bool(user32.SetWindowPos(wintypes.HWND(int(hwnd)), insert_after, 0, 0, 0, 0, flags))
+    except Exception:
+        return False

@@ -1,165 +1,68 @@
-import { Crosshair, MousePointer2, Rotate3d, RotateCw, Ruler, Waypoints } from "lucide-react";
+import { memo } from "react";
 import type { MeasureKind } from "../../lib/measurements";
-import type { EditorCounts, MouseMode } from "../../types/api";
+import { secondaryStructureMethodLabel } from "../../lib/secondaryStructure";
+import type { EditorCounts, MouseMode, SecondaryStructureMethod } from "../../types/api";
 
 interface StatusBarProps {
   mouseMode: MouseMode;
-  onMouseModeChange: (mode: MouseMode) => void;
-  showSeq: boolean;
-  onToggleSeq: () => void;
-  showConsole: boolean;
-  onToggleConsole: () => void;
-  /** VMD-style flick-to-spin inertia (synced with `spin_inertia` console command). */
-  spinInertia?: boolean;
-  onToggleSpinInertia?: () => void;
+  measureKind: MeasureKind;
+  objectName?: string;
   counts: EditorCounts | null;
   selectedCount: number;
   measureCount: number;
-  measureKind: MeasureKind;
-  onMeasureKindChange: (kind: MeasureKind) => void;
-  onOpenInteractions: () => void;
-  onClearMeasurements: () => void;
+  spinInertia?: boolean;
+  ssMethod?: SecondaryStructureMethod;
 }
 
-export default function StatusBar({
-  mouseMode,
-  onMouseModeChange,
-  showSeq,
-  onToggleSeq,
-  showConsole,
-  onToggleConsole,
-  spinInertia = false,
-  onToggleSpinInertia,
-  counts,
-  selectedCount,
-  measureCount,
-  measureKind,
-  onMeasureKindChange,
-  onOpenInteractions,
-  onClearMeasurements,
-}: StatusBarProps) {
-  const modeCls = (active: boolean) =>
-    `flex items-center gap-1 border px-2 py-0.5 text-[11px] font-medium transition-colors ${
-      active
-        ? "border-copper bg-copper-lo/40 text-ink"
-        : "border-line bg-raised text-ink-2 hover:border-line-strong hover:text-ink"
-    }`;
+const MODE_LABEL: Record<string, string> = {
+  rotate: "Rotate",
+  pick: "Pick",
+  measure: "Measure",
+};
 
+function Stat({ label, value, tone }: { label: string; value: number | string; tone?: string }) {
   return (
-    <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-well px-3 py-1 text-[11px] text-ink-2 select-none">
-      <div className="flex items-center gap-3 font-mono text-[10px]">
-        {counts ? (
-          <span>
-            Atoms: <strong className="text-ink">{counts.atoms}</strong> • Res:{" "}
-            <strong className="text-ink">{counts.residues}</strong> • HOH:{" "}
-            <strong className="text-sky-300">{counts.waters}</strong> • Lig:{" "}
-            <strong className="text-amber-300">{counts.ligands}</strong>
-          </span>
-        ) : (
-          <span>Ready</span>
-        )}
-        {selectedCount > 0 && (
-          <span className="text-copper-hi">• (sele): {selectedCount} res</span>
-        )}
-      </div>
+    <span className="flex items-baseline gap-1">
+      <span className="text-ink-3">{label}</span>
+      <span className={`readout ${tone ?? "text-ink-2"}`}>{value}</span>
+    </span>
+  );
+}
 
-      <div className="flex flex-wrap items-center gap-1.5">
-        <button
-          type="button"
-          onClick={() => onMouseModeChange("rotate")}
-          className={modeCls(mouseMode === "rotate")}
-          title="3D Rotate / Zoom / Pan"
-        >
-          <Rotate3d className="h-3 w-3" />
-          Rotate
-        </button>
-        <button
-          type="button"
-          onClick={() => onMouseModeChange("pick")}
-          className={modeCls(mouseMode === "pick")}
-          title="Click any atom to inspect coordinates & B-factor"
-        >
-          <MousePointer2 className="h-3 w-3" />
-          Pick Atom
-        </button>
-        <div className={modeCls(mouseMode === "measure")}>
-          <button
-            type="button"
-            onClick={() => onMouseModeChange("measure")}
-            className="flex items-center gap-1"
-            aria-pressed={mouseMode === "measure"}
-            title={`Pick ${{ distance: 2, angle: 3, dihedral: 4 }[measureKind]} atoms in order. Esc cancels the current picks.`}
-          >
-            <Ruler className="h-3 w-3" />
-            Measure
-          </button>
-          <select
-            aria-label="Measurement type"
-            value={measureKind}
-            className="cursor-pointer border-l border-line-strong bg-transparent pl-1 [&>option]:bg-raised"
-            onChange={(event) => {
-              onMeasureKindChange(event.target.value as MeasureKind);
-              onMouseModeChange("measure");
-            }}
-          >
-            <option value="distance">Distance</option>
-            <option value="angle">Angle</option>
-            <option value="dihedral">Dihedral</option>
-          </select>
-        </div>
-        <button
-          type="button"
-          onClick={onOpenInteractions}
-          className={modeCls(false)}
-          title="Inspect interactions and measurements"
-        >
-          <Waypoints className="h-3 w-3" />
-          Interactions
-        </button>
-        {onToggleSpinInertia && (
-          <button
-            type="button"
-            data-testid="spin-inertia-toggle"
-            aria-pressed={spinInertia}
-            onClick={onToggleSpinInertia}
-            className={modeCls(spinInertia)}
-            title={`Flick Spin (VMD-style inertia after a fast left-drag release): ${
-              spinInertia ? "ON" : "OFF"
-            } — same as console \`spin_inertia toggle\``}
-          >
-            <RotateCw className="h-3 w-3" />
-            Flick Spin
-          </button>
-        )}
-        {measureCount > 0 && (
-          <button
-            type="button"
-            onClick={onClearMeasurements}
-            className="rounded border border-line bg-raised px-1.5 py-0.5 text-[10px] text-copper-hi hover:text-ink"
-            title="Clear measurements"
-          >
-            <Crosshair className="inline h-3 w-3 mr-0.5" />
-            Clear ({measureCount})
-          </button>
-        )}
-
-        <span className="mx-1 h-4 w-px bg-line" />
-
-        <button
-          type="button"
-          onClick={onToggleSeq}
-          className={modeCls(showSeq)}
-        >
-          SEQ
-        </button>
-        <button
-          type="button"
-          onClick={onToggleConsole}
-          className={modeCls(showConsole)}
-        >
-          Console
-        </button>
-      </div>
+/** Thin read-only studio status line. Mouse modes live in the viewport ModePalette. */
+function StatusBar({ mouseMode, measureKind, objectName, counts, selectedCount, measureCount, spinInertia, ssMethod }: StatusBarProps) {
+  const mode = MODE_LABEL[mouseMode] ?? mouseMode;
+  return (
+    <footer
+      data-testid="status-line"
+      className="flex h-[22px] shrink-0 items-center gap-4 overflow-hidden whitespace-nowrap border-t border-hairline bg-well px-3 text-[10px] select-none"
+    >
+      <span className="flex items-center gap-1.5 text-ink-2">
+        <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-copper" />
+        {mode}
+        {mouseMode === "measure" && <span className="text-ink-3">· {measureKind}</span>}
+        {spinInertia && <span className="text-ink-3">· flick spin</span>}
+      </span>
+      {objectName && <span className="max-w-[220px] truncate font-medium text-ink-2">{objectName}</span>}
+      {ssMethod && ssMethod.status !== "not_applicable" && (
+        <span className="truncate text-ink-2" title={ssMethod.reason}>
+          {secondaryStructureMethodLabel(ssMethod)}
+        </span>
+      )}
+      {counts ? (
+        <span className="flex items-center gap-3">
+          <Stat label="Atoms" value={counts.atoms} tone="text-ink" />
+          <Stat label="Res" value={counts.residues} tone="text-ink" />
+          <Stat label="HOH" value={counts.waters} tone="text-info" />
+          <Stat label="Lig" value={counts.ligands} tone="text-warn" />
+        </span>
+      ) : (
+        <span className="text-ink-3">Ready</span>
+      )}
+      {selectedCount > 0 && <Stat label="(sele)" value={`${selectedCount} res`} tone="text-copper-hi" />}
+      {measureCount > 0 && <Stat label="Measurements" value={measureCount} />}
     </footer>
   );
 }
+
+export default memo(StatusBar);

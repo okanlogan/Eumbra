@@ -30,7 +30,12 @@ from .superpose import (
     optimal_chain_mapping,
     rmsd,
 )
-from .plots import _detect_bfactor_mode, compute_secondary_structure_5state
+from .plots import (
+    _detect_bfactor_mode,
+    _has_experimental_data,
+    pdb_drops_plddt_metadata,
+)
+from .secondary_structure import annotate_secondary_structure
 from .rcsb_formats import check_non_coordinate_payload, parse_pdbml_bytes
 from .structure_io import (
     coords_fit_pdb,
@@ -1553,7 +1558,7 @@ class EditorSessionStore:
         hydrogen_count = 0
         chains_summary: list[dict[str, Any]] = []
         ca_b_vals: list[float] = []
-        ss_map = compute_secondary_structure_5state(st) if model is not None else {}
+        ss = annotate_secondary_structure(st, defer_native=True)
 
         if model is not None:
             chains_by_name: dict[str, list[dict[str, Any]]] = {}
@@ -1590,7 +1595,7 @@ class EditorSessionStore:
                             "code": "O" if is_wat else _one_letter_code(res.name),
                             "het": is_het,
                             "water": is_wat,
-                            "ss": ss_map.get((ch.name, res.seqid.num, ic), "C"),
+                                "ss": ss.assignments.get((ch.name, res.seqid.num, ic), "?"),
                         }
                     )
             chains_summary = [
@@ -1598,12 +1603,20 @@ class EditorSessionStore:
                 for ch_name, res_items in chains_by_name.items()
             ]
 
-        if model is not None and pdb_text_is_lossless(st):
+        atom_icodes = {}
+        if model is not None and pdb_text_is_lossless(st) and not pdb_drops_plddt_metadata(st):
             data = st.make_pdb_string()
             fmt = "pdb"
         else:
-            data = prepare_mmcif(st, sess.name).as_string()
+            doc = prepare_mmcif(st, sess.name)
+            data = doc.as_string()
             fmt = "cif"
+            # 3Dmol preserves CIF row serials but omits pdbx_PDB_ins_code.
+            if model is not None and any(res.seqid.icode.strip() for ch in model for res in ch):
+                column = doc.sole_block().find_values("_atom_site.pdbx_PDB_ins_code")
+                atom_icodes = {
+                    i: gemmi.cif.as_string(token) for i, token in enumerate(column) if token not in (".", "?")
+                }
 
         bfactor = _bfactor_info(st, sess.name, sess.source_path, ca_b_vals)
 
@@ -1615,7 +1628,9 @@ class EditorSessionStore:
             "source_path": sess.source_path,
             "data": data,
             "format": fmt,
+            **({"atom_icodes": atom_icodes} if atom_icodes else {}),
             "chains": chains_summary,
+            "ss_method": ss.method,
             "counts": {
                 "atoms": total_atoms,
                 "residues": total_residues,
@@ -1653,14 +1668,15 @@ def _bfactor_info(st: gemmi.Structure, name: str, source_path: str, ca_b: list[f
     """Classify the B-factor column as AlphaFold-style pLDDT (0-100 confidence) or experimental
     thermal displacement, so the UI can warn before mapping B-factors onto the pLDDT palette."""
     method = _experimental_method(st)
-    if not ca_b:
+    if not ca_b or not np.isfinite(ca_b).all():
         return {"kind": "none", "min": None, "max": None, "mean": None, "method": method}
     kind = _detect_bfactor_mode(st, name, source_path or "", ca_b)
-    if method and any(m in method for m in ("X-RAY", "ELECTRON", "NMR", "NEUTRON", "FIBER")):
-        kind = "bfactor"
+    experimental = _has_experimental_data(st) or bool(
+        method and any(m in method for m in ("X-RAY", "ELECTRON", "NMR", "NEUTRON", "FIBER"))
+    )
     arr = np.asarray(ca_b, dtype=np.float64)
     return {
-        "kind": "plddt" if kind == "plddt" else "experimental",
+        "kind": "experimental" if experimental else "plddt" if kind == "plddt" else "unknown",
         "min": round(float(arr.min()), 2),
         "max": round(float(arr.max()), 2),
         "mean": round(float(arr.mean()), 2),

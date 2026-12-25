@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from backend.app import create_app
 from backend.core.editor import SESSIONS
 from backend.core.geometry import bond_angle, dihedral_angle
-from backend.core.interactions import AtomScene, detect_interactions
+from backend.core.interactions import AtomScene, detect_interactions, summarize_interactions
 from backend.core.session_file import decode_session_bytes, encode_session_bytes
 
 
@@ -83,10 +83,11 @@ def test_proline_donor_depends_on_chain_position_and_explicit_h():
     assert pair["angle"] == pytest.approx(180)
 
 
-def test_clash_12_13_optional_14_and_alternate_locations():
+def test_clash_12_13_default_14_and_alternate_locations():
     carbon_chain = _structure(("C1", "LIG", 1, 0), ("C2", "LIG", 1, 1.5),
                               ("C3", "LIG", 1, 1.5, 1.5), ("C4", "LIG", 1, 0.3, 2.4))
-    pair, = _detect("clashes", carbon_chain)
+    assert not _detect("clashes", carbon_chain)
+    pair, = _detect("clashes", carbon_chain, exclude_14=False)
     assert (pair["a"]["name"], pair["b"]["name"]) == ("C1", "C4")
     assert pair["overlap"] == pytest.approx(3.4 - np.hypot(0.3, 2.4))
     assert pair["severity"] == "severe"
@@ -94,6 +95,28 @@ def test_clash_12_13_optional_14_and_alternate_locations():
     alternate = _structure(("CA", "ALA", 1, 0, 0, 0, "A", "A"),
                            ("CA", "ALA", 1, 2.5, 0, 0, "A", "B"))
     assert not _detect("clashes", alternate)
+
+
+def test_hbond_excludes_12_13_14_by_default(api):
+    # Intra-residue backbone N-CA-C-O is 1-4 bonded and within 3.5 A.
+    backbone = _structure(("N", "ALA", 1, 0, 0, 0), ("CA", "ALA", 1, 1.46, 0, 0),
+                          ("C", "ALA", 1, 1.46, 1.52, 0), ("O", "ALA", 1, 0.25, 2.0, 0))
+    assert not _detect("hbonds", backbone)
+    pair, = _detect("hbonds", backbone, exclude_14=False)
+    assert (pair["a"]["name"], pair["b"]["name"]) == ("N", "O")
+    # 1-2 and 1-3 remain excluded even when exclude_14=False.
+    bonded_12 = _structure(("N", "LIG", 1, 0, 0, 0), ("O", "LIG", 1, 1.4, 0, 0))
+    assert not _detect("hbonds", bonded_12, exclude_14=False)
+    bonded_13 = _structure(("N", "LIG", 1, 0, 0, 0), ("C", "LIG", 1, 1.4, 0, 0), ("O", "LIG", 1, 1.4, 1.4, 0))
+    assert not _detect("hbonds", bonded_13, exclude_14=False)
+    # FastAPI endpoints default exclude_14=True for both hbonds and clashes.
+    client, register = api
+    sid = register(("N", "ALA", 1, 0, 0, 0), ("CA", "ALA", 1, 1.46, 0, 0),
+                   ("C", "ALA", 1, 1.46, 1.52, 0), ("O", "ALA", 1, 0.25, 2.0, 0))
+    assert client.post(f"/api/analysis/{sid}/hbonds", json={}).json()["pairs"] == []
+    assert len(client.post(f"/api/analysis/{sid}/hbonds", json={"exclude_14": False}).json()["pairs"]) == 1
+    assert client.post(f"/api/analysis/{sid}/clashes", json={}).json()["pairs"] == []
+    assert len(client.post(f"/api/analysis/{sid}/clashes", json={"exclude_14": False}).json()["pairs"]) == 1
 
 
 def test_clash_polymer_links_disulfides_and_explicit_conect():
@@ -126,6 +149,96 @@ def test_salt_bridge_histidine_opt_in():
     st = _structure(("ND1", "HIS", 1, 0), ("OD2", "ASP", 2, 3))
     assert not _detect("saltbridges", st)
     assert _detect("saltbridges", st, include_his=True)
+
+
+def _atom_names(pairs):
+    return sorted((p["a"]["name"], p["b"]["name"]) for p in pairs)
+
+
+@pytest.mark.parametrize("resname", ["GLY", "ACT"])
+def test_salt_bridge_counts_both_terminal_carboxylate_oxygens(resname):
+    # The nearer oxygen is O. OXT alone would report 3.72 A, or miss the contact entirely.
+    st = _structure(("O", resname, 1, 0), ("OXT", resname, 1, 0, 2.2), ("NZ", "LYS", 2, 3))
+    pairs = _detect("saltbridges", st)
+    assert _atom_names(pairs) == [("O", "NZ"), ("OXT", "NZ")]
+    assert min(p["distance"] for p in pairs) == 3
+    assert summarize_interactions("saltbridges", pairs)["residue_pairs"] == 1
+
+
+def test_backbone_carbonyl_without_oxt_is_not_acidic():
+    assert not _detect("saltbridges", _structure(("O", "GLY", 1, 0), ("NZ", "LYS", 2, 3)))
+    # OXT in another residue, even one with the same number in another chain, does not count.
+    st = _structure(("O", "GLY", 1, 0), ("OXT", "GLY", 1, 50, 0, 0, "B"), ("NZ", "LYS", 2, 3))
+    assert not _detect("saltbridges", st)
+
+
+def test_salt_bridge_needs_two_residues():
+    # A C-terminal ARG/LYS side chain near its own carboxylate is not a bridge.
+    own = _structure(("O", "ARG", 5, 0), ("OXT", "ARG", 5, 0, 2.2), ("NH1", "ARG", 5, 3))
+    assert not _detect("saltbridges", own)
+
+
+@pytest.mark.parametrize("resname,name,expected", [
+    ("HIS", "ND1", True), ("HIS", "NE2", True), ("HIP", "NE2", True), ("HSP", "ND1", True),
+    ("HID", "NE2", False), ("HIE", "ND1", False), ("HSD", "NE2", False), ("HSE", "ND1", False),
+    ("HIS", "N", False),
+])
+def test_salt_bridge_histidine_names(resname, name, expected):
+    st = _structure((name, resname, 1, 0), ("OD2", "ASP", 2, 3))
+    assert not _detect("saltbridges", st)  # every histidine needs include_his
+    pairs = _detect("saltbridges", st, include_his=True)
+    assert bool(pairs) is expected
+    assert summarize_interactions("saltbridges", pairs)["his_pairs"] == int(expected)
+
+
+def test_phosphohistidine_is_not_a_basic_residue():
+    # The PDB component HIP is phosphohistidine, not the Amber name for protonated HIS.
+    st = _structure(("NE2", "HIP", 1, 0), ("P", "HIP", 1, -3), ("OD2", "ASP", 2, 3))
+    assert not _detect("saltbridges", st, include_his=True)
+
+
+def test_salt_bridge_summary_counts_unique_residue_pairs():
+    bidentate = [("OD1", "ASP", 1, 0), ("OD2", "ASP", 1, 0, 2.2),
+                 ("NH1", "ARG", 2, 2.9), ("NH2", "ARG", 2, 2.9, 2.3)]
+    pairs = _detect("saltbridges", _structure(*bidentate))
+    summary = summarize_interactions("saltbridges", pairs)
+    assert (summary["count"], summary["residue_pairs"]) == (4, 1)
+    # Same residue number in another chain or with an insertion code is another residue.
+    # LYS B2 reaches OD1 (3.0 A) and OD2 (3.72 A); LYS A2A reaches OD1 only.
+    extra = _structure(*bidentate, ("NZ", "LYS", 2, -3, 0, 0, "B"), ("NZ", "LYS", 2, 0, -3, 0, "A", " ", "A"))
+    summary = summarize_interactions("saltbridges", _detect("saltbridges", extra))
+    assert (summary["count"], summary["residue_pairs"]) == (7, 3)
+    assert (summary["acidic_residues"], summary["basic_residues"]) == (1, 3)
+    assert summarize_interactions("saltbridges", [])["residue_pairs"] == 0
+
+
+def test_interaction_api_summary_output(api):
+    client, register = api
+    # Salt bridges: one intra-chain (ASP1-LYS2 @ 3.0 A), one inter-chain HIS (ASP1-HIS1/B @ 3.5 A).
+    sid = register(
+        ("OD1", "ASP", 1, 0, 0, 0, "A"),
+        ("NZ", "LYS", 2, 3.0, 0, 0, "A"),
+        ("NE2", "HIS", 1, 0, 3.5, 0, "B"),
+        ("CA", "GLY", 10, 20.0, 0, 0, "A"),
+        ("CA", "GLY", 11, 22.7, 0, 0, "A"),  # overlap 0.7 -> severe
+        ("CA", "GLY", 12, 20.0, 3.0, 0, "B"),  # overlap 0.4 -> moderate, inter-chain
+    )
+    sb = client.post(f"/api/analysis/{sid}/saltbridges", json={"include_his": True}).json()["summary"]
+    assert sb["count"] == 2 and sb["residue_pairs"] == 2
+    assert sb["inter_chain"] == 1 and sb["intra_chain"] == 1
+    assert sb["his_pairs"] == 1
+    assert sb["acidic_residues"] == 1 and sb["basic_residues"] == 2
+    assert sb["min_distance"] == 3.0 and sb["mean_distance"] == 3.25
+
+    sb_empty = client.post(f"/api/analysis/{sid}/saltbridges", json={"inter_chain": True}).json()["summary"]
+    assert sb_empty["count"] == 0 and sb_empty["min_distance"] is None and sb_empty["mean_distance"] is None
+
+    cl = client.post(f"/api/analysis/{sid}/clashes", json={}).json()["summary"]
+    assert cl["severe"] == 1 and cl["moderate"] == 1 and cl["inter_chain"] == 1
+    assert cl["max_overlap"] == pytest.approx(0.7)
+
+    hb = client.post(f"/api/analysis/{sid}/hbonds", json={}).json()["summary"]
+    assert hb["count"] == 2 and hb["with_angle"] == 0 and hb["heavy_only"] == 2
 
 
 def test_large_cutoff_scoped_and_overlapping_selections():
@@ -234,3 +347,108 @@ def test_measurement_round_trip_and_malformed_entries():
                visible=False, objectIds=["one", "two"])
     payload = {"objects": [], "measurements": [old, new, {**new, "value": float("nan")}]}
     assert decode_session_bytes(encode_session_bytes(payload))["measurements"] == [old, new]
+
+
+def test_mass_properties_com_rg_inertia_fallback_and_filters(api):
+    from backend.core.geometry import mass_properties
+
+    # Two equal-mass atoms along x at +/- 2 A: CoM=0, Rg=2, I=[0, 2*4*2=16, 16] (wait: 2 * 12 * 4 = 96).
+    res = mass_properties(np.array([[-2.0, 0.0, 0.0], [2.0, 0.0, 0.0]]), np.array([12.0, 12.0]))
+    assert res["mass_weighted"] is True
+    assert res["center_of_mass"] == [0.0, 0.0, 0.0]
+    assert res["rg"] == pytest.approx(2.0)
+    assert res["principal_moments"] == pytest.approx([0.0, 96.0, 96.0])
+    assert np.linalg.det(np.asarray(res["principal_axes"]).T) == pytest.approx(1.0)
+
+    # Mass weighting shifts CoM toward heavier atom; unknown mass triggers geometric fallback.
+    weighted = mass_properties(np.array([[0.0, 0.0, 0.0], [4.0, 0.0, 0.0]]), np.array([1.0, 3.0]))
+    assert weighted["center_of_mass"][0] == pytest.approx(3.0)
+    fallback = mass_properties(np.array([[0.0, 0.0, 0.0], [4.0, 0.0, 0.0]]), np.array([12.0, 0.0]))
+    assert fallback["mass_weighted"] is False and fallback["unknown_mass_count"] == 1
+    assert fallback["total_mass"] is None and fallback["center_of_mass"][0] == pytest.approx(2.0)
+
+    # API endpoint: solvent and hetero excluded by default, opt-in via flags.
+    client, _ = api
+    pdb_text = "\n".join([
+        "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 20.00           C  ",
+        "HETATM    2  O   LIG A   2       6.000   0.000   0.000  1.00 20.00           O  ",
+        "HETATM    3  O   HOH A   3      12.000   0.000   0.000  1.00 20.00           O  ",
+        "END",
+    ]) + "\n"
+    st = gemmi.read_pdb_string(pdb_text)
+    sid = SESSIONS.open_structure("com_test", st)["session_id"]
+    try:
+        r_def = client.post(f"/api/analysis/{sid}/inertia", json={})
+        assert r_def.status_code == 200
+        d = r_def.json()
+        assert d["atom_count"] == 1 and d["excluded_solvent"] == 1 and d["excluded_hetero"] == 1
+        assert d["center_of_mass"] == [0.0, 0.0, 0.0]
+
+        r_all = client.post(f"/api/analysis/{sid}/inertia", json={"include_solvent": True, "include_hetero": True})
+        assert r_all.status_code == 200 and r_all.json()["atom_count"] == 3
+    finally:
+        SESSIONS.delete_session(sid)
+
+    # Non-editable PQR session cleanly returns HTTP 400 (not 500).
+    pqr_sid = SESSIONS.open_text("sample", "ATOM 1 N ALA A 1 0 0 0 -0.3 1.5\n", "pqr")["session_id"]
+    try:
+        r_pqr = client.post(f"/api/analysis/{pqr_sid}/inertia", json={})
+        assert r_pqr.status_code == 400
+    finally:
+        SESSIONS.delete_session(pqr_sid)
+
+
+def _mass(api, *atoms, **options):
+    """Each atom is (record, name, altloc, resname, seq, x, occupancy, element)."""
+    lines = [
+        f"{rec:<6}{i:5} {name:^4}{alt}{res:>3} A{seq:4}    {x:8.3f}{0:8.3f}{0:8.3f}{occ:6.2f}{20:6.2f}          {el:>2}"
+        for i, (rec, name, alt, res, seq, x, occ, el) in enumerate(atoms, 1)
+    ]
+    st = gemmi.read_pdb_string("\n".join(lines) + "\nEND\n")
+    sid = SESSIONS.open_structure("mass", st)["session_id"]
+    try:
+        response = api[0].post(f"/api/analysis/{sid}/inertia", json=options)
+        assert response.status_code == 200, response.text
+        return response.json()
+    finally:
+        SESSIONS.delete_session(sid)
+
+
+@pytest.mark.parametrize("modified", ["MSE", "SEP", "TPO"])
+def test_mass_keeps_modified_polymer_residues_but_not_ligands(api, modified):
+    d = _mass(
+        api,
+        ("ATOM", "CA", " ", "ALA", 1, 0, 1, "C"),
+        ("HETATM", "CA", " ", modified, 2, 4, 1, "C"),
+        ("ATOM", "CA", " ", "GLY", 3, 8, 1, "C"),
+        ("HETATM", "C1", " ", "LIG", 50, 40, 1, "C"),
+    )
+    assert (d["atom_count"], d["excluded_hetero"]) == (3, 1)
+    assert d["center_of_mass"][0] == pytest.approx(4.0)
+
+
+def test_mass_uses_one_conformer_per_residue(api):
+    d = _mass(
+        api,
+        ("ATOM", "CA", " ", "SER", 1, 0, 1, "C"),
+        ("ATOM", "CB", "A", "SER", 1, 10, .3, "C"),
+        ("ATOM", "CB", "B", "SER", 1, 20, .7, "C"),
+        ("ATOM", "OG", "A", "SER", 1, 30, .3, "O"),  # only modelled in the minor conformer
+    )
+    assert d["atom_count"] == 3
+    assert d["centroid"][0] == pytest.approx(50 / 3, abs=1e-3)
+
+
+@pytest.mark.parametrize("ser_occ, count, centroid", [(.4, 3, 11), (.6, 2, .5), (.5, 2, .5)])
+def test_mass_never_mixes_residue_variants_at_one_site(api, ser_occ, count, centroid):
+    thr = 1 - ser_occ
+    d = _mass(
+        api,
+        ("ATOM", "CA", "A", "SER", 1, 0, ser_occ, "C"),
+        ("ATOM", "OG", "A", "SER", 1, 1, ser_occ, "O"),
+        ("ATOM", "CA", "B", "THR", 1, 10, thr, "C"),
+        ("ATOM", "OG1", "B", "THR", 1, 11, thr, "O"),
+        ("ATOM", "CG2", "B", "THR", 1, 12, thr, "C"),
+    )
+    assert d["atom_count"] == count
+    assert d["centroid"][0] == pytest.approx(centroid)

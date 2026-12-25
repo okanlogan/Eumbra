@@ -178,6 +178,11 @@ def get_scripts_dir() -> Path:
     return get_resource_root() / "backend" / "engines" / "scripts"
 
 
+def get_top8000_dir() -> Path:
+    """Return path to bundled offline Richardson Lab Top8000 Ramachandran tables."""
+    return get_resource_root() / "backend" / "data" / "top8000"
+
+
 def get_docs_dir() -> Path:
     """Return path to bundled documentation directory."""
     return get_resource_root() / "docs"

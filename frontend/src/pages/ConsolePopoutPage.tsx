@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import CommandConsole from "../components/workbench/CommandConsole";
-import { parseStoredConsoleFlag } from "../lib/consoleDock";
 import {
   appendConsoleLogEntry,
   createInitialConsoleMirrorState,
@@ -12,24 +11,12 @@ import {
 import {
   nativeCloseConsoleWindow,
   nativeCloseCurrentWindow,
-  nativeGetConsoleOnTop,
-  nativeSetConsoleOnTop,
 } from "../lib/native";
-
-const ON_TOP_STORAGE_KEY = "eumbra_wb_console_on_top";
 
 export default function ConsolePopoutPage() {
   const [mirror, setMirror] = useState<ConsoleMirrorState>(() =>
     createInitialConsoleMirrorState()
   );
-  const [onTop, setOnTop] = useState<boolean>(() => {
-    try {
-      return parseStoredConsoleFlag(localStorage.getItem(ON_TOP_STORAGE_KEY));
-    } catch {
-      return false;
-    }
-  });
-
   const historyRef = useRef<string[]>([]);
   historyRef.current = mirror.commandHistory;
   const localHintSeqRef = useRef(-1);
@@ -38,25 +25,6 @@ export default function ConsolePopoutPage() {
 
   useEffect(() => {
     document.title = "Eumbra — Console";
-  }, []);
-
-  useEffect(() => {
-    let active = true;
-    void nativeGetConsoleOnTop()
-      .then((val) => {
-        if (active && val !== null) {
-          setOnTop(val);
-          try {
-            localStorage.setItem(ON_TOP_STORAGE_KEY, val ? "1" : "0");
-          } catch {
-            // ignore storage errors
-          }
-        }
-      })
-      .catch(() => undefined);
-    return () => {
-      active = false;
-    };
   }, []);
 
   useEffect(() => {
@@ -99,25 +67,11 @@ export default function ConsolePopoutPage() {
   useEffect(() => {
     // Solid Eumbra surface behind the console (the window itself is made translucent natively).
     const prevBg = document.body.style.backgroundColor;
-    document.body.style.backgroundColor = "#14110e";
+    document.body.style.backgroundColor = "var(--console-surface)";
     return () => {
       document.body.style.backgroundColor = prevBg;
     };
   }, []);
-
-  const handleToggleOnTop = useCallback(async () => {
-    const next = !onTop;
-    setOnTop(next);
-    try {
-      localStorage.setItem(ON_TOP_STORAGE_KEY, next ? "1" : "0");
-    } catch {
-      // ignore storage errors
-    }
-    const applied = await nativeSetConsoleOnTop(next);
-    if (applied !== null && applied !== next) {
-      setOnTop(applied);
-    }
-  }, [onTop]);
 
   const handleCommandHistoryChange = useCallback((items: string[]) => {
     historyRef.current = items;
@@ -157,8 +111,6 @@ export default function ConsolePopoutPage() {
   return (
     <CommandConsole
       popout
-      onTop={onTop}
-      onToggleOnTop={() => void handleToggleOnTop()}
       logs={mirror.logs}
       objectNames={mirror.objectNames}
       selectionNames={mirror.selectionNames}

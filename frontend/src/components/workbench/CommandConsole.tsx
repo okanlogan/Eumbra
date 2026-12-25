@@ -3,13 +3,13 @@ import {
   ChevronDown,
   ExternalLink,
   PanelBottom,
-  Pin,
   Terminal,
   Trash2,
 } from "lucide-react";
 import { completeConsoleInput } from "../../lib/autocomplete";
 import { splitConsoleScriptLines } from "../../lib/commands";
 import type { ConsoleEntry } from "../../lib/consoleSync";
+import { consoleLineHeight, CONSOLE_FONT_DEFAULT, useConsoleFontSize } from "../../lib/consoleFontSize";
 
 export type { ConsoleEntry };
 
@@ -17,8 +17,6 @@ interface CommandConsoleProps {
   height?: number | string;
   /** True when rendered standalone inside the native / browser `/?popout=console` window. */
   popout?: boolean;
-  onTop?: boolean;
-  onToggleOnTop?: () => void;
   logs: ConsoleEntry[];
   objectNames: string[];
   selectionNames: string[];
@@ -36,8 +34,6 @@ interface CommandConsoleProps {
 function CommandConsole({
   height = 150,
   popout = false,
-  onTop = false,
-  onToggleOnTop,
   logs,
   objectNames,
   selectionNames,
@@ -58,6 +54,38 @@ function CommandConsole({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const execQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const [fontSize, setFontSize] = useConsoleFontSize();
+  const fontSizeRef = useRef(fontSize);
+  fontSizeRef.current = fontSize;
+
+  // Ctrl + wheel zooms only the console text. Native non-passive listener: React's onWheel is
+  // passive, so it could not stop WebView2 / the browser from zooming the whole page.
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey || e.deltaY === 0) return;
+      e.preventDefault();
+      setFontSize(fontSizeRef.current + (e.deltaY < 0 ? 1 : -1));
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [setFontSize]);
+
+  const handleZoomKeys = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+    if (e.key === "+" || e.key === "=" || e.code === "NumpadAdd") {
+      e.preventDefault();
+      setFontSize(fontSize + 1);
+    } else if (e.key === "-" || e.key === "_" || e.code === "NumpadSubtract") {
+      e.preventDefault();
+      setFontSize(fontSize - 1);
+    } else if (e.key === "0" || e.code === "Numpad0") {
+      e.preventDefault();
+      setFontSize(CONSOLE_FONT_DEFAULT);
+    }
+  };
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -155,7 +183,7 @@ function CommandConsole({
 
   const outerClass = popout
     ? "eumbra-console-surface flex h-screen w-screen flex-col overflow-hidden font-mono text-[11px] text-ink"
-    : "flex shrink-0 flex-col border-t border-line bg-well font-mono text-[11px]";
+    : "studio-console-docked flex shrink-0 flex-col overflow-hidden rounded-[var(--radius-lg)] bg-well font-mono text-[11px] ring-1 ring-inset ring-hairline";
 
   const outerStyle: React.CSSProperties | undefined = popout ? undefined : { height };
 
@@ -163,61 +191,45 @@ function CommandConsole({
     <div
       data-testid="console"
       data-popout={popout ? "true" : "false"}
+      ref={rootRef}
+      onKeyDown={handleZoomKeys}
       style={outerStyle}
       className={outerClass}
     >
       <div
-        className={`flex items-center justify-between border-b px-2.5 py-1 text-[10px] text-ink-2 select-none ${
-          popout ? "eumbra-console-header" : "border-line bg-panel"
+        className={`flex items-center justify-between border-b px-2.5 text-[10px] text-ink-2 select-none ${
+          popout ? "eumbra-console-header py-1" : "h-7 shrink-0 border-hairline bg-panel font-sans"
         }`}
       >
-        <span className="flex items-center gap-1.5 font-medium">
-          <Terminal className="h-3 w-3 text-copper" />
-          {popout ? "Eumbra — Command Console" : "Command console"}
-          {popout && (
-            <span className="rounded bg-lift px-1.5 py-0.5 text-[10px] font-medium text-copper-hi">
-              Pop-Out
-            </span>
-          )}
+        <span
+          className={`flex items-center gap-1.5 ${
+            popout ? "font-medium" : "font-semibold uppercase tracking-[0.08em]"
+          }`}
+        >
+          <Terminal className={popout ? "h-3 w-3 text-copper" : "h-3.5 w-3.5 text-copper"} />
+          {popout ? "Command console" : "Console"}
         </span>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1">
           <button
             type="button"
             data-testid="console-clear-btn"
             onClick={onClear}
-            className="flex items-center gap-1 hover:text-ink"
+            className="flex h-5 items-center gap-1 rounded-[var(--radius-sm)] px-1 hover:bg-raised hover:text-ink"
             title="Clear console log"
           >
             <Trash2 className="h-3 w-3" />
             {popout && <span>Clear</span>}
           </button>
 
-          {popout && onToggleOnTop && (
-            <button
-              type="button"
-              data-testid="console-pin-on-top-btn"
-              aria-pressed={onTop}
-              onClick={onToggleOnTop}
-              title="Always on Top"
-              aria-label="Always on Top"
-              className={`flex h-5 w-6 items-center justify-center rounded border transition-colors ${
-                onTop
-                  ? "border-copper bg-copper-lo/45 text-copper-soft"
-                  : "border-transparent bg-transparent text-ink-3 hover:border-copper/60 hover:text-ink"
-              }`}
-            >
-              <Pin aria-hidden="true" className={`h-3 w-3 ${onTop ? "fill-current" : ""}`} />
-            </button>
-          )}
-
           {!popout && onDetach && (
             <button
               type="button"
               data-testid="console-detach-btn"
               onClick={onDetach}
-              className="flex items-center gap-1 hover:text-ink"
-              title="Pop out console into a separate OS window"
+              className="flex h-5 w-5 items-center justify-center rounded-[var(--radius-sm)] hover:bg-raised hover:text-ink"
+              title="Detach console"
+              aria-label="Detach console"
             >
               <ExternalLink className="h-3.5 w-3.5" />
             </button>
@@ -240,7 +252,7 @@ function CommandConsole({
             <button
               type="button"
               onClick={onCollapse}
-              className="hover:text-ink"
+              className="flex h-5 w-5 items-center justify-center rounded-[var(--radius-sm)] hover:bg-raised hover:text-ink"
               title="Collapse console"
             >
               <ChevronDown className="h-3.5 w-3.5" />
@@ -251,7 +263,7 @@ function CommandConsole({
 
       <div
         ref={scrollRef}
-        style={{ contain: "layout paint" }}
+        style={{ contain: "layout paint", fontSize, lineHeight: `${consoleLineHeight(fontSize)}px` }}
         className="flex-1 overflow-y-auto px-2.5 py-1 space-y-0.5"
       >
         {logs.map((entry) => {
@@ -266,7 +278,7 @@ function CommandConsole({
                     ? "text-danger"
                     : "text-ink";
           return (
-            <div key={entry.id} className={`whitespace-pre-wrap leading-4 ${cls}`}>
+            <div key={entry.id} className={`whitespace-pre-wrap ${cls}`}>
               {entry.text}
             </div>
           );
@@ -276,10 +288,12 @@ function CommandConsole({
       <form
         onSubmit={handleSubmit}
         className={`flex items-center border-t px-2.5 ${
-          popout ? "eumbra-console-input" : "border-line bg-canvas"
+          popout ? "eumbra-console-input" : "border-hairline bg-canvas"
         }`}
       >
-        <span className="mr-2 font-medium text-copper select-none">Eumbra &gt;</span>
+        <span className="mr-2 font-medium text-copper select-none" style={{ fontSize }}>
+          Eumbra &gt;
+        </span>
         <input
           ref={inputRef}
           data-testid="console-input"
@@ -290,7 +304,8 @@ function CommandConsole({
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
           placeholder="fetch 6PYU | select ligand | save lig.pdb, sele | preset ligand | pwd | Tab to autocomplete"
-          className="flex-1 bg-transparent py-1.5 text-[11px] text-ink placeholder:text-ink-3 focus:outline-none"
+          style={{ fontSize }}
+          className="flex-1 bg-transparent py-1.5 text-ink placeholder:text-ink-3 focus:outline-none"
         />
       </form>
     </div>

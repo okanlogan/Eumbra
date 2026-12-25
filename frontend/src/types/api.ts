@@ -182,6 +182,7 @@ export interface SuperposeResponse {
   model_format: string;
   mode: "complex" | "chain";
   frame?: "tm" | "rmsd";
+  tm_frame_available?: boolean;
   alignment_info: string;
   pdb_id: string;
   category: string;
@@ -255,6 +256,20 @@ export interface ResidueKey {
   atoms?: string[];
 }
 
+export interface SecondaryStructureMethod {
+  name: "mkdssp" | "eumbra_5state";
+  status: "pending" | "assigned" | "fallback" | "failed" | "not_applicable";
+  model_id?: string | null;
+  version?: string | null;
+  reason?: string;
+  parameters?: Record<string, string | number | boolean>;
+}
+
+export interface SecondaryStructureResponse {
+  ss_method: SecondaryStructureMethod;
+  residues: Array<{ chain: string; seq: number; icode: string; ss: string }>;
+}
+
 export interface EditorResidue {
   seq: number;
   icode: string;
@@ -294,10 +309,12 @@ export interface EditorSessionSummary {
   warnings: string[];
   /** B-factor column classification (pLDDT confidence vs experimental thermal displacement). */
   bfactor?: BfactorInfo;
+  ss_method?: SecondaryStructureMethod;
+  atom_icodes?: Record<string, string>;
 }
 
 export interface BfactorInfo {
-  kind: "plddt" | "experimental" | "none";
+  kind: "plddt" | "experimental" | "unknown" | "none";
   min: number | null;
   max: number | null;
   mean: number | null;
@@ -323,6 +340,7 @@ export type ColorMethod =
   | "bfactor"
   | "bfactor_thermal"
   | "plddt"
+  | "coulomb"
   | "rainbow"
   | "solid";
 export type LabelMode = "none" | "residue" | "atom";
@@ -449,6 +467,11 @@ export interface CaDeviationResponse {
   chains: CaDeviationChain[];
 }
 
+export const RAMA_CLASSES = [
+  "General", "Glycine", "Trans-Proline", "Cis-Proline", "Pre-Proline", "Isoleucine / Valine",
+] as const;
+export type RamaClass = (typeof RAMA_CLASSES)[number];
+
 export interface RamachandranPoint {
   chain: string;
   seq: number;
@@ -456,14 +479,38 @@ export interface RamachandranPoint {
   resn: string;
   phi: number;
   psi: number;
-  type: "General" | "Glycine" | "Proline" | "Pre-Pro";
+  omega: number | null;
+  altloc: string;
+  score: number;
+  type: RamaClass;
   region: "Favored" | "Allowed" | "Outlier";
+}
+
+export interface RamachandranReferenceMeta {
+  dataset: string;
+  version: string;
+  source: string;
+  license: string;
+  attribution: string;
+  interpolation: string;
+  tables: Record<
+    RamaClass,
+    {
+      filename: string;
+      sha256: string;
+      favored_threshold: number;
+      allowed_threshold: number;
+    }
+  >;
 }
 
 export interface RamachandranResponse {
   session_id: string;
   name: string;
+  reference?: RamachandranReferenceMeta;
   total_evaluated: number;
+  skipped_count: number;
+  skip_reasons: Record<string, number>;
   favored_count: number;
   allowed_count: number;
   outlier_count: number;
@@ -473,10 +520,11 @@ export interface RamachandranResponse {
   outliers: RamachandranPoint[];
   points: RamachandranPoint[];
   grid_axes: number[];
-  contours: Record<string, number[][]>;
+  contours: Record<RamaClass, number[][]>;
+  contour_thresholds: Record<RamaClass, { favored: number; allowed: number }>;
   histogram_bins: number[];
   histogram_counts: number[][];
-  histogram_by_type?: Record<string, number[][]>;
+  histogram_by_type: Record<RamaClass, number[][]>;
 }
 
 export interface ContactMapResidue {
@@ -528,6 +576,43 @@ export interface InteractionOptions {
   include_his?: boolean;
 }
 
+export interface InteractionSummary {
+  count: number;
+  inter_chain: number;
+  intra_chain: number;
+  min_distance: number | null;
+  mean_distance: number | null;
+  severe?: number;
+  moderate?: number;
+  max_overlap?: number | null;
+  with_angle?: number;
+  heavy_only?: number;
+  /** Salt bridges only: unique acidic/basic residue pairs. `count` is the number of atom pairs. */
+  residue_pairs?: number;
+  his_pairs?: number;
+  acidic_residues?: number;
+  basic_residues?: number;
+}
+
+export interface MassPropertiesResult {
+  atom_count: number;
+  mass_weighted: boolean;
+  unknown_mass_count: number;
+  total_mass: number | null;
+  center_of_mass: [number, number, number];
+  centroid: [number, number, number];
+  rg: number;
+  inertia_tensor: [[number, number, number], [number, number, number], [number, number, number]];
+  principal_moments: [number, number, number];
+  principal_axes: [[number, number, number], [number, number, number], [number, number, number]];
+  mass_unit: string;
+  inertia_unit: string;
+  include_solvent: boolean;
+  include_hetero: boolean;
+  excluded_solvent: number;
+  excluded_hetero: number;
+}
+
 export interface ContactMapResponse {
   session_id: string;
   name: string;
@@ -552,9 +637,10 @@ export interface ResidueProfileItem {
   seq: number;
   icode: string;
   resn: string;
-  bfactor: number;
-  sasa: number;
-  rsa: number;
+  bfactor: number | null;
+  raw_bfactor?: number | null;
+  sasa: number | null;
+  rsa: number | null;
   ss: "H" | "G" | "E" | "T" | "C" | string;
 }
 
@@ -575,8 +661,9 @@ export interface ResidueProfilesResponse {
     counts: Record<string, number>;
     pct: Record<string, number>;
   };
-  mean_bfactor: number;
-  mean_sasa: number;
+  ss_method?: SecondaryStructureMethod;
+  mean_bfactor: number | null;
+  mean_sasa: number | null;
   buried_count: number;
   exposed_count: number;
 }
@@ -619,6 +706,23 @@ export interface RecentSessionEntry {
   exists: boolean;
 }
 
+export interface NamedSceneObjectState {
+  name?: string;
+  visible: boolean;
+  layers: WorkbenchRepLayer[];
+}
+
+export interface NamedScene {
+  name: string;
+  camera_view: number[];
+  bg_color?: string;
+  bg_explicit?: boolean;
+  outline_mode?: boolean;
+  active_preset?: VisualPreset;
+  active_session_id?: string;
+  objects?: Record<string, NamedSceneObjectState>;
+}
+
 export interface EumbraSessionPayload {
   magic?: string;
   schema_version: number;
@@ -627,6 +731,7 @@ export interface EumbraSessionPayload {
   active_session_id: string;
   active_preset: VisualPreset;
   bg_color: string;
+  bg_explicit?: boolean;
   outline_mode: boolean;
   show_seq: boolean;
   /** SEQ strip display: residue letters or PyMOL-style chain identifiers (default "residues"). */
@@ -641,6 +746,7 @@ export interface EumbraSessionPayload {
   console_history: string[];
   selections: Record<string, NamedSelection>;
   measurements: import("../lib/measurements").DistanceMeasurement[];
+  scenes?: Record<string, NamedScene>;
   objects: Array<{
     session: EditorSessionSummary;
     baseColor: string;

@@ -1,7 +1,7 @@
 import { memo, useMemo, useState } from "react";
 import { Download } from "lucide-react";
 import { exportChartToPath } from "../../lib/api";
-import { atomLabel, interactionCsv, INTERACTION_LIMIT } from "../../lib/interactions";
+import { atomLabel, formatInteractionSummary, interactionCsv, INTERACTION_LIMIT } from "../../lib/interactions";
 import { measurementLabel, measurementObjectIds, type DistanceMeasurement, type MeasureKind } from "../../lib/measurements";
 import { nativeSaveFile, triggerBlobDownload } from "../../lib/native";
 import type { ResultSet, WorkbenchAnalysis } from "../../lib/useWorkbenchAnalysis";
@@ -21,6 +21,8 @@ type Props = {
   analysis: WorkbenchAnalysis;
   measurements: DistanceMeasurement[];
   activeId: string;
+  activeEditable?: boolean;
+  activeFormat?: string;
   measuring: boolean;
   onStart: (kind: MeasureKind) => void;
 };
@@ -52,8 +54,12 @@ function Options({ analysis, result }: { analysis: WorkbenchAnalysis; result?: R
           options.exclude_14 = data.has("exclude_14");
         } else {
           options.cutoff = Number(data.get("cutoff"));
-          if (type === "hbonds") options.angle = Number(data.get("angle"));
-          else options.include_his = data.has("include_his");
+          if (type === "hbonds") {
+            options.angle = Number(data.get("angle"));
+            options.exclude_14 = data.has("exclude_14");
+          } else {
+            options.include_his = data.has("include_his");
+          }
         }
         void analysis.run(type, selections, options).catch(analysis.report);
       }}>
@@ -61,11 +67,13 @@ function Options({ analysis, result }: { analysis: WorkbenchAnalysis; result?: R
         <input name="two" aria-label="Second selection" placeholder="Second selection · optional" defaultValue={result?.selections[1]} />
         {type === "clashes" ? <>
           <label>Min. overlap (Å)<input required name="overlap" type="number" min="0" step="any" defaultValue={opts.overlap ?? 0.4}/></label>
-          <label><input type="checkbox" name="exclude_14" defaultChecked={opts.exclude_14}/>Exclude 1–4 pairs</label>
+          <label><input type="checkbox" name="exclude_14" defaultChecked={opts.exclude_14 ?? true}/>Exclude 1–4 pairs</label>
         </> : <>
           <label>Max. distance (Å)<input required name="cutoff" type="number" min="0.0001" step="any" defaultValue={opts.cutoff ?? (type === "hbonds" ? 3.5 : 4)}/></label>
-          {type === "hbonds" ?
-            <label>Min. D–H···A (°)<input required name="angle" type="number" min="0" max="180" step="any" defaultValue={opts.angle ?? 120}/></label> :
+          {type === "hbonds" ? <>
+            <label>Min. D–H···A (°)<input required name="angle" type="number" min="0" max="180" step="any" defaultValue={opts.angle ?? 120}/></label>
+            <label><input type="checkbox" name="exclude_14" defaultChecked={opts.exclude_14 ?? true}/>Exclude 1–4 pairs</label>
+          </> :
             <label><input type="checkbox" name="include_his" defaultChecked={opts.include_his}/>Include histidine</label>}
         </>}
         <label><input type="checkbox" name="inter_chain" defaultChecked={opts.inter_chain}/>Inter-chain only</label>
@@ -106,6 +114,7 @@ function Results({ result, analysis }: { result: ResultSet; analysis: WorkbenchA
       <button className="inline-flex items-center gap-1" disabled={!pairs.length} onClick={() => void download(result).catch(analysis.report)}><Download className="h-3 w-3" aria-hidden="true" />CSV</button>
       <button onClick={() => void analysis.run(kind, [], {}, true)}>Clear</button>
     </div>
+    {!!pairs.length && <p>{formatInteractionSummary(kind, pairs, result.summary)}</p>}
     {kind === "hbonds" && <p>— indicates a heavy-atom candidate without a measured hydrogen angle.</p>}
     {size > 1 && <div className="ia-row">
       <button disabled={!currentPage} onClick={() => setPage(currentPage - 1)}>Previous</button>
@@ -133,7 +142,96 @@ function Results({ result, analysis }: { result: ResultSet; analysis: WorkbenchA
   </>;
 }
 
-function InteractionsPanel({ analysis, measurements, activeId, measuring, onStart }: Props) {
+function MassInertiaSection({
+  analysis,
+  activeId,
+  activeEditable,
+  activeFormat,
+}: {
+  analysis: WorkbenchAnalysis;
+  activeId: string;
+  activeEditable: boolean;
+  activeFormat?: string;
+}) {
+  const [expr, setExpr] = useState("");
+  const [includeSolvent, setIncludeSolvent] = useState(false);
+  const [includeHetero, setIncludeHetero] = useState(false);
+  const res = analysis.massProps?.data;
+  const fmt = (activeFormat || "view-only").toUpperCase();
+  return (
+    <details className="ia-settings" open={Boolean(res)}>
+      <summary>Mass, Rg &amp; Inertia</summary>
+      {!activeId ? (
+        <p>Load a structure first.</p>
+      ) : !activeEditable ? (
+        <p data-testid="inertia-unsupported-notice">
+          Unavailable for view-only {fmt} structures without backend atom records. Load a PDB or mmCIF structure.
+        </p>
+      ) : (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void analysis
+              .inertia(expr.trim() || "all", {
+                include_solvent: includeSolvent,
+                include_hetero: includeHetero,
+              })
+              .catch(analysis.report);
+          }}
+        >
+          <input
+            aria-label="Mass properties selection"
+            placeholder="Selection · all"
+            value={expr}
+            onChange={(e) => setExpr(e.target.value)}
+          />
+          <label>
+            <input
+              type="checkbox"
+              checked={includeSolvent}
+              onChange={(e) => setIncludeSolvent(e.target.checked)}
+            />
+            Include solvent
+          </label>
+          <label>
+            <input
+              type="checkbox"
+              checked={includeHetero}
+              onChange={(e) => setIncludeHetero(e.target.checked)}
+            />
+            Include hetero
+          </label>
+          <button type="submit" disabled={analysis.massPropsBusy} data-testid="inertia-run-btn">
+            {analysis.massPropsBusy ? "Computing…" : "Compute CoM / Rg / Inertia"}
+          </button>
+        </form>
+      )}
+      {res && (
+        <div className="mt-1.5 space-y-0.5 font-mono text-[10px]" data-testid="inertia-summary">
+          <div>
+            {res.mass_weighted ? "CoM" : "Centroid"}: ({res.center_of_mass.map((v) => v.toFixed(2)).join(", ")}) Å
+          </div>
+          <div>Rg: {res.rg.toFixed(2)} Å</div>
+          <div>
+            {res.mass_weighted && res.total_mass != null
+              ? `Mass: ${res.total_mass.toFixed(1)} ${res.mass_unit}`
+              : `Geometric fallback (${res.unknown_mass_count} unknown mass)`}
+          </div>
+          <div>
+            Atoms: {res.atom_count.toLocaleString()}
+            {(res.excluded_solvent > 0 || res.excluded_hetero > 0) &&
+              ` (−${res.excluded_solvent} solv, −${res.excluded_hetero} het)`}
+          </div>
+          <div title={res.principal_axes.map((ax, i) => `e${i + 1}=(${ax.map((v) => v.toFixed(3)).join(", ")})`).join("  ")}>
+            I₁–I₃: [{res.principal_moments.map((v) => v.toFixed(1)).join(", ")}] {res.inertia_unit}
+          </div>
+        </div>
+      )}
+    </details>
+  );
+}
+
+function InteractionsPanel({ analysis, measurements, activeId, activeEditable = true, activeFormat, measuring, onStart }: Props) {
   const { current, selected, commit } = analysis;
   const result = current.find(r => r.kind === selected);
   const local = measurements.filter(m => {
@@ -172,7 +270,7 @@ function InteractionsPanel({ analysis, measurements, activeId, measuring, onStar
           disabled={!activeId || analysis.busy(k)} onChange={() => layer ? analysis.toggle(k) :
             void analysis.run(k, [], {}).catch(analysis.report)} />
         <button aria-pressed={selected === k} onClick={() => analysis.setSelected(k)}>
-          <span style={{ color: categories[k].color }}>┄</span> {categories[k].title}
+          <span className="studio-legend-glyph" style={{ color: categories[k].color }}>┄</span> {categories[k].title}
           <span>{analysis.busy(k) ? "…" : layer?.pairs.length.toLocaleString()}</span>
         </button>
       </div>;
@@ -184,6 +282,12 @@ function InteractionsPanel({ analysis, measurements, activeId, measuring, onStar
     {activeId ? <>
       <Options key={JSON.stringify([selected, result?.selections, result?.options])} analysis={analysis} result={result}/>
       {result && <Results key={selected} analysis={analysis} result={result}/>}
+      <MassInertiaSection
+        analysis={analysis}
+        activeId={activeId}
+        activeEditable={activeEditable}
+        activeFormat={activeFormat}
+      />
     </> : <p>Load a structure to start measuring.</p>}
   </section>;
 }

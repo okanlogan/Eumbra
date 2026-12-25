@@ -1,5 +1,5 @@
 import { memo } from "react";
-import { Eye, EyeOff, Trash2 } from "lucide-react";
+import { Boxes, Eye, EyeOff, Trash2 } from "lucide-react";
 import { deduplicateChains } from "../../lib/chainSelection";
 import { PYMOL_COLOR_GROUPS, getPymolChainColor } from "../../lib/pymolColors";
 import type {
@@ -79,7 +79,7 @@ function ObjectsPanel({
   onZoomSelection,
 }: ObjectsPanelProps) {
   const pillCls =
-    "rounded border border-line bg-raised px-1.5 py-0.5 text-[10px] font-medium text-ink-2 hover:border-copper hover:bg-lift hover:text-ink";
+    "flex h-5 w-5 items-center justify-center rounded-[var(--radius-xs)] font-mono text-[10px] font-semibold text-ink-3 transition-colors hover:bg-lift hover:text-copper-hi";
 
   const selectionList = Object.values(selections).filter((s) => s.residues.length > 0);
 
@@ -87,13 +87,16 @@ function ObjectsPanel({
     <section
       data-testid="objects-panel"
       style={{ height }}
-      className="flex shrink-0 flex-col border-b border-line bg-panel"
+      className="flex shrink-0 flex-col bg-panel"
     >
-      <div className="flex items-center justify-between border-b border-line bg-well px-2.5 py-1.5">
-        <span className="text-[11px] font-medium text-ink-2">
-          Objects
+      <div className="flex h-8 shrink-0 items-center justify-between gap-2 px-3">
+        <span className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-ink-2">
+          <Boxes className="h-3.5 w-3.5 text-copper" />
+          Scene
         </span>
-        <span className="text-[10px] text-ink-3">{objects.length} loaded</span>
+        <span className="rounded-full bg-well px-1.5 py-px font-mono text-[10px] text-ink-3 ring-1 ring-inset ring-hairline">
+          {objects.length} {objects.length === 1 ? "object" : "objects"}
+        </span>
       </div>
 
       {superposeState.active && (
@@ -108,10 +111,12 @@ function ObjectsPanel({
         />
       )}
 
-      <div className="flex-1 overflow-y-auto divide-y divide-line-soft">
+      <div className="flex-1 space-y-px overflow-y-auto px-1.5 pb-1.5">
         {objects.length === 0 && (
-          <div className="px-3 py-4 text-center text-[11px] text-ink-3">
-            No structures loaded. Drop a file or click Open File.
+          <div className="mx-1.5 mt-1 rounded-[var(--radius-md)] border border-dashed border-line px-3 py-5 text-center text-[11px] leading-relaxed text-ink-3">
+            No structures loaded.
+            <br />
+            Drop a file on the viewport or fetch a PDB ID.
           </div>
         )}
 
@@ -241,14 +246,16 @@ function ObjectsPanel({
               data-testid="object-row"
               data-object-name={s.name}
               onClick={() => onSelectActive(s.session_id)}
-              className={`cursor-pointer px-2 py-1 text-[11px] transition-colors ${
-                isActive
-                  ? "bg-lift border-l-[3px] border-l-copper ring-1 ring-inset ring-copper/25"
-                  : "border-l-[3px] border-l-transparent hover:bg-raised"
+              className={`group/obj relative cursor-pointer rounded-[var(--radius-md)] py-1.5 pl-2.5 pr-1.5 text-[11px] transition-colors ${
+                isActive ? "bg-raised ring-1 ring-inset ring-hairline" : "hover:bg-raised/60"
               }`}
             >
+              <span
+                aria-hidden
+                className={`absolute left-0 top-2 bottom-2 w-[2px] rounded-full ${isActive ? "bg-copper" : "bg-transparent"}`}
+              />
               <div className="flex items-center justify-between gap-1">
-                <div className="flex min-w-0 items-center gap-1.5">
+                <div className="flex min-w-0 items-center gap-2">
                   <button
                     type="button"
                     title={obj.visible ? "Hide object" : "Show object"}
@@ -256,12 +263,14 @@ function ObjectsPanel({
                       e.stopPropagation();
                       onToggleVisible(s.session_id);
                     }}
-                    className={obj.visible ? "text-ok hover:text-ink" : "text-ink-3 hover:text-ink-2"}
+                    className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-[var(--radius-xs)] hover:bg-lift ${
+                      obj.visible ? "text-ink-2 hover:text-ink" : "text-ink-3/60 hover:text-ink-2"
+                    }`}
                   >
                     {obj.visible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
                   </button>
                   <span
-                    className="h-2 w-2 shrink-0 rounded-full border border-white/20"
+                    className="h-2.5 w-2.5 shrink-0 rounded-[3px] ring-1 ring-white/15"
                     style={{ backgroundColor: obj.baseColor }}
                     title={`Object color (${obj.baseColor})`}
                   />
@@ -274,19 +283,21 @@ function ObjectsPanel({
                     {s.name}
                   </span>
                   {s.edited && (
-                    <span className="border border-warn/30 bg-warn/10 px-1 text-[10px] text-warn">
+                    <span className="shrink-0 rounded-full bg-warn/10 px-1.5 text-[9px] font-semibold uppercase tracking-wide text-warn ring-1 ring-inset ring-warn/25">
                       edited
                     </span>
                   )}
                   {!s.editable && (
-                    <span className="border border-line-strong bg-raised px-1 text-[10px] text-ink-2">
+                    <span className="shrink-0 rounded-full bg-well px-1.5 text-[9px] font-semibold uppercase tracking-wide text-ink-3 ring-1 ring-inset ring-hairline">
                       view-only
                     </span>
                   )}
                 </div>
 
                 <div
-                  className="flex shrink-0 items-center gap-0.5"
+                  className={`flex shrink-0 items-center rounded-[var(--radius-sm)] bg-well/70 p-px ring-1 ring-inset ring-hairline-soft transition-opacity ${
+                    isActive ? "opacity-100" : "opacity-60 group-hover/obj:opacity-100"
+                  }`}
                   onClick={(e) => e.stopPropagation()}
                 >
                   <Dropdown title="Action" trigger="A" items={actionItems} align="right" triggerClassName={pillCls} />
@@ -296,7 +307,7 @@ function ObjectsPanel({
                   <Dropdown title="Color" trigger="C" items={colorItems} align="right" triggerClassName={pillCls} />
                 </div>
               </div>
-              <div className="pl-5 text-[10px] leading-tight text-ink-3">
+              <div className="mt-0.5 truncate pl-[46px] font-mono text-[10px] leading-tight text-ink-3">
                 {s.editable
                   ? `${uniqueChains.length} ch${
                       uniqueChainIds.length > 0 && uniqueChainIds.length <= 8
@@ -312,7 +323,7 @@ function ObjectsPanel({
         {selectionList.map((sel) => (
           <div
             key={`sel-${sel.name}`}
-            className="flex items-center justify-between bg-well px-2 py-1 text-[11px]"
+            className="flex items-center justify-between rounded-[var(--radius-md)] bg-copper-wash/50 py-1 pl-2.5 pr-1.5 text-[11px]"
           >
             <div className="flex items-center gap-1.5 min-w-0">
               <button
@@ -336,7 +347,7 @@ function ObjectsPanel({
             <button
               type="button"
               onClick={() => onDeleteSelection(sel.name)}
-              className="text-ink-3 hover:text-danger"
+              className="flex h-5 w-5 items-center justify-center rounded-[var(--radius-xs)] text-ink-3 hover:bg-lift hover:text-danger"
               title="Clear selection"
             >
               <Trash2 className="h-3 w-3" />

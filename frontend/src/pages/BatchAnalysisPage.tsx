@@ -10,6 +10,9 @@ import {
   ChevronRight,
   Download,
   FileArchive,
+  FlaskConical,
+  PanelLeftClose,
+  PanelLeftOpen,
   Files,
   FolderOpen,
   ImageDown,
@@ -22,6 +25,7 @@ import {
   Upload,
 } from "lucide-react";
 import ChartsPanel from "../components/ChartsPanel";
+import { Badge, badgeClass, buttonClass, PageHeader, Segmented, surfaceClass } from "../components/ui";
 import ExpandedPairDetail from "../components/ExpandedPairDetail";
 import {
   cancelJob,
@@ -141,12 +145,12 @@ function localStats(values: (number | null | undefined)[]): MetricStats | null {
 function StepBadge({ n, state }: { n: number; state: "todo" | "active" | "done" }) {
   const cls =
     state === "done"
-      ? "bg-ok/10 text-ok border-ok/30"
+      ? "bg-ok/10 text-ok ring-ok/30"
       : state === "active"
-        ? "bg-copper/25 text-ink border-copper"
-        : "bg-raised text-ink-3 border-line";
+        ? "bg-copper-wash text-copper-hi ring-copper-glow"
+        : "bg-well text-ink-3 ring-hairline";
   return (
-    <span className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full border text-[11px] font-medium ${cls}`}>
+    <span className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full font-mono text-[11px] font-semibold ring-1 ring-inset ${cls}`}>
       {state === "done" ? <CheckCircle2 className="h-3.5 w-3.5" /> : n}
     </span>
   );
@@ -168,13 +172,14 @@ function KpiCard({
   hint?: string;
 }) {
   return (
-    <div className="rounded-lg border border-line bg-panel p-4" title={hint}>
-      <div className="text-[11px] font-medium text-ink-3">{label}</div>
-      <div className={`mt-1 text-xl font-medium tabular-nums ${tone}`}>
+    <div className={surfaceClass("raised", "relative overflow-hidden px-4 py-3")} title={hint}>
+      <span aria-hidden className={`absolute inset-y-3 left-0 w-[2px] rounded-full bg-current ${tone}`} />
+      <div className="text-[10px] font-semibold uppercase tracking-[0.08em] text-ink-3">{label}</div>
+      <div className={`mt-1.5 text-xl font-medium tabular-nums ${tone}`}>
         <Readout value={stats ? fmt(stats.mean, digits, unit) : "—"} />
         <span className="ml-1 text-[10px] font-normal text-ink-3">mean</span>
       </div>
-      <div className="mt-0.5 text-[11px] tabular-nums text-ink-2">
+      <div className="mt-0.5 font-mono text-[10px] tabular-nums text-ink-3">
         {stats ? (
           <>
             median {fmt(stats.median, digits)} · σ {fmt(stats.std, digits)} · n={stats.n}
@@ -199,8 +204,9 @@ const BatchResultRow = memo(function BatchResultRow({
   handleSaveCorrected: (row: PairResult, objective: "rmsd" | "tm") => Promise<void>;
 }) {
   const navigate = useNavigate();
-  const tmMap = row.tm_chain_mapping || row.chain_mapping;
+  const tmMap = row.complex_tm == null ? "" : row.tm_chain_mapping || row.chain_mapping;
   const rmsdMap = row.rmsd_chain_mapping || row.chain_mapping;
+  const mappingLabel = tmMap || (rmsdMap ? `RMSD: ${rmsdMap}` : "—");
   const diverged = Boolean(row.mappings_diverge && rmsdMap && tmMap && rmsdMap !== tmMap);
   const tmBadge =
     row.complex_tm === null
@@ -212,8 +218,12 @@ const BatchResultRow = memo(function BatchResultRow({
           : "text-danger font-medium";
   return (
     <>
-      <tr className="group border-b border-line-soft hover:bg-lift/70">
-        <td className="sticky left-0 z-10 w-8 min-w-[32px] bg-panel px-2 py-2 group-hover:bg-lift">
+      <tr className={`group border-b border-hairline-soft transition-colors hover:bg-raised ${isOpen ? "bg-raised" : ""}`}>
+        <td
+          className={`sticky left-0 z-10 w-8 min-w-[32px] px-2 py-2 group-hover:bg-raised ${
+            isOpen ? "bg-raised shadow-[inset_2px_0_0_var(--color-copper)]" : "bg-panel"
+          }`}
+        >
           {showPerChain && row.chains.length > 0 && (
             <button
               type="button"
@@ -223,7 +233,9 @@ const BatchResultRow = memo(function BatchResultRow({
                   [row.pair_id]: !prev[row.pair_id],
                 }))
               }
-              className="text-ink-2 hover:text-ink"
+              aria-expanded={isOpen}
+              aria-label={isOpen ? "Collapse per-chain detail" : "Expand per-chain detail"}
+              className={`flex h-5 w-5 items-center justify-center rounded-[var(--radius-xs)] hover:bg-lift ${isOpen ? "text-copper-hi" : "text-ink-3 hover:text-ink"}`}
             >
               {isOpen ? (
                 <ChevronDown className="h-4 w-4" />
@@ -233,7 +245,11 @@ const BatchResultRow = memo(function BatchResultRow({
             </button>
           )}
         </td>
-        <td className="sticky left-8 z-10 min-w-[88px] whitespace-nowrap border-r border-line/70 bg-panel px-2 py-2 font-mono font-medium text-ink group-hover:bg-lift">
+        <td
+          className={`sticky left-8 z-10 min-w-[88px] whitespace-nowrap border-r border-hairline px-2 py-2 font-mono font-medium text-ink group-hover:bg-raised ${
+            isOpen ? "bg-raised" : "bg-panel"
+          }`}
+        >
           <button
             type="button"
             onClick={() =>
@@ -251,7 +267,7 @@ const BatchResultRow = memo(function BatchResultRow({
         </td>
         <td className="px-2 py-2 tabular-nums text-ink">
           {row.status === "error" ? (
-            <span className="text-danger">Error</span>
+            <span className={badgeClass("danger")}>Error</span>
           ) : (
             <>
               <div className="whitespace-nowrap font-medium">
@@ -269,7 +285,14 @@ const BatchResultRow = memo(function BatchResultRow({
           )}
         </td>
         <td className={`px-2 py-2 whitespace-nowrap tabular-nums ${tmBadge}`}>
-          {row.complex_tm?.toFixed(3) ?? "—"}
+          {row.complex_tm != null ? (
+            <span className="inline-flex items-center gap-1.5">
+              <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-current" />
+              {row.complex_tm.toFixed(3)}
+            </span>
+          ) : (
+            "—"
+          )}
         </td>
         <td
           className="px-2 py-2 whitespace-nowrap tabular-nums font-medium text-teal-300"
@@ -308,10 +331,17 @@ const BatchResultRow = memo(function BatchResultRow({
         </td>
         <td
           className="max-w-[180px] truncate px-2 py-2 font-mono text-[11px] text-ink-2"
-          title={row.status === "error" ? row.error || "" : diverged ? `TM: ${tmMap} | RMSD: ${rmsdMap}` : tmMap}
+          title={row.status === "error" ? row.error || "" : diverged ? `TM: ${tmMap} | RMSD: ${rmsdMap}` : mappingLabel}
         >
           {row.status === "error" ? (
             <span className="text-danger">{row.error}</span>
+          ) : row.topology && row.topology.status !== "topology_match" ? (
+            <div className="flex min-w-0 items-center gap-1.5" title={`${row.topology.label}${row.topology.swaps ? ` · ${row.topology.swaps}` : ""}`}>
+              <span className={badgeClass(row.topology.status === "chain_ids_swapped" ? "warn" : "danger")}>
+                {row.topology.status === "chain_ids_swapped" ? "IDs swapped" : "Quaternary ≠"}
+              </span>
+              <span className="truncate">{diverged ? `TM: ${tmMap} | RMSD: ${rmsdMap}` : mappingLabel}</span>
+            </div>
           ) : diverged ? (
             <div
               className="space-y-0.5 leading-tight"
@@ -325,7 +355,7 @@ const BatchResultRow = memo(function BatchResultRow({
               </div>
             </div>
           ) : (
-            tmMap
+            mappingLabel
           )}
         </td>
         <td className="px-2 py-2 whitespace-nowrap text-right">
@@ -337,7 +367,7 @@ const BatchResultRow = memo(function BatchResultRow({
                   `/?job_id=${encodeURIComponent(jobId)}&pair_id=${encodeURIComponent(row.pair_id)}&pdb_id=${encodeURIComponent(row.pdb_id)}`
                 )
               }
-              className="inline-flex items-center gap-1 rounded bg-raised px-2 py-1 text-[11px] font-medium text-copper-hi hover:bg-copper-lo hover:text-ink"
+              className="inline-flex h-6 items-center gap-1 rounded-[var(--radius-sm)] px-2 text-[11px] font-medium text-copper-hi ring-1 ring-inset ring-hairline hover:bg-copper-wash hover:ring-copper-glow"
             >
               <Box className="h-3 w-3" />
               View
@@ -346,7 +376,7 @@ const BatchResultRow = memo(function BatchResultRow({
         </td>
       </tr>
       {isOpen && showPerChain && (
-        <tr className="bg-canvas">
+        <tr className="bg-well shadow-[inset_2px_0_0_var(--color-copper)]">
           <td colSpan={12} className="px-4 py-3">
             <ExpandedPairDetail
               row={row}
@@ -385,6 +415,7 @@ export default function BatchAnalysisPage() {
   const [sampleAvailable, setSampleAvailable] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [scrollEdge, setScrollEdge] = useState<{ left: boolean; right: boolean }>({ left: false, right: false });
+  const [setupCollapsed, setSetupCollapsed] = useState(false);
 
   // Step 1 / 2 state
   const [source, setSource] = useState<BatchSourcePayload | null>(null);
@@ -765,9 +796,14 @@ export default function BatchAnalysisPage() {
   // Elapsed/ETA updates do not need to walk the table or create row elements.
   const tableRows = useMemo(() => groupedResults.map((group) => (
     <Fragment key={group.category}>
-      <tr className="border-y border-line bg-raised">
-        <td colSpan={12} className="px-3 py-2 text-xs font-medium text-copper-hi">
-          {group.category} ({group.items.length})
+      <tr className="border-y border-hairline bg-well">
+        <td colSpan={12} className="px-3 py-1.5">
+          <span className="sticky left-3 inline-flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[0.08em] text-copper-hi">
+            {group.category}
+            <span className="rounded-full bg-copper-wash px-1.5 font-mono text-[10px] normal-case tracking-normal text-copper-soft">
+              {group.items.length}
+            </span>
+          </span>
         </td>
       </tr>
       {group.items.map(row => (
@@ -783,9 +819,9 @@ export default function BatchAnalysisPage() {
         />
       ))}
       {/* Category Averages Row */}
-      <tr className="border-b border-line bg-well text-[11px] font-medium text-ink-2">
-        <td className="sticky left-0 z-10 w-8 min-w-[32px] bg-well px-2 py-2" />
-        <td className="sticky left-8 z-10 whitespace-nowrap border-r border-line/70 bg-well px-2 py-2 text-ink-3">
+      <tr className="border-b border-hairline bg-panel text-[11px] font-medium text-ink-2">
+        <td className="sticky left-0 z-10 w-8 min-w-[32px] bg-panel px-2 py-2" />
+        <td className="sticky left-8 z-10 whitespace-nowrap border-r border-hairline bg-panel px-2 py-2 text-[10px] uppercase tracking-[0.06em] text-ink-3">
           Category Average
         </td>
         <td className="px-2 py-2" />
@@ -852,9 +888,6 @@ export default function BatchAnalysisPage() {
   const step1State: "active" | "done" = preview?.pairs.length || job ? "done" : "active";
   const step2State: "todo" | "active" | "done" = job ? "done" : preview?.pairs.length ? "active" : "todo";
   const step3State: "todo" | "active" | "done" = job ? (running ? "active" : "done") : "todo";
-  const card = "rounded-lg border border-line bg-panel";
-  const btn =
-    "flex items-center gap-1.5 rounded-lg border border-line bg-raised px-3 py-2 text-xs font-medium text-ink hover:border-copper hover:bg-lift disabled:opacity-50";
   const previewCategories = useMemo(() => {
     const m = new Map<string, number>();
     for (const p of preview?.pairs || []) m.set(p.category, (m.get(p.category) || 0) + 1);
@@ -866,35 +899,72 @@ export default function BatchAnalysisPage() {
     return tms.length ? (tms.filter((v) => v > 0.5).length / tms.length) * 100 : null;
   }, [job?.results]);
 
+  const jobStatusBadge = job ? (
+    running ? (
+      <Badge tone="copper" dot>Running</Badge>
+    ) : job.status === "completed" ? (
+      <Badge tone="ok" dot>Complete</Badge>
+    ) : job.status === "cancelled" ? (
+      <Badge tone="warn" dot>Cancelled</Badge>
+    ) : (
+      <Badge tone="danger" dot>Failed</Badge>
+    )
+  ) : preview?.pairs.length ? (
+    <Badge tone="copper">Ready to run</Badge>
+  ) : (
+    <Badge>Setup</Badge>
+  );
+  const dropHandlers = {
+    onDragOver: (e: React.DragEvent) => {
+      e.preventDefault();
+      setDragOver(true);
+    },
+    onDragLeave: () => setDragOver(false),
+    onDrop: handleDrop,
+  };
+  const steps: Array<[number, string, "todo" | "active" | "done"]> = [
+    [1, "Dataset", step1State],
+    [2, "Metrics & alignment", step2State],
+    [3, "Results dashboard", step3State],
+  ];
+  const metricGroups: Array<[string, number, string]> = [
+    ["Pair", 2, ""],
+    ["Assembly", 1, ""],
+    ["TM-score", 2, "bg-emerald-400"],
+    ["lDDT", 1, "bg-teal-300"],
+    ["RMSD", 2, "bg-sky-400"],
+    ["Interface SASA", 2, "bg-violet-300"],
+    ["Mapping", 2, ""],
+  ];
+
   return (
-    <div className="mx-auto max-w-[1440px] space-y-5 p-6">
-      <header className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-medium tracking-tight text-ink">Structural Benchmark &amp; Batch Analysis</h1>
-          <p className="text-xs text-ink-2">
-            Native vs Model pairing · USalign TM-score · float64 Kabsch RMSD · Cα-lDDT · Shrake-Rupley interface ΔSASA
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          {(job || preview) && !running && (
-            <button type="button" onClick={startOver} className={btn} data-testid="benchmark-new-btn">
-              <RotateCcw className="h-3.5 w-3.5" /> New benchmark
-            </button>
-          )}
-          {job && job.results.length > 0 && (
+    <div className="flex min-h-full flex-col gap-4 p-5">
+      <PageHeader
+        icon={<FlaskConical />}
+        title="Structural Benchmark"
+        status={jobStatusBadge}
+        subtitle="Native vs Model pairing · USalign TM-score · float64 Kabsch RMSD · Cα-lDDT · Shrake-Rupley interface ΔSASA"
+        actions={
+          <>
+            {(job || preview) && !running && (
+              <button type="button" onClick={startOver} className={buttonClass("secondary", "md")} data-testid="benchmark-new-btn">
+                <RotateCcw className="h-3.5 w-3.5" /> New benchmark
+              </button>
+            )}
+            {job && job.results.length > 0 && (
             <div className="relative" ref={exportMenuRef}>
               <button
                 type="button"
                 data-testid="batch-export-btn"
                 onClick={() => setExportMenuOpen((v) => !v)}
-                className="flex items-center gap-1.5 rounded-md border border-line bg-raised px-3.5 py-2 text-xs font-medium text-ink transition-colors hover:bg-lift"
+                className={buttonClass("primary", "md")}
               >
                 <Download className="h-3.5 w-3.5" />
                 Export
                 <ChevronDown className="h-3.5 w-3.5" />
               </button>
               {exportMenuOpen && (
-                <div className="absolute right-0 z-30 mt-1.5 w-60 rounded-lg border border-line bg-panel py-1 text-xs shadow-lg shadow-black/40">
+                <div className="absolute right-0 z-30 mt-1.5 w-60 rounded-[var(--radius-md)] bg-panel py-1 text-xs shadow-[var(--shadow-float)]">
                   <div className="px-3 py-1 text-[10px] font-medium text-ink-3">Data</div>
                   {(
                     [
@@ -932,137 +1002,107 @@ export default function BatchAnalysisPage() {
                 </div>
               )}
             </div>
-          )}
+            )}
+          </>
+        }
+      />
+
+      {pollNotice && <p role="status" className="text-xs text-warn">{pollNotice}</p>}
+      {errorMsg && (
+        <div className="flex items-center gap-2 rounded-[var(--radius-md)] bg-danger-wash px-4 py-2.5 text-xs text-ink ring-1 ring-inset ring-danger-line/60">
+          <AlertTriangle className="h-4 w-4 shrink-0 text-danger" />
+          <span>{errorMsg}</span>
         </div>
-      </header>
+      )}
+      {exportNote && (
+        <div className="rounded-[var(--radius-md)] bg-ok/10 px-4 py-2 text-xs text-ok ring-1 ring-inset ring-ok/30">{exportNote}</div>
+      )}
 
-      {/* Stepper */}
-      <ol className="flex flex-wrap items-center gap-3 text-xs" aria-label="Benchmark steps">
-        {(
-          [
-            [1, "Dataset", step1State],
-            [2, "Metrics & alignment", step2State],
-            [3, "Results dashboard", step3State],
-          ] as Array<[number, string, "todo" | "active" | "done"]>
-        ).map(([n, label, state], i) => (
-          <li key={n} className="flex items-center gap-2">
-            <StepBadge n={n} state={state} />
-            <span className={state === "todo" ? "text-ink-3" : "text-ink"}>{label}</span>
-            {i < 2 && <span className="mx-1 h-px w-8 bg-line" />}
-          </li>
-        ))}
-      </ol>
-
-      {/* Step 1: dataset */}
-      {!job && (
-        <section
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragOver(true);
-          }}
-          onDragLeave={() => setDragOver(false)}
-          onDrop={handleDrop}
-          className={`rounded-lg border-2 border-dashed p-5 transition ${
-            dragOver ? "border-copper bg-copper/[0.14]" : "border-line bg-panel"
+      {!job ? (
+        /* ---------------- Setup: 320px collapsible pane + preview canvas ---------------- */
+        <div
+          className={`grid flex-1 items-start gap-4 ${
+            setupCollapsed ? "grid-cols-[48px_minmax(0,1fr)]" : "grid-cols-[320px_minmax(0,1fr)]"
           }`}
-          data-testid="benchmark-step-dataset"
         >
-          <div className="flex flex-col items-center justify-between gap-4 md:flex-row">
-            <div className="flex items-center gap-3.5">
-              <div className="flex h-11 w-11 items-center justify-center rounded-lg bg-copper/[0.18] text-copper">
-                {previewing ? <Loader2 className="h-5 w-5 animate-spin" /> : <Upload className="h-5 w-5" />}
-              </div>
-              <div>
-                <div className="text-sm font-medium text-ink">
-                  {previewing ? "Reading dataset and matching pairs…" : "1 · Drop an archive, folder or Native/Model pair"}
-                </div>
-                <div className="text-xs text-ink-2">
-                  {SUPPORTED_BATCH_FORMATS_TEXT} • {SUPPORTED_ARCHIVES_TEXT} (nested archives OK) • fold_/AF models matched by PDB ID
-                </div>
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <button type="button" disabled={previewing} onClick={handleChooseArchive} className={btn}>
-                <FileArchive className="h-3.5 w-3.5 text-ink-3" /> Archive
-              </button>
-              <button type="button" disabled={previewing} onClick={handleChooseFolder} className={btn}>
-                <FolderOpen className="h-3.5 w-3.5 text-copper-hi" /> Folder
-              </button>
-              <button type="button" disabled={previewing} onClick={handleChooseTwoFiles} className={btn}>
-                <Files className="h-3.5 w-3.5 text-ink-3" /> Files
-              </button>
-              {sampleAvailable && (
+          <aside
+            data-testid="benchmark-setup-pane"
+            className={surfaceClass("panel", "sticky top-0 flex max-h-[calc(100vh-120px)] flex-col overflow-hidden")}
+          >
+            {setupCollapsed ? (
+              <div className="flex flex-col items-center gap-3 py-3">
                 <button
                   type="button"
-                  disabled={previewing}
-                  onClick={() => void loadPreview({ source_type: "sample" })}
-                  className="flex items-center gap-1.5 rounded-lg bg-copper-lo px-3.5 py-2 text-xs font-medium text-ink hover:bg-copper-md disabled:opacity-50"
+                  onClick={() => setSetupCollapsed(false)}
+                  title="Expand run setup"
+                  aria-label="Expand run setup"
+                  className="flex h-7 w-7 items-center justify-center rounded-[var(--radius-sm)] text-ink-3 hover:bg-raised hover:text-ink"
                 >
-                  <Sparkles className="h-3.5 w-3.5" /> Sample (Part III.zip)
+                  <PanelLeftOpen className="h-4 w-4" />
                 </button>
-              )}
-            </div>
-          </div>
-
-          {preview && (
-            <div className="mt-4 space-y-3" data-testid="benchmark-preview">
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <span className="font-medium text-ink">{preview.source_label}</span>
-                <span className="rounded-full bg-ok/10 px-2 py-0.5 text-ok">{preview.pairs.length} matched pairs</span>
-                {preview.unpaired.length > 0 && (
-                  <span className="rounded-full bg-warn/10 px-2 py-0.5 text-warn">{preview.unpaired.length} unpaired</span>
-                )}
-                {preview.ignored.length > 0 && (
-                  <span className="rounded-full bg-line px-2 py-0.5 text-ink-2">{preview.ignored.length} ignored</span>
-                )}
-                {previewCategories.map(([cat, n]) => (
-                  <span key={cat} className="rounded border border-line px-1.5 py-0.5 text-[11px] text-copper-hi">
-                    {cat} · {n}
+                {steps.map(([n, label, state]) => (
+                  <span key={n} title={label}>
+                    <StepBadge n={n} state={state} />
                   </span>
                 ))}
               </div>
-              {preview.pairs.length > 0 && (
-                <div className="max-h-56 overflow-auto rounded-lg border border-line bg-canvas">
-                  <table className="w-full text-left text-[11px]">
-                    <thead className="sticky top-0 bg-well text-ink-3">
-                      <tr>
-                        <th className="px-3 py-1.5">Category</th>
-                        <th className="px-3 py-1.5">PDB ID</th>
-                        <th className="px-3 py-1.5">Native</th>
-                        <th className="px-3 py-1.5">Model</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {preview.pairs.map((p) => (
-                        <tr key={p.pair_id} className="border-t border-line-soft">
-                          <td className="px-3 py-1 text-copper-hi">{p.category}</td>
-                          <td className="px-3 py-1 font-mono font-medium text-ink">{p.pdb_id}</td>
-                          <td className="px-3 py-1 font-mono text-ink-2" title={p.native_path}>{p.native}</td>
-                          <td className="px-3 py-1 font-mono text-ink-2" title={p.model_path}>{p.model}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+            ) : (
+              <>
+                <div className="flex h-10 shrink-0 items-center justify-between border-b border-hairline px-3">
+                  <span className="text-[10px] font-semibold uppercase tracking-[0.08em] text-ink-2">Run setup</span>
+                  <button
+                    type="button"
+                    onClick={() => setSetupCollapsed(true)}
+                    title="Collapse run setup"
+                    aria-label="Collapse run setup"
+                    className="flex h-6 w-6 items-center justify-center rounded-[var(--radius-sm)] text-ink-3 hover:bg-raised hover:text-ink"
+                  >
+                    <PanelLeftClose className="h-3.5 w-3.5" />
+                  </button>
                 </div>
-              )}
-              {(preview.unpaired.length > 0 || preview.ignored.length > 0) && (
-                <details className="text-[11px] text-ink-2">
-                  <summary className="cursor-pointer text-warn">Files that will not be analysed</summary>
-                  {preview.unpaired.length > 0 && (
-                    <div className="mt-1">
-                      <span className="text-warn">Unpaired:</span> {preview.unpaired.join(", ")}
-                    </div>
-                  )}
-                  {preview.ignored.length > 0 && (
-                    <div className="mt-0.5">
-                      <span className="text-ink-3">Ignored (no coordinates / unsupported):</span> {preview.ignored.join(", ")}
-                    </div>
-                  )}
-                </details>
-              )}
-            </div>
-          )}
 
+                <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-3">
+                  {/* Step 1: dataset */}
+                  <section
+                    {...dropHandlers}
+                    className={`space-y-3 rounded-[var(--radius-md)] border border-dashed p-3 transition-colors ${
+                      dragOver ? "border-copper bg-copper-wash" : "border-line bg-well"
+                    }`}
+                    data-testid="benchmark-step-dataset"
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <StepBadge n={1} state={step1State} />
+                      <div className="min-w-0">
+                        <div className="text-[12px] font-medium text-ink">
+                          {previewing ? "Reading dataset and matching pairs…" : "Dataset"}
+                        </div>
+                        <div className="mt-0.5 text-[10px] leading-snug text-ink-3">
+                          Drop an archive, folder or Native/Model pair. {SUPPORTED_BATCH_FORMATS_TEXT} • {SUPPORTED_ARCHIVES_TEXT} (nested archives OK) • fold_/AF models matched by PDB ID
+                        </div>
+                      </div>
+                      {previewing && <Loader2 className="ml-auto h-4 w-4 shrink-0 animate-spin text-copper" />}
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <button type="button" disabled={previewing} onClick={handleChooseArchive} className={buttonClass("secondary", "sm", "w-full")}>
+                        <FileArchive className="h-3.5 w-3.5 text-ink-3" /> Archive
+                      </button>
+                      <button type="button" disabled={previewing} onClick={handleChooseFolder} className={buttonClass("secondary", "sm", "w-full")}>
+                        <FolderOpen className="h-3.5 w-3.5 text-copper-hi" /> Folder
+                      </button>
+                      <button type="button" disabled={previewing} onClick={handleChooseTwoFiles} className={buttonClass("secondary", "sm", "w-full")}>
+                        <Files className="h-3.5 w-3.5 text-ink-3" /> Files
+                      </button>
+                    </div>
+                    {sampleAvailable && (
+                      <button
+                        type="button"
+                        disabled={previewing}
+                        onClick={() => void loadPreview({ source_type: "sample" })}
+                        className={buttonClass("ghost", "sm", "w-full ring-1 ring-inset ring-hairline")}
+                      >
+                        <Sparkles className="h-3.5 w-3.5 text-copper" /> Sample (Part III.zip)
+                      </button>
+                    )}
           <input
             ref={archiveInputRef}
             type="file"
@@ -1099,22 +1139,24 @@ export default function BatchAnalysisPage() {
               e.target.value = "";
             }}
           />
-        </section>
-      )}
+                  </section>
 
-      {/* Step 2: metrics */}
-      {!job && preview && preview.pairs.length > 0 && (
-        <section className={`${card} space-y-3 p-5 text-xs`} data-testid="benchmark-step-metrics">
-          <div className="text-sm font-medium text-ink">2 · Metrics &amp; alignment</div>
-          <div className="grid grid-cols-1 gap-2 md:grid-cols-2 lg:grid-cols-4">
+                  {/* Step 2: metrics */}
+                  {preview && preview.pairs.length > 0 && (
+                    <section className="space-y-2.5 text-xs" data-testid="benchmark-step-metrics">
+                      <div className="flex items-center gap-2.5">
+                        <StepBadge n={2} state={step2State} />
+                        <span className="text-[12px] font-medium text-ink">Metrics &amp; alignment</span>
+                      </div>
+                      <div className="space-y-1.5">
             {METRIC_OPTIONS.map((m) => {
               const disabled = m.locked || (m.id === "tm" && usalignFound === false);
               const checked = m.locked || metrics.has(m.id);
               return (
                 <label
                   key={m.id}
-                  className={`flex cursor-pointer items-start gap-2 rounded-lg border px-3 py-2.5 ${
-                    checked && !disabled ? "border-copper/70 bg-copper-lo/15" : "border-line bg-raised"
+                  className={`flex cursor-pointer items-start gap-2.5 rounded-[var(--radius-md)] px-3 py-2 ring-1 ring-inset transition-colors ${
+                    checked && !disabled ? "bg-copper-wash ring-copper-glow" : "bg-raised ring-hairline hover:bg-lift"
                   } ${disabled ? "cursor-default opacity-70" : ""}`}
                   title={m.hint}
                 >
@@ -1126,188 +1168,300 @@ export default function BatchAnalysisPage() {
                     onChange={() => toggleMetric(m.id)}
                   />
                   <span>
-                    <span className="block font-medium text-ink">{m.label}</span>
-                    <span className="block text-[11px] text-ink-3">
+                    <span className="block text-[12px] font-medium text-ink">{m.label}</span>
+                    <span className="block text-[10px] leading-snug text-ink-3">
                       {m.id === "tm" && usalignFound === false ? "Bundled USalign binary unavailable" : m.hint}
                     </span>
                   </span>
                 </label>
               );
             })}
-          </div>
-          <label className="flex items-center gap-2 text-ink">
-            <input type="checkbox" className="h-3.5 w-3.5 accent-copper" checked={showPerChain} onChange={(e) => setShowPerChain(e.target.checked)} />
-            Per-chain breakdown (per-chain lists and expandable chain rows)
-          </label>
-          <button
-            type="button"
-            onClick={() => void runBenchmark()}
-            disabled={busy}
-            data-testid="benchmark-run-btn"
-            className="flex items-center gap-1.5 rounded-lg bg-copper-lo px-4 py-2 font-medium text-ink hover:bg-copper-md disabled:opacity-50"
-          >
-            <Play className="h-3.5 w-3.5" /> Run benchmark on {preview.pairs.length} pair{preview.pairs.length > 1 ? "s" : ""}
-          </button>
-        </section>
-      )}
+                      </div>
+                      <label className="flex items-center gap-2 px-1 text-[11px] text-ink-2">
+                        <input type="checkbox" className="h-3.5 w-3.5 accent-copper" checked={showPerChain} onChange={(e) => setShowPerChain(e.target.checked)} />
+                        Per-chain breakdown
+                      </label>
+                    </section>
+                  )}
+                </div>
 
-      {pollNotice && <p role="status" className="text-xs text-warn">{pollNotice}</p>}
-      {errorMsg && (
-        <div className="flex items-center gap-2 rounded-lg border border-danger-line/60 bg-danger-wash px-4 py-3 text-xs text-ink">
-          <AlertTriangle className="h-4 w-4 shrink-0 text-danger" />
-          <span>{errorMsg}</span>
+                {preview && preview.pairs.length > 0 && (
+                  <div className="shrink-0 border-t border-hairline p-3">
+                    <button
+                      type="button"
+                      onClick={() => void runBenchmark()}
+                      disabled={busy}
+                      data-testid="benchmark-run-btn"
+                      className={buttonClass("primary", "md", "w-full")}
+                    >
+                      <Play className="h-3.5 w-3.5" /> Run benchmark on {preview.pairs.length} pair{preview.pairs.length > 1 ? "s" : ""}
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+          </aside>
+
+          {/* Preview canvas (doubles as a large drop target before a dataset is chosen). */}
+          {preview ? (
+            <section className={surfaceClass("panel", "overflow-hidden")} data-testid="benchmark-preview">
+              <div className="flex flex-wrap items-center gap-2 border-b border-hairline px-4 py-2.5 text-xs">
+                <span className="font-medium text-ink">{preview.source_label}</span>
+                <Badge tone="ok">{preview.pairs.length} matched pairs</Badge>
+                {preview.unpaired.length > 0 && <Badge tone="warn">{preview.unpaired.length} unpaired</Badge>}
+                {preview.ignored.length > 0 && <Badge>{preview.ignored.length} ignored</Badge>}
+                <span className="ml-auto flex flex-wrap items-center gap-1">
+                  {previewCategories.map(([cat, n]) => (
+                    <Badge key={cat} tone="copper">
+                      {cat} · {n}
+                    </Badge>
+                  ))}
+                </span>
+              </div>
+              {preview.pairs.length > 0 && (
+                <div className="max-h-[calc(100vh-260px)] overflow-auto">
+                  <table className="w-full text-left text-[11px]">
+                    <thead className="sticky top-0 bg-raised text-[10px] uppercase tracking-[0.06em] text-ink-3">
+                      <tr>
+                        <th className="px-3 py-1.5">Category</th>
+                        <th className="px-3 py-1.5">PDB ID</th>
+                        <th className="px-3 py-1.5">Native</th>
+                        <th className="px-3 py-1.5">Model</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {preview.pairs.map((p) => (
+                        <tr key={p.pair_id} className="border-t border-hairline-soft hover:bg-raised">
+                          <td className="px-3 py-1 text-copper-hi">{p.category}</td>
+                          <td className="px-3 py-1 font-mono font-medium text-ink">{p.pdb_id}</td>
+                          <td className="px-3 py-1 font-mono text-ink-2" title={p.native_path}>{p.native}</td>
+                          <td className="px-3 py-1 font-mono text-ink-2" title={p.model_path}>{p.model}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+              <div className="px-4 py-2">
+              {(preview.unpaired.length > 0 || preview.ignored.length > 0) && (
+                <details className="text-[11px] text-ink-2">
+                  <summary className="cursor-pointer text-warn">Files that will not be analysed</summary>
+                  {preview.unpaired.length > 0 && (
+                    <div className="mt-1">
+                      <span className="text-warn">Unpaired:</span> {preview.unpaired.join(", ")}
+                    </div>
+                  )}
+                  {preview.ignored.length > 0 && (
+                    <div className="mt-0.5">
+                      <span className="text-ink-3">Ignored (no coordinates / unsupported):</span> {preview.ignored.join(", ")}
+                    </div>
+                  )}
+                </details>
+              )}
+              </div>
+            </section>
+          ) : (
+            <section
+              {...dropHandlers}
+              className={`flex min-h-[420px] flex-col items-center justify-center gap-5 rounded-[var(--radius-lg)] border border-dashed p-8 text-center transition-colors ${
+                dragOver ? "border-copper bg-copper-wash" : "border-line bg-panel/60"
+              }`}
+            >
+              <span className="flex h-12 w-12 items-center justify-center rounded-[var(--radius-lg)] bg-copper-wash text-copper-hi ring-1 ring-inset ring-copper-glow">
+                {previewing ? <Loader2 className="h-5 w-5 animate-spin" /> : <Upload className="h-5 w-5" />}
+              </span>
+              <div>
+                <div className="text-sm font-medium text-ink">Drop a benchmark dataset here</div>
+                <div className="mt-1 max-w-md text-xs text-ink-3">
+                  Archives, folders or a Native/Model pair. Matched pairs are previewed here before you run.
+                </div>
+              </div>
+              <ol className="flex flex-wrap items-center justify-center gap-3 text-xs" aria-label="Benchmark steps">
+                {steps.map(([n, label, state], i) => (
+                  <li key={n} className="flex items-center gap-2">
+                    <StepBadge n={n} state={state} />
+                    <span className={state === "todo" ? "text-ink-3" : "text-ink"}>{label}</span>
+                    {i < 2 && <span className="mx-1 h-px w-8 bg-hairline" />}
+                  </li>
+                ))}
+              </ol>
+            </section>
+          )}
         </div>
-      )}
-      {exportNote && (
-        <div className="rounded-lg border border-ok/30 bg-ok/10 px-4 py-2.5 text-xs text-ok">{exportNote}</div>
-      )}
-
-      {/* Step 3: progress + dashboard */}
-      {job && running && (
-        <section className={`${card} space-y-2 p-4`} data-testid="benchmark-progress">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="flex items-center gap-2 font-medium text-ink">
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-copper" />
-              Analysing {job.source_label}
-              {job.current_item ? ` • last: ${job.current_item}` : ""}
+      ) : (
+        /* ---------------- Results dashboard (full width) ---------------- */
+        <>
+          {/* Run summary: the collapsed setup. */}
+          <section
+            className={surfaceClass("panel", "flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2.5 text-xs")}
+            data-testid={running ? "benchmark-progress" : "benchmark-run-summary"}
+          >
+            <span className="flex min-w-0 items-center gap-2 font-medium text-ink">
+              {running ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-copper" /> : <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-ok" />}
+              <span className="truncate">{running ? `Analysing ${job.source_label}` : job.source_label}</span>
+              {running && job.current_item && <span className="truncate font-normal text-ink-3">• last: {job.current_item}</span>}
             </span>
-            <span className="flex items-center gap-3 tabular-nums text-ink-2">
+            <span className="flex flex-wrap items-center gap-1">
+              {METRIC_OPTIONS.filter((m) => m.locked || metrics.has(m.id)).map((m) => (
+                <Badge key={m.id}>{m.label}</Badge>
+              ))}
+            </span>
+            <span className="ml-auto flex items-center gap-3 font-mono text-[11px] tabular-nums text-ink-2">
               <span>
                 {job.completed} / {job.total} ({progressPct}%)
               </span>
               <span>elapsed {fmtDuration(job.elapsed_sec)}</span>
-              <span>ETA {fmtDuration(job.eta_sec)}</span>
-              <button type="button" onClick={() => void handleCancel()} className="flex items-center gap-1 rounded border border-danger-line/60 px-2 py-0.5 text-danger hover:bg-danger-wash">
-                <Square className="h-3 w-3" /> Cancel
-              </button>
+              {running && <span>ETA {fmtDuration(job.eta_sec)}</span>}
+              {running && (
+                <button type="button" onClick={() => void handleCancel()} className={buttonClass("danger", "xs")}>
+                  <Square className="h-3 w-3" /> Cancel
+                </button>
+              )}
             </span>
-          </div>
-          <div className="h-2 w-full overflow-hidden rounded-sm bg-raised">
-            <div className="h-full w-full origin-left bg-copper transition-transform duration-300 ease-out" style={{ transform: `scaleX(${progressPct / 100})` }} />
-          </div>
-        </section>
-      )}
+            {running && (
+              <div className="h-1 w-full overflow-hidden rounded-full bg-well">
+                <div className="h-full w-full origin-left bg-copper transition-transform duration-300 ease-out" style={{ transform: `scaleX(${progressPct / 100})` }} />
+              </div>
+            )}
+          </section>
 
-      {job && (job.status === "cancelled" || job.status === "failed") && (
-        <div className="rounded-lg border border-warn/30 bg-warn/10 px-4 py-2.5 text-xs text-warn">
-          {job.status === "cancelled"
-            ? `Run cancelled after ${job.completed} of ${job.total} pairs; results below cover the analysed pairs.`
-            : `Run failed: ${job.error || "unknown error"}`}
-        </div>
-      )}
-      {job && job.unpaired.length > 0 && (
-        <div className="rounded-lg border border-warn/30 bg-warn/10 px-4 py-2.5 text-xs text-warn">
-          <span className="font-medium">{job.unpaired.length} unpaired file(s):</span> {job.unpaired.slice(0, 6).join(", ")}
-          {job.unpaired.length > 6 ? "…" : ""}
-        </div>
-      )}
-
-      {job && summary && job.results.length > 0 && (
-        <section className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6" data-testid="benchmark-kpis">
-          <div className={`${card} p-4`}>
-            <div className="text-[11px] font-medium text-ink-3">Pairs</div>
-            <div className="mt-1 text-xl font-medium tabular-nums text-ink">
-              {summary.succeeded}
-              <span className="ml-1 text-xs font-normal text-ink-2">/ {job.total} ok</span>
+          {(job.status === "cancelled" || job.status === "failed") && (
+            <div className="rounded-[var(--radius-md)] bg-warn/10 px-4 py-2 text-xs text-warn ring-1 ring-inset ring-warn/30">
+              {job.status === "cancelled"
+                ? `Run cancelled after ${job.completed} of ${job.total} pairs; results below cover the analysed pairs.`
+                : `Run failed: ${job.error || "unknown error"}`}
             </div>
-            <div className="mt-0.5 text-[11px] tabular-nums">
-              <span className={summary.failed ? "text-danger" : "text-ink-2"}>{summary.failed} failed</span>
-              <span className="text-ink-3"> · </span>
-              <span className="text-warn">{summary.with_warnings} with notes</span>
+          )}
+          {job.unpaired.length > 0 && (
+            <div className="rounded-[var(--radius-md)] bg-warn/10 px-4 py-2 text-xs text-warn ring-1 ring-inset ring-warn/30">
+              <span className="font-medium">{job.unpaired.length} unpaired file(s):</span> {job.unpaired.slice(0, 6).join(", ")}
+              {job.unpaired.length > 6 ? "…" : ""}
             </div>
-          </div>
-          <KpiCard label="Complex TM-score" stats={summary.complex_tm} digits={3} tone="text-copper-hi" />
-          <KpiCard
-            label="Complex RMSD"
-            stats={summary.complex_rmsd}
-            digits={2}
-            unit=" Å"
-            tone="text-sky-400"
-            hint="Full-length Cα RMSD over every sequence-matched residue of the mapped chains after one optimal rigid fit (no outlier pruning)."
-          />
-          <KpiCard label="Complex Cα-lDDT" stats={summary.complex_lddt} digits={3} tone="text-teal-300" />
-          <KpiCard
-            label="Interface ΔSASA"
-            stats={summary.interface_dsasa}
-            digits={0}
-            unit=" Å²"
-            tone="text-violet-300"
-            hint="Model − Native buried interface area (half-BSA). Negative = model buries less surface than the native."
-          />
-          <div className={`${card} p-4`}>
-            <div className="text-[11px] font-medium text-ink-3">Correct topology</div>
-            <div className="mt-1 text-xl font-medium tabular-nums text-ok">{tmPctGood !== null ? `${tmPctGood.toFixed(1)}%` : "—"}</div>
-            <div className="mt-0.5 text-[11px] text-ink-2">{tmPctGood !== null ? "pairs with complex TM > 0.5" : "needs TM-score"}</div>
-          </div>
-        </section>
-      )}
-
-      {job && job.results.length > 0 && (
-        <section className="flex flex-wrap items-center gap-2 text-xs" data-testid="benchmark-toolbar">
-          <div className="flex items-center gap-1.5 rounded-lg border border-line bg-canvas px-2.5 py-1.5">
-            <Search className="h-3.5 w-3.5 text-ink-3" />
-            <input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search PDB ID, category, file, chain…"
-              className="w-56 bg-transparent text-ink placeholder:text-ink-3 focus:outline-none"
-              aria-label="Search results"
-            />
-          </div>
-          {(["all", "ok", "errors", "warnings"] as StatusFilter[]).map((f) => (
-            <button
-              key={f}
-              type="button"
-              onClick={() => setStatusFilter(f)}
-              className={`rounded-lg px-2.5 py-1.5 capitalize ${statusFilter === f ? "bg-copper-lo text-ink" : "border border-line text-ink-2 hover:text-ink"}`}
-            >
-              {f === "ok" ? "Succeeded" : f}
-            </button>
-          ))}
-          <select
-            value={categoryFilter}
-            onChange={(e) => setCategoryFilter(e.target.value)}
-            aria-label="Filter by category"
-            className="rounded-lg border border-line bg-canvas px-2 py-1.5 text-ink"
-          >
-            <option value="all">All categories</option>
-            {categories.map((c) => (
-              <option key={c} value={c}>
-                {c}
-              </option>
-            ))}
-          </select>
-          <label className="ml-1 flex items-center gap-1.5 text-ink-2">
-            <input type="checkbox" className="h-3.5 w-3.5 accent-copper" checked={showPerChain} onChange={(e) => setShowPerChain(e.target.checked)} />
-            Per-chain
-          </label>
-          <span className="ml-auto text-[11px] text-ink-3">
-            {filteredResults.length} of {job.results.length} pairs
-          </span>
-        </section>
-      )}
-
-      {job && job.results.length > 0 && groupedResults.length === 0 && (
-        <div className={`${card} px-4 py-6 text-center text-xs text-ink-3`}>No pairs match the current search / filters.</div>
-      )}
-
-      {groupedResults.length > 0 && (
-        <section className="relative overflow-hidden rounded-lg border border-line bg-panel">
-          {scrollEdge.left && (
-            <div aria-hidden className="pointer-events-none absolute inset-y-0 left-[120px] z-20 w-5 bg-gradient-to-r from-canvas/75 to-transparent" />
           )}
-          {scrollEdge.right && (
-            <div
-              aria-hidden
-              title="Scroll horizontally to see remaining columns"
-              className="pointer-events-none absolute inset-y-0 right-0 z-20 w-7 bg-gradient-to-l from-canvas/95 to-transparent"
-            />
+
+          {summary && job.results.length > 0 && (
+            <section className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6" data-testid="benchmark-kpis">
+              <div className={surfaceClass("raised", "relative overflow-hidden px-4 py-3")}>
+                <span aria-hidden className="absolute inset-y-3 left-0 w-[2px] rounded-full bg-copper" />
+                <div className="text-[10px] font-semibold uppercase tracking-[0.08em] text-ink-3">Pairs</div>
+                <div className="mt-1.5 text-xl font-medium tabular-nums text-ink">
+                  {summary.succeeded}
+                  <span className="ml-1 text-xs font-normal text-ink-3">/ {job.total} ok</span>
+                </div>
+                <div className="mt-0.5 font-mono text-[10px] tabular-nums">
+                  <span className={summary.failed ? "text-danger" : "text-ink-3"}>{summary.failed} failed</span>
+                  <span className="text-ink-3"> · </span>
+                  <span className="text-warn">{summary.with_warnings} with notes</span>
+                </div>
+              </div>
+              <KpiCard label="Complex TM-score" stats={summary.complex_tm} digits={3} tone="text-copper-hi" />
+              <KpiCard
+                label="Complex RMSD"
+                stats={summary.complex_rmsd}
+                digits={2}
+                unit=" Å"
+                tone="text-sky-400"
+                hint="Full-length Cα RMSD over every sequence-matched residue of the mapped chains after one optimal rigid fit (no outlier pruning)."
+              />
+              <KpiCard label="Complex Cα-lDDT" stats={summary.complex_lddt} digits={3} tone="text-teal-300" />
+              <KpiCard
+                label="Interface ΔSASA"
+                stats={summary.interface_dsasa}
+                digits={0}
+                unit=" Å²"
+                tone="text-violet-300"
+                hint="Model − Native buried interface area (half-BSA). Negative = model buries less surface than the native."
+              />
+              <div className={surfaceClass("raised", "relative overflow-hidden px-4 py-3")}>
+                <span aria-hidden className="absolute inset-y-3 left-0 w-[2px] rounded-full bg-ok" />
+                <div className="text-[10px] font-semibold uppercase tracking-[0.08em] text-ink-3">Correct topology</div>
+                <div className="mt-1.5 text-xl font-medium tabular-nums text-ok">{tmPctGood !== null ? `${tmPctGood.toFixed(1)}%` : "—"}</div>
+                <div className="mt-0.5 font-mono text-[10px] text-ink-3">{tmPctGood !== null ? "pairs with complex TM > 0.5" : "needs TM-score"}</div>
+              </div>
+            </section>
           )}
-          <div ref={tableScrollRef} onScroll={updateScrollEdge} className="overflow-x-auto">
-            <table className="min-w-max w-full border-collapse text-left text-xs">
-              <thead>
-                <tr className="border-b border-line bg-well text-ink-2">
-                  <th className="sticky left-0 z-10 w-8 min-w-[32px] bg-well px-2 py-2.5" />
+
+          {job.results.length > 0 && (
+            <section className={surfaceClass("panel", "overflow-hidden")}>
+              {/* Filter / view toolbar, docked to the table. */}
+              <div className="flex flex-wrap items-center gap-2 border-b border-hairline px-3 py-2 text-xs" data-testid="benchmark-toolbar">
+                <div className="flex h-7 items-center gap-1.5 rounded-[var(--radius-md)] bg-well px-2.5 ring-1 ring-inset ring-hairline focus-within:ring-copper-md">
+                  <Search className="h-3.5 w-3.5 text-ink-3" />
+                  <input
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    placeholder="Search PDB ID, category, file, chain…"
+                    className="w-56 bg-transparent text-[12px] text-ink placeholder:text-ink-3 focus:outline-none"
+                    aria-label="Search results"
+                  />
+                </div>
+                <Segmented
+                  ariaLabel="Status filter"
+                  value={statusFilter}
+                  onChange={setStatusFilter}
+                  options={(["all", "ok", "errors", "warnings"] as StatusFilter[]).map((f) => ({
+                    value: f,
+                    label: f === "ok" ? "Succeeded" : f === "all" ? "All" : f === "errors" ? "Errors" : "Warnings",
+                  }))}
+                />
+                <select
+                  value={categoryFilter}
+                  onChange={(e) => setCategoryFilter(e.target.value)}
+                  aria-label="Filter by category"
+                  className="h-7 rounded-[var(--radius-sm)] bg-well px-2 text-[11px] text-ink ring-1 ring-inset ring-hairline focus:outline-none focus:ring-copper-md"
+                >
+                  <option value="all">All categories</option>
+                  {categories.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+                <label className="ml-1 flex items-center gap-1.5 text-[11px] text-ink-2">
+                  <input type="checkbox" className="h-3.5 w-3.5 accent-copper" checked={showPerChain} onChange={(e) => setShowPerChain(e.target.checked)} />
+                  Per-chain
+                </label>
+                <span className="ml-auto font-mono text-[11px] text-ink-3">
+                  {filteredResults.length} of {job.results.length} pairs
+                </span>
+              </div>
+
+              {groupedResults.length === 0 ? (
+                <div className="px-4 py-8 text-center text-xs text-ink-3">No pairs match the current search / filters.</div>
+              ) : (
+                <div className="relative">
+                  {scrollEdge.left && (
+                    <div aria-hidden className="pointer-events-none absolute inset-y-0 left-[120px] z-20 w-5 bg-gradient-to-r from-canvas/75 to-transparent" />
+                  )}
+                  {scrollEdge.right && (
+                    <div
+                      aria-hidden
+                      title="Scroll horizontally to see remaining columns"
+                      className="pointer-events-none absolute inset-y-0 right-0 z-20 w-7 bg-gradient-to-l from-canvas/95 to-transparent"
+                    />
+                  )}
+                  <div ref={tableScrollRef} onScroll={updateScrollEdge} className="overflow-x-auto">
+                    <table className="min-w-max w-full border-collapse text-left text-xs">
+                      <thead>
+                        {/* Column groups */}
+                        <tr className="bg-raised text-[9px] font-semibold uppercase tracking-[0.1em] text-ink-3">
+                          {metricGroups.map(([label, span, dot], i) => (
+                            <th
+                              key={label}
+                              colSpan={span}
+                              className={`px-2 pb-0.5 pt-2 font-semibold whitespace-nowrap ${
+                                i === 0 ? "sticky left-0 z-10 bg-raised" : "border-l border-hairline-soft"
+                              }`}
+                            >
+                              <span className="inline-flex items-center gap-1.5">
+                                {dot && <span aria-hidden className={`h-1.5 w-1.5 rounded-full ${dot}`} />}
+                                {label}
+                              </span>
+                            </th>
+                          ))}
+                        </tr>
+                        <tr className="border-b border-hairline bg-raised text-ink-2">
+                          <th className="sticky left-0 z-10 w-8 min-w-[32px] bg-raised px-2 py-2" />
                   {(
                     [
                       ["pdb_id", "PDB ID"],
@@ -1326,32 +1480,40 @@ export default function BatchAnalysisPage() {
                       aria-sort={sortKey === key ? (sortAsc ? "ascending" : "descending") : "none"}
                       className={
                         key === "pdb_id"
-                          ? "sticky left-8 z-10 min-w-[88px] border-r border-line/70 bg-well px-2 py-2.5 font-medium whitespace-nowrap"
-                          : "px-2 py-2.5 font-medium whitespace-nowrap"
+                          ? "sticky left-8 z-10 min-w-[88px] border-r border-hairline bg-raised px-2 py-2 font-semibold whitespace-nowrap"
+                          : "px-2 py-2 font-semibold whitespace-nowrap"
                       }
                     >
-                      <button type="button" onClick={() => toggleSort(key)} className={`inline-flex items-center gap-1 hover:text-ink ${sortKey === key ? "text-ink" : ""}`}>
+                      <button type="button" onClick={() => toggleSort(key)} className={`inline-flex items-center gap-1 text-[11px] hover:text-ink ${sortKey === key ? "text-copper-hi" : ""}`}>
                         {label}
-                        <ArrowUpDown className={`h-3 w-3 ${sortKey === key ? "text-copper-hi" : "text-ink-3"}`} />
+                        {sortKey === key ? (
+                          <ChevronDown className={`h-3 w-3 text-copper transition-transform ${sortAsc ? "rotate-180" : ""}`} />
+                        ) : (
+                          <ArrowUpDown className="h-3 w-3 text-ink-3/60" />
+                        )}
                       </button>
                     </th>
                   ))}
-                  <th className="px-2 py-2.5 font-medium whitespace-nowrap">Chain Mapping</th>
-                  <th className="px-2 py-2.5 text-right font-medium whitespace-nowrap">3D</th>
-                </tr>
-              </thead>
-              <tbody>
-                {tableRows}
-              </tbody>
-            </table>
-          </div>
-        </section>
-      )}
+                  <th className="px-2 py-2 font-semibold whitespace-nowrap">Chain Mapping</th>
+                          <th className="px-2 py-2 text-right font-semibold whitespace-nowrap">3D</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {tableRows}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
 
-      {job && job.results.some((r) => r.status === "ok") && (
-        <div ref={chartsRef}>
-          <BatchCharts results={job.results} />
-        </div>
+          {job.results.some((r) => r.status === "ok") && (
+            <div ref={chartsRef}>
+              <BatchCharts results={job.results} />
+            </div>
+          )}
+        </>
       )}
     </div>
   );

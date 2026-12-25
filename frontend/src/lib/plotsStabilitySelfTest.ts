@@ -1,9 +1,10 @@
 import {
-  canExportPlot, choosePlotSession, contactScope, CONTOUR_NOTE, CONTACT_CUTOFF,
+  buildRamaUnionContour, canExportPlot, choosePlotSession, contactScope, ramaSelection, ramaBinCenter, CONTACT_CUTOFF,
   hasProfileRows, nextContactCutoff, PlotRequests, profileTrack, RSA_MAX,
   plotCacheKeys, plotLifetime, plotSizeChanged,
 } from "./plotsStability";
 import { parseCommand } from "./commands";
+import { RAMA_CLASSES, type RamachandranPoint } from "../types/api";
 
 function check(condition: boolean, message: string) {
   if (!condition) throw new Error("Plots stability: " + message);
@@ -47,7 +48,35 @@ const chains = [{chain: "A"}, {chain: "A"}, {chain: "B"}, {chain: "C"}];
 check(JSON.stringify(profileTrack(chains, [1, 2, 3, 4])) === "[1,2,null,3,null,4]", "gap indexing");
 check(JSON.stringify(profileTrack(chains, ["a", "b", "c", "d"])) === '["a","b",null,"c",null,"d"]', "aligned hover labels");
 check(!hasProfileRows({ residues: [] }) && hasProfileRows({ residues: chains }), "empty profile");
-check(RSA_MAX === 1.5 && CONTOUR_NOTE === "Contour model: Eumbra approximate", "profile and contour labels");
+check(RSA_MAX === 1.5, "profile range");
+const points: RamachandranPoint[] = RAMA_CLASSES.map((type, seq) => ({
+  type, seq, chain: "A", icode: "", altloc: "", resn: "PRO", omega: 0, phi: -80, psi: 30,
+  score: type === "Cis-Proline" ? 0.0001 : 0.5, region: type === "Cis-Proline" ? "Outlier" : "Favored",
+}));
+const cis = ramaSelection(points, "Cis-Proline");
+check(ramaSelection(points, "All").rows.length === 6 && cis.rows.length === 1 &&
+  cis.outlierPct === "100.00%" && ramaSelection(points, "Trans-Proline").outliers.length === 0,
+  "class statistics and outliers share a denominator");
+check(ramaSelection([], "Glycine").favoredPct === "—", "empty class has no percent");
+check(ramaBinCenter(-180) === -175 && ramaBinCenter(-170) === -165 && ramaBinCenter(180) === 175,
+  "histogram bin edges");
+const union = buildRamaUnionContour(
+  {
+    General: [[0, 0.0005, 0.02]],
+    "Cis-Proline": [[0.0015, 0.002, 0.01]],
+  },
+  {
+    General: { allowed: 0.0005, favored: 0.02 },
+    "Cis-Proline": { allowed: 0.002, favored: 0.02 },
+  },
+);
+check(union !== null && union.allowed === 1 && union.favored === 2, "union contour thresholds");
+// Col 0: outlier in General (0 < 0.0005) AND Cis-Proline (0.0015 < 0.002) -> < 1
+// Col 1: exact allowed boundary in both -> === 1
+// Col 2: favored in General (0.02), allowed in Cis-Proline (0.01) -> === 2 (union favored)
+check(union!.z[0][0] < 1 && union!.z[0][1] === 1 && union!.z[0][2] === 2,
+  "union contour preserves exact outlier/allowed/favored envelope across heterogeneous thresholds");
+check(buildRamaUnionContour({}, {}) === null, "empty union contour returns null");
 
 const keys = plotCacheKeys("A", 1, 0, 0, "CA", "A", "B", 8);
 const revisit = plotCacheKeys("A", 1, 0, 0, "CA", "A", "B", 8);

@@ -34,7 +34,7 @@ function Segmented<T extends string>({
     <div
       data-testid={testId}
       title={title}
-      className={`inline-flex overflow-hidden rounded border border-line ${disabled ? "opacity-40" : ""}`}
+      className={`inline-flex items-center gap-0.5 rounded-[var(--radius-md)] bg-well p-0.5 ring-1 ring-inset ring-hairline ${disabled ? "opacity-40" : ""}`}
     >
       {options.map((o) => {
         const active = o.value === value;
@@ -46,10 +46,10 @@ function Segmented<T extends string>({
             disabled={disabled}
             aria-pressed={active}
             onClick={() => !active && onChange?.(o.value)}
-            className={`px-2 py-0.5 text-[10px] font-medium transition-colors ${
+            className={`h-5 rounded-[var(--radius-sm)] px-2 text-[10px] font-medium transition-colors ${
               active
-                ? o.activeCls || "bg-copper-lo text-ink"
-                : "bg-raised text-ink-2 hover:bg-lift hover:text-ink"
+                ? o.activeCls || "bg-raised text-copper-hi ring-1 ring-inset ring-hairline"
+                : "text-ink-3 hover:text-ink"
             } ${disabled ? "cursor-not-allowed" : ""}`}
           >
             {o.label}
@@ -79,13 +79,13 @@ function StatPill({
     <div
       data-testid={testId}
       title={title}
-      className="min-w-0 rounded border border-lift bg-canvas px-1.5 py-1"
+      className="min-w-0 rounded-[var(--radius-md)] bg-well px-2 py-1.5 shadow-[var(--shadow-inset)]"
     >
-      <div className="flex items-center gap-1 text-[10px] font-medium text-ink-3">
+      <div className="flex items-center gap-1 text-[9px] font-semibold uppercase tracking-[0.06em] text-ink-3">
         <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${accent}`} />
         <span className="truncate">{label}</span>
       </div>
-      <div className="truncate text-[13px] font-medium leading-tight text-ink"><Readout value={value} /></div>
+      <div className="mt-0.5 truncate text-[14px] font-medium leading-tight text-ink"><Readout value={value} /></div>
       {sub && <div className="truncate text-[10px] leading-tight text-ink-3">{sub}</div>}
     </div>
   );
@@ -106,6 +106,7 @@ export default function PairSummaryCard({
 }: PairSummaryCardProps) {
   const m = state.metrics;
   const isChain = state.mode === "chain";
+  const tmUnavailable = state.tmFrameAvailable === false || m?.complexTm == null;
   const sel = isChain ? state.chains[state.chainIdx] : undefined;
   const nChains = state.chains.length;
 
@@ -129,7 +130,7 @@ export default function PairSummaryCard({
     {
       id: "pair-action-switch-frame",
       label: state.frame === "rmsd" ? "Switch to TM Frame (USalign)" : "Switch to RMSD Frame (Kabsch)",
-      disabled: isChain || !onFrameChange,
+      disabled: isChain || tmUnavailable || !onFrameChange,
       onClick: () => onFrameChange?.(state.frame === "rmsd" ? "tm" : "rmsd"),
     },
     {
@@ -157,7 +158,7 @@ export default function PairSummaryCard({
   return (
     <div
       data-testid="pair-summary"
-      className="space-y-1.5 border-b border-line bg-well px-2.5 py-2"
+      className="mx-2 mb-1.5 space-y-2 rounded-[var(--radius-lg)] bg-raised p-2.5 ring-1 ring-inset ring-hairline shadow-[var(--shadow-raised)]"
       title={state.info}
     >
       <div className="flex items-center justify-between gap-2">
@@ -169,7 +170,7 @@ export default function PairSummaryCard({
           title="Pair actions"
           align="right"
           items={actions}
-          triggerClassName="inline-flex items-center gap-0.5 rounded border border-line bg-raised px-1.5 py-0.5 text-[10px] font-medium text-ink-2 hover:border-copper hover:text-ink"
+          triggerClassName="inline-flex h-6 items-center gap-0.5 rounded-[var(--radius-sm)] px-1.5 text-[10px] font-medium text-ink-2 ring-1 ring-inset ring-hairline hover:bg-lift hover:text-ink"
           trigger={
             <span data-testid="pair-actions" className="inline-flex items-center gap-0.5">
               Actions <ChevronDown className="h-3 w-3" />
@@ -227,10 +228,12 @@ export default function PairSummaryCard({
             testId="superpose-frame-toggle"
             value={state.frame}
             onChange={onFrameChange}
-            disabled={isChain || !onFrameChange}
+            disabled={isChain || tmUnavailable || !onFrameChange}
             title={
               isChain
                 ? "Single-chain view uses the per-chain fit"
+                : tmUnavailable
+                ? "TM frame unavailable. Showing the RMSD fit (Kabsch)."
                 : `Superposition frame (cached, no re-computation).\n${mapTitle}`
             }
             options={[
@@ -242,7 +245,7 @@ export default function PairSummaryCard({
             <span
               data-testid="pair-maps-diverge"
               title={`TM and RMSD chain mappings differ — the two frames place chains differently.\n${mapTitle}`}
-              className="rounded border border-warn/30 bg-warn/10 px-1 text-[10px] font-medium text-warn"
+              className="rounded-full bg-warn/10 px-1.5 text-[10px] font-medium text-warn ring-1 ring-inset ring-warn/30"
             >
               maps ≠
             </span>
@@ -255,7 +258,7 @@ export default function PairSummaryCard({
           data-testid="pair-chain-select"
           value={state.chainIdx}
           onChange={(e) => onChainIdxChange(Number(e.target.value))}
-          className="w-full rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink focus:border-copper focus:outline-none"
+          className="h-6 w-full rounded-[var(--radius-sm)] bg-well px-1.5 font-mono text-[11px] text-ink ring-1 ring-inset ring-hairline focus:outline-none focus:ring-copper-md"
         >
           {state.chains.map((cp, idx) => (
             <option key={`${cp.model_chain}-${cp.native_chain}`} value={idx}>

@@ -22,6 +22,7 @@ if str(ROOT) not in sys.path:
 
 from backend.config import APP_VERSION  # noqa: E402
 from backend.core.pdf_manual import generate_command_reference_pdf  # noqa: E402
+from backend.platform_support import usalign_binary_name  # noqa: E402
 
 
 def resolve_release_archive_name(tag: str, platform: str = sys.platform) -> str:
@@ -535,6 +536,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.icons_only:
         return 0
 
+    usalign_name = usalign_binary_name()
+    from backend.engines.usalign_distribution import verify_distribution, verify_packaged_binary
+
+    if not (ROOT / "bin" / usalign_name).is_file():
+        raise RuntimeError(
+            f"bin/{usalign_name} is missing, so the package could not compute TM-scores. "
+            "Compile the pinned USalign source with: "
+            'python -c "from backend.engines.usalign import USALIGN_ENGINE; USALIGN_ENGINE.install(print)"'
+        )
+
+    verify_distribution(ROOT / "bin" / usalign_name)
     frontend_dir = ROOT / "frontend"
     old_pdf = ROOT / "docs" / "Cherry_Command_Reference.pdf"
     if old_pdf.exists():
@@ -597,9 +609,28 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError("Bundled frontend/dist/index.html missing from _internal")
     if not (internal_dir / "docs" / "Eumbra_Command_Reference.pdf").is_file():
         raise RuntimeError("Bundled docs/Eumbra_Command_Reference.pdf missing from _internal")
+    if not (internal_dir / "bin" / usalign_name).is_file():
+        raise RuntimeError(f"Bundled bin/{usalign_name} missing from _internal")
+    verify_packaged_binary(ROOT / "bin" / usalign_name, internal_dir / "bin" / usalign_name)
+    if sys.platform == "darwin":
+        app_bin = ROOT / "dist" / "Eumbra.app" / "Contents" / "Frameworks" / "bin"
+        verify_packaged_binary(ROOT / "bin" / usalign_name, app_bin / usalign_name)
     blosum62 = internal_dir / "Bio" / "Align" / "substitution_matrices" / "data" / "BLOSUM62"
     if not blosum62.is_file():
         raise RuntimeError(f"Bundled Biopython substitution matrix missing from _internal: {blosum62}")
+    top8000_dir = internal_dir / "backend" / "data" / "top8000"
+    for rama_asset in (
+        "rama8000-general-noGPIVpreP.data",
+        "rama8000-gly-sym.data",
+        "rama8000-transpro.data",
+        "rama8000-cispro.data",
+        "rama8000-prepro-noGP.data",
+        "rama8000-ileval-nopreP.data",
+        "PROVENANCE.json",
+        "LICENSE.md",
+    ):
+        if not (top8000_dir / rama_asset).is_file():
+            raise RuntimeError(f"Bundled Top8000 asset missing from _internal: {top8000_dir / rama_asset}")
     if (internal_dir / "sample_data").exists():
         raise RuntimeError("sample_data must not be bundled into dist/Eumbra")
 

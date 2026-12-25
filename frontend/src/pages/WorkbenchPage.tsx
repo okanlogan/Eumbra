@@ -1,7 +1,29 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
+import { mergeSecondaryStructure } from "../lib/secondaryStructure";
+import { resolveTargetCameraView } from "../lib/cameraMath";
 import { nextContactCutoff } from "../lib/plotsStability";
 import { useSearchParams } from "react-router-dom";
-import { Activity, BarChart3, FolderOpen, Grid3X3, Palette, Redo2, Save, Undo2 } from "lucide-react";
+import {
+  Activity,
+  BarChart3,
+  ChevronDown,
+  FolderOpen,
+  Grid3X3,
+  Layers,
+  Palette,
+  PanelTop,
+  Redo2,
+  Save,
+  Sparkles,
+  SquareTerminal,
+  Thermometer,
+  Undo2,
+  Waypoints,
+} from "lucide-react";
+import Dropdown from "../components/workbench/Dropdown";
+import ModePalette from "../components/workbench/ModePalette";
+import ScenesPopover from "../components/workbench/ScenesPopover";
+import { buttonClass, IconButton, Tabs, ToolbarGroup, type TabItem } from "../components/ui";
 import FetchBox from "../components/viewer/FetchBox";
 import CaDeviationPanel from "../components/workbench/CaDeviationPanel";
 import CommandConsole, { type ConsoleEntry } from "../components/workbench/CommandConsole";
@@ -12,6 +34,8 @@ import PlotsModal from "../components/workbench/PlotsModal";
 import RepresentationsPanel from "../components/workbench/RepresentationsPanel";
 import InteractionsPanel from "../components/workbench/InteractionsPanel";
 import { useWorkbenchAnalysis } from "../lib/useWorkbenchAnalysis";
+import { useMorph } from "../lib/useMorph";
+import MorphBar from "../components/workbench/MorphBar";
 import { hasLigand, isLigandLayer, ligandLayersVisible, ligandPresetLayers, POCKET_SELECTION } from "../lib/ligandLayers";
 import { applyMeasurementSnapshot } from "../lib/measurements";
 import SequenceStrip from "../components/workbench/SequenceStrip";
@@ -49,6 +73,7 @@ import {
   fetchCwd,
   fetchRecentSessions,
   fetchRemoteStructure,
+  fetchSecondaryStructure,
   openWorkbenchSession,
   takeLaunchSessionFile,
   readPmlScript,
@@ -78,13 +103,31 @@ import {
   type ConsoleDockState,
 } from "../lib/consoleDock";
 import { postConsoleSync, subscribeConsoleSync } from "../lib/consoleSync";
+import { CONSOLE_OPACITY } from "../lib/consoleOpacity";
+import { useTheme } from "../lib/theme";
+import { isLightViewerBackground, themedViewerBackground } from "../lib/viewerBackground";
 import { superposeObjectsStoredHeight, superposeObjectsVisualHeight } from "../lib/panelLayout";
 import { useStableCallbacks } from "../lib/stableCallbacks";
 import { applyPickToSelection } from "../lib/pickHighlight";
 import {
   ALPHAFOLD_PLDDT_BINS,
+  canTogglePlddt,
   parsePlddtFromStructureText,
 } from "../lib/alphafoldMetrics";
+import {
+  BFACTOR_ROYGB_GRADIENT,
+  COULOMB_GRADIENT_CSS,
+  RAINBOW_SPECTRUM_GRADIENT,
+  resolveActiveLegends,
+} from "../lib/colorLegend";
+import { applyCoulombToLayers, hasPqrChargesInText } from "../lib/coulomb";
+import {
+  applySceneToObjects,
+  getScene,
+  isValidSceneName,
+  removeScene,
+  setScene,
+} from "../lib/scenes";
 import { applyNonDestructiveColor } from "../lib/layerStyling";
 import {
   describeChainMapping,
@@ -150,6 +193,7 @@ import type {
   ColorMethod,
   EditorSessionSummary,
   EumbraSessionPayload,
+  NamedScene,
   EumbraSessionRestoreResponse,
   LabelMode,
   MouseMode,
@@ -390,15 +434,27 @@ function ensureNonEmptyLayers(
   return buildPresetLayers(sess, preset, baseColor, paletteIndex);
 }
 
-const PRESET_OPTIONS: Array<{ id: VisualPreset; label: string }> = [
-  { id: "pymol", label: "Cartoon" },
-  { id: "vmd", label: "SecStruct" },
-  { id: "surface", label: "Surface (SES)" },
-  { id: "atoms_vdw", label: "Atoms (VDW)" },
-  { id: "licorice", label: "Sticks" },
-  { id: "ligand", label: "Ligand" },
-  { id: "publication", label: "Publication" },
+const PRESET_OPTIONS: Array<{ id: VisualPreset; label: string; short: string }> = [
+  { id: "pymol", label: "Cartoon", short: "Cartoon" },
+  { id: "vmd", label: "SecStruct", short: "SS" },
+  { id: "surface", label: "Surface (SES)", short: "SES" },
+  { id: "atoms_vdw", label: "Atoms (VDW)", short: "VDW" },
+  { id: "licorice", label: "Sticks", short: "Sticks" },
+  { id: "ligand", label: "Ligand", short: "Ligand" },
+  { id: "publication", label: "Publication", short: "Pub" },
 ];
+
+type InspectorTab = "reps" | "interactions";
+const INSPECTOR_TABS: ReadonlyArray<TabItem<InspectorTab>> = [
+  { value: "reps", label: "Representations", icon: <Layers className="h-3.5 w-3.5" /> },
+  { value: "interactions", label: "Interactions", icon: <Waypoints className="h-3.5 w-3.5" /> },
+];
+
+// Command-bar overlay chips (studio grammar). Active pLDDT / thermal tints are set inline.
+const OVERLAY_CHIP =
+  "inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[var(--radius-sm)] px-2 text-[11px] font-medium ring-1 ring-inset transition-colors disabled:cursor-not-allowed disabled:opacity-40";
+const OVERLAY_IDLE = "text-ink-2 ring-transparent hover:bg-raised hover:text-ink";
+const OVERLAY_ON = "bg-copper-wash text-copper-hi ring-copper-glow";
 
 type ModalState =
   | { kind: "none" }
@@ -429,6 +485,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
     (mobileSid: string, targetSid: string, objective?: "rmsd" | "tm") => Promise<unknown>
   >(async () => undefined);
   const lastLoadedPairKeyRef = useRef<string>("");
+  const appliedFallbackRef = useRef<string | null>(null);
   const [loadingPairLabel, setLoadingPairLabel] = useState<string | null>(null);
 
   const viewerRef = useRef<WorkbenchViewerHandle | null>(null);
@@ -483,6 +540,26 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
   }, []);
 
   const [objects, setObjects] = useState<WorkbenchObject[]>([]);
+  const dsspRequests = useRef(new WeakSet<EditorSessionSummary>());
+  useEffect(() => {
+    for (const { session } of objects) {
+      if (session.ss_method?.status !== "pending" || dsspRequests.current.has(session)) continue;
+      dsspRequests.current.add(session);
+      const requestedMethod = session.ss_method;
+      void fetchSecondaryStructure(session.session_id)
+        .catch(() => ({
+          ss_method: { ...requestedMethod, status: "failed" as const, reason: "DSSP request failed" },
+          residues: [],
+        }))
+        .then((result) => {
+          setObjects((current) => current.map((object) => (
+            object.session === session
+              ? { ...object, session: mergeSecondaryStructure(session, result) }
+              : object
+          )));
+        });
+    }
+  }, [objects]);
   const [activeSessionId, setActiveSessionId] = useState<string>("");
   const [selections, setSelections] = useState<Record<string, NamedSelection>>({});
   const [mouseMode, setMouseMode] = useState<MouseMode>("rotate");
@@ -496,11 +573,23 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
   const [aliases, setAliases] = useState<Record<string, string>>({});
   const aliasesRef = useRef<Record<string, string>>(aliases);
   aliasesRef.current = aliases;
+  const [scenes, setScenes] = useState<Record<string, NamedScene>>({});
+  const scenesRef = useRef<Record<string, NamedScene>>(scenes);
+  scenesRef.current = scenes;
   const execSingleRef = useRef<(line: string, depth?: number) => Promise<void>>(async () => {});
   const [activePreset, setActivePreset] = useState<VisualPreset>("pymol");
   const activePresetRef = useRef<VisualPreset>(activePreset);
   activePresetRef.current = activePreset;
   const [bgColor, setBgColor] = useState("#000000");
+  // Daylight themes show a matte backdrop instead of the default black, until the user
+  // explicitly picks a background (Display menu, bg_color command, colour picker) this session.
+  const theme = useTheme();
+  const [bgExplicit, setBgExplicit] = useState(false);
+  const bgExplicitRef = useRef(bgExplicit);
+  bgExplicitRef.current = bgExplicit;
+  const effectiveBg = themedViewerBackground(bgColor, theme, bgExplicit);
+  // Camera restore queued for the next frame; afterwards the viewer knows its own target.
+  const pendingCameraTargetRef = useRef<number[] | null>(null);
   const [outlineMode, setOutlineMode] = useState(false);
 
   const workbenchRootRef = useRef<HTMLDivElement | null>(null);
@@ -636,20 +725,43 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
     });
   }, []);
 
+  const getTargetCamera = useCallback(
+    () =>
+      resolveTargetCameraView(
+        pendingCameraTargetRef.current,
+        viewerRef.current?.getAnimationTarget(),
+        viewerRef.current?.getView()
+      ),
+    []
+  );
+
+  const queueCameraRestore = useCallback((view: number[], animateMs = 0) => {
+    const cam = [...view];
+    pendingCameraTargetRef.current = cam;
+    requestAnimationFrame(() => {
+      // A newer restore or an explicit set_view supersedes this one.
+      if (pendingCameraTargetRef.current !== cam) return;
+      pendingCameraTargetRef.current = null;
+      if (animateMs > 0) viewerRef.current?.animateView(cam, animateMs);
+      else viewerRef.current?.setView(cam);
+    });
+  }, []);
+
   const captureCurrentSnapshot = useCallback((): WorkbenchSnapshot => {
-    const cam = viewerRef.current?.getView();
     return {
       objects: objectsRef.current,
       activeSessionId: activeObjectRef.current?.session.session_id || "",
       selections: selectionsRef.current,
       measurements: measurementsRef.current,
       bgColor: bgColorRef.current,
+      bgExplicit: bgExplicitRef.current,
       outlineMode: outlineModeRef.current,
       activePreset: activePresetRef.current,
       colorCounter: colorCounterRef.current,
-      cameraView: cam && cam.length >= 8 ? cam : undefined,
+      cameraView: getTargetCamera(),
+      scenes: scenesRef.current,
     };
-  }, []);
+  }, [getTargetCamera]);
 
   const recordUndoCheckpoint = useCallback(
     (label: string, beforeSnap?: WorkbenchSnapshot) => {
@@ -662,6 +774,9 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
     },
     [captureCurrentSnapshot, syncHistoryMeta]
   );
+
+  const morphing = useMorph(objects, viewerRef, isActive, appendLog);
+  const { start: startMorph, stop: stopMorph, setPlaying: setMorphPlaying, seek: seekMorph } = morphing;
 
   const analysis = useWorkbenchAnalysis({
     activeId: activeObject?.session.session_id || "", activate: setActiveSessionId, objects, measurements,
@@ -683,9 +798,16 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       selectionsRef.current = restored.selections;
       measurementsRef.current = restored.measurements;
       bgColorRef.current = restored.bgColor;
+      const nextBgExplicit =
+        typeof restored.bgExplicit === "boolean"
+          ? restored.bgExplicit
+          : restored.bgColor.toLowerCase() !== "#000000";
+      bgExplicitRef.current = nextBgExplicit;
       outlineModeRef.current = restored.outlineMode;
       activePresetRef.current = restored.activePreset;
       colorCounterRef.current = restored.colorCounter;
+      const restoredScenes = restored.scenes || {};
+      scenesRef.current = restoredScenes;
 
       const nextActive =
         syncedObjects.find((o) => o.session.session_id === restored.activeSessionId) ||
@@ -698,16 +820,20 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       setSelections(restored.selections);
       applyMeasurementSnapshot(restored.measurements, cancelMeasurement, setMeasurements);
       setBgColor(restored.bgColor);
+      setBgExplicit(nextBgExplicit);
       setOutlineMode(restored.outlineMode);
       setActivePreset(restored.activePreset);
+      setScenes(restoredScenes);
 
       if (
-        (prevObjs.length === 0 || label === "Reinitialize" || label.startsWith("Align ")) &&
+        (prevObjs.length === 0 ||
+          label === "Reinitialize" ||
+          label.startsWith("Align ") ||
+          label.startsWith("Restore scene")) &&
         restored.cameraView &&
         restored.cameraView.length >= 8
       ) {
-        const camToRestore = [...restored.cameraView];
-        requestAnimationFrame(() => viewerRef.current?.setView(camToRestore));
+        queueCameraRestore(restored.cameraView);
       }
 
       appendLog("ok", `${verb === "Undo" ? "Undid" : "Redid"}: ${label}`);
@@ -727,7 +853,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       }
       return syncQueueRef.current;
     },
-    [appendLog, cancelMeasurement]
+    [appendLog, cancelMeasurement, queueCameraRestore]
   );
 
   const focusResidueIn3D = useCallback(
@@ -978,6 +1104,10 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
     if (!jobId || !pairId) return;
     let cancelled = false;
     const pairKey = `${jobId}:${pairId}`;
+    // Reflecting a server-side fallback in state must not reopen the same pair.
+    const appliedFallback = appliedFallbackRef.current;
+    appliedFallbackRef.current = null;
+    if (appliedFallback === pairKey && superposeState.frame === "rmsd" && superposeState.mode === "complex") return;
     const isNewPair = lastLoadedPairKeyRef.current !== pairKey;
     lastLoadedPairKeyRef.current = pairKey;
     const effMode: "complex" | "chain" = isNewPair ? "complex" : superposeState.mode;
@@ -1072,12 +1202,17 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           }
         }
         const metrics = summarizePairMetrics(sup);
+        const actualFrame = sup.complex_tm == null ? "rmsd" : sup.frame ?? effFrame;
+        if (effMode === "complex" && actualFrame !== superposeState.frame && actualFrame === "rmsd") {
+          appliedFallbackRef.current = pairKey;
+        }
         setSuperposeState({
           active: true,
           mode: effMode,
-          frame: effFrame,
+          frame: actualFrame,
+          tmFrameAvailable: sup.tm_frame_available ?? (sup.complex_tm != null),
           mappingsDiverge: Boolean(sup.mappings_diverge),
-          tmMapping: sup.tm_chain_mapping || sup.chain_mapping || "",
+          tmMapping: sup.complex_tm == null ? "" : sup.tm_chain_mapping || sup.chain_mapping || "",
           rmsdMapping: sup.rmsd_chain_mapping || sup.chain_mapping || "",
           chains: sup.chains,
           chainIdx: effIdx,
@@ -1085,7 +1220,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           pairSids: [natSess.session_id, modSess.session_id],
           metrics,
         });
-        appendLog("ok", formatPairLoadLog(metrics, effFrame, effMode, Boolean(sup.mappings_diverge)));
+        appendLog("ok", formatPairLoadLog(metrics, actualFrame, effMode, Boolean(sup.mappings_diverge)));
         if (correctedParam) {
           await applyChainMappingRef.current(modSess.session_id, natSess.session_id, "rmsd");
         }
@@ -1109,6 +1244,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       active_session_id: activeObjectRef.current?.session.session_id || "",
       active_preset: activePresetRef.current,
       bg_color: bgColorRef.current,
+      bg_explicit: bgExplicitRef.current,
       outline_mode: outlineModeRef.current,
       show_seq: showSeq,
       sequence_mode: sequenceMode,
@@ -1116,12 +1252,13 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       show_axes: showAxes,
       mouse_mode: mouseMode,
       color_counter: colorCounterRef.current,
-      camera_view: viewerRef.current?.getView() || [],
+      camera_view: getTargetCamera() || [],
       custom_colors: exportCustomColors(),
       aliases: { ...aliasesRef.current },
       console_history: consoleHistoryRef.current.slice(0, 50),
       selections: selectionsRef.current,
       measurements: measurementsRef.current,
+      scenes: scenesRef.current,
       objects: objectsRef.current.map((o) => ({
         session: o.session,
         baseColor: o.baseColor,
@@ -1133,7 +1270,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         ...(o.derivedFrom ? { derivedFrom: { ...o.derivedFrom } } : {}),
       })),
     };
-  }, [mouseMode, sequenceMode, showAxes, showConsole, showSeq]);
+  }, [getTargetCamera, mouseMode, sequenceMode, showAxes, showConsole, showSeq]);
 
   const applyRestoredSession = useCallback(
     (res: EumbraSessionRestoreResponse) => {
@@ -1172,10 +1309,16 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       resetAnalysis();
       measurementsRef.current = s.measurements || [];
       bgColorRef.current = s.bg_color || "#000000";
+      const restoredBgExplicit =
+        typeof s.bg_explicit === "boolean"
+          ? s.bg_explicit
+          : (s.bg_color || "#000000").toLowerCase() !== "#000000";
+      bgExplicitRef.current = restoredBgExplicit;
       outlineModeRef.current = Boolean(s.outline_mode);
       activePresetRef.current = s.active_preset || "pymol";
       colorCounterRef.current = s.color_counter ?? restoredObjs.length;
       aliasesRef.current = s.aliases || {};
+      scenesRef.current = s.scenes || {};
       consoleHistoryRef.current = s.console_history || [];
 
       historyRef.current = createEmptyHistory();
@@ -1187,6 +1330,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       setMeasurements(s.measurements || []);
       setPendingMeasurePt(null);
       setBgColor(s.bg_color || "#000000");
+      setBgExplicit(restoredBgExplicit);
       setOutlineMode(Boolean(s.outline_mode));
       setActivePreset(s.active_preset || "pymol");
       setShowSeq(s.show_seq ?? true);
@@ -1195,6 +1339,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       setShowAxes(s.show_axes ?? true);
       setMouseMode(s.mouse_mode || "rotate");
       setAliases(s.aliases || {});
+      setScenes(s.scenes || {});
       setConsoleHistory(s.console_history || []);
       setCurrentSessionPath(res.path || "");
       if (res.recent_sessions) setRecentSessions(res.recent_sessions);
@@ -1202,15 +1347,14 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       setRestoreEpoch(v => v + 1);
 
       if (s.camera_view && s.camera_view.length >= 8) {
-        const cam = [...s.camera_view];
-        requestAnimationFrame(() => viewerRef.current?.animateView(cam, 500));
+        queueCameraRestore(s.camera_view, 500);
       }
 
       const label = res.path || res.filename || "session";
       appendLog("ok", `Restored session '${label}' (${restoredObjs.length} object(s))`);
       showToast("ok", `Restored session (${restoredObjs.length} object(s))`);
     },
-    [appendLog, showToast, syncHistoryMeta]
+    [appendLog, queueCameraRestore, showToast, syncHistoryMeta]
   );
 
   const handleOpenSessionPath = useCallback(
@@ -1911,8 +2055,12 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
               const s = l.selection.trim().toLowerCase();
               return !isLigandLayer({ selection: s }) && s !== "water" && s !== POCKET_SELECTION;
             });
+            const inheritedColor =
+              poly?.colorMethod === "coulomb" && repMethod !== "surface"
+                ? undefined
+                : poly?.colorMethod;
             const defaultMethodColor: ColorMethod =
-              poly?.colorMethod ||
+              inheritedColor ||
               (obj.paletteIndex === 0 && repMethod === "cartoon" ? "chain" : "solid");
             const nextLayers: WorkbenchRepLayer[] = [
               {
@@ -2098,24 +2246,30 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
     [activeObject]
   );
   const activeBfactor = activeObject?.session.bfactor;
-  const plddtOnExperimental = isPlddtActive && activeBfactor?.kind === "experimental";
+  const plddtUnverified = isPlddtActive && activeBfactor?.kind !== "plddt";
+  const activeLegends = useMemo(
+    () =>
+      resolveActiveLegends(
+        activeObject?.layers,
+        activeBfactor,
+        Boolean(plddtSummary && plddtSummary.residue_count > 0)
+      ),
+    [activeObject?.layers, activeBfactor, plddtSummary]
+  );
+  const plddtToggleEnabled = canTogglePlddt(activeObject?.session, isPlddtActive);
+
+  const activeHasPqrCharges = useMemo(
+    () => hasPqrChargesInText(activeObject?.session.data, activeObject?.session.format),
+    [activeObject?.session.data, activeObject?.session.format]
+  );
 
   const handleTogglePlddt = useCallback(() => {
     const ao = activeObjectRef.current;
-    if (!ao || !ao.session.editable) return;
+    if (!ao) return;
     const currentlyPlddt = ao.layers.some((l) => l.visible && l.colorMethod === "plddt");
+    if (!canTogglePlddt(ao.session, currentlyPlddt)) return;
     handleColorLayers(ao.session.session_id, currentlyPlddt ? "chain" : "plddt", undefined, "protein");
-    const bf = ao.session.bfactor;
-    if (!currentlyPlddt && bf?.kind === "experimental") {
-      // Non-blocking: the user asked for pLDDT colours, so apply them but explain what is mapped.
-      appendLog(
-        "warn",
-        `${ao.session.name} looks experimental${bf.method ? ` (${bf.method})` : ""}: B-factors ` +
-          `(${bf.min ?? "?"}–${bf.max ?? "?"} Å²) are thermal displacement, not AlphaFold confidence. ` +
-          "They are mapped onto the pLDDT palette; use 'B-Factor (Thermal)' for a data-scaled colouring."
-      );
-    }
-  }, [handleColorLayers, appendLog]);
+  }, [handleColorLayers]);
 
   const handleToggleThermal = useCallback(() => {
     const ao = activeObjectRef.current;
@@ -2225,7 +2379,8 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         !opts?.skipHistory &&
         (objectsRef.current.length > 0 ||
           measurementsRef.current.length > 0 ||
-          Object.keys(selectionsRef.current).length > 0)
+          Object.keys(selectionsRef.current).length > 0 ||
+          Object.keys(scenesRef.current).length > 0)
       ) {
         recordUndoCheckpoint("Delete all");
       }
@@ -2238,6 +2393,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       activeObjectRef.current = null;
       selectionsRef.current = {};
       measurementsRef.current = [];
+      scenesRef.current = {};
       resetAnalysis();
       setPaeData(null);
       setPaeLabel("");
@@ -2249,6 +2405,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       currentSessionPathRef.current = "";
       setSelections({});
       setMeasurements([]);
+      setScenes({});
       setPendingMeasurePt(null);
       setSuperposeState(EMPTY_SUPERPOSE_STATE);
       postWorkbenchSync({ type: "clear-all" });
@@ -2265,11 +2422,14 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       beforeSnap.objects.length > 0 ||
       beforeSnap.measurements.length > 0 ||
       Object.keys(beforeSnap.selections).length > 0 ||
+      Object.keys(beforeSnap.scenes || {}).length > 0 ||
       beforeSnap.bgColor !== "#000000" ||
       beforeSnap.outlineMode ||
       beforeSnap.activePreset !== "pymol";
     await handleDeleteAll({ silent: true, skipHistory: true });
     bgColorRef.current = "#000000";
+    bgExplicitRef.current = false;
+    setBgExplicit(false);
     outlineModeRef.current = false;
     activePresetRef.current = "pymol";
     setBgColor("#000000");
@@ -2278,6 +2438,8 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
     setMouseMode("rotate");
     aliasesRef.current = {};
     setAliases({});
+    scenesRef.current = {};
+    setScenes({});
     viewerRef.current?.resetView();
     logsRef.current = [];
     setLogs([]);
@@ -2288,6 +2450,128 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       recordUndoCheckpoint("Reinitialize", beforeSnap);
     }
   }, [captureCurrentSnapshot, handleDeleteAll, recordUndoCheckpoint]);
+
+  const saveNamedScene = useCallback(
+    (rawName: string) => {
+      const name = rawName.trim();
+      if (!isValidSceneName(name)) {
+        throw new Error(`Invalid scene name '${name || rawName}'.`);
+      }
+      const cam = getTargetCamera();
+      if (!cam) throw new Error("3D viewer camera is not ready.");
+      const objState: NonNullable<NamedScene["objects"]> = {};
+      for (const o of objectsRef.current) {
+        Object.defineProperty(objState, o.session.session_id, {
+          value: {
+            name: o.session.name,
+            visible: o.visible,
+            layers: o.layers.map((l) => ({ ...l })),
+          },
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      }
+      const entry: NamedScene = {
+        name,
+        camera_view: cam,
+        bg_color: bgColorRef.current,
+        bg_explicit: bgExplicitRef.current,
+        outline_mode: outlineModeRef.current,
+        active_preset: activePresetRef.current,
+        active_session_id: activeObjectRef.current?.session.session_id || undefined,
+        objects: objState,
+      };
+      recordUndoCheckpoint(`Save scene '${name}'`);
+      const next = setScene(scenesRef.current, name, entry);
+      scenesRef.current = next;
+      setScenes(next);
+      appendLog("ok", `Saved scene '${name}'`);
+    },
+    [appendLog, getTargetCamera, recordUndoCheckpoint]
+  );
+
+  const restoreNamedScene = useCallback(
+    (rawName: string) => {
+      const name = rawName.trim();
+      const sc = getScene(scenesRef.current, name);
+      if (!sc) throw new Error(`Unknown scene '${name}'. Run 'scene list' to see saved scenes.`);
+      recordUndoCheckpoint(`Restore scene '${name}'`);
+      if (sc.bg_color) {
+        bgColorRef.current = sc.bg_color;
+        setBgColor(sc.bg_color);
+      }
+      if (typeof sc.bg_explicit === "boolean") {
+        bgExplicitRef.current = sc.bg_explicit;
+        setBgExplicit(sc.bg_explicit);
+      } else if (sc.bg_color) {
+        const inferred = sc.bg_color.toLowerCase() !== "#000000";
+        bgExplicitRef.current = inferred;
+        setBgExplicit(inferred);
+      }
+      if (typeof sc.outline_mode === "boolean") {
+        outlineModeRef.current = sc.outline_mode;
+        setOutlineMode(sc.outline_mode);
+      }
+      if (sc.active_preset) {
+        activePresetRef.current = sc.active_preset;
+        setActivePreset(sc.active_preset);
+      }
+      const notes: string[] = [];
+      let nextActiveSid: string | undefined;
+      if (sc.objects) {
+        const res = applySceneToObjects(objectsRef.current, sc.objects, sc.active_session_id);
+        objectsRef.current = res.objects;
+        setObjects(res.objects);
+        nextActiveSid = res.resolvedActiveSid;
+        if (res.hiddenExtra > 0) notes.push(`hid ${res.hiddenExtra} extra object(s)`);
+        if (res.missing.length > 0) notes.push(`${res.missing.length} missing: ${res.missing.join(", ")}`);
+      }
+      if (objectsRef.current.length === 0) {
+        notes.push("no objects currently loaded");
+      } else if (nextActiveSid) {
+        setActiveSessionId(nextActiveSid);
+      } else if (
+        sc.active_session_id &&
+        objectsRef.current.some((o) => o.session.session_id === sc.active_session_id)
+      ) {
+        setActiveSessionId(sc.active_session_id);
+      }
+      queueCameraRestore(sc.camera_view, 400);
+      appendLog(
+        notes.length > 0 && objectsRef.current.length === 0 ? "warn" : "ok",
+        `Restored scene '${name}'${notes.length > 0 ? ` (${notes.join("; ")})` : ""}`
+      );
+    },
+    [appendLog, queueCameraRestore, recordUndoCheckpoint]
+  );
+
+  const deleteNamedScene = useCallback(
+    (rawName: string) => {
+      const name = rawName.trim();
+      if (!getScene(scenesRef.current, name)) {
+        throw new Error(`Unknown scene '${name}'.`);
+      }
+      recordUndoCheckpoint(`Delete scene '${name}'`);
+      const next = removeScene(scenesRef.current, name);
+      scenesRef.current = next;
+      setScenes(next);
+      appendLog("ok", `Deleted scene '${name}'`);
+    },
+    [appendLog, recordUndoCheckpoint]
+  );
+
+  const clearNamedScenes = useCallback(() => {
+    const count = Object.keys(scenesRef.current).length;
+    if (!count) {
+      appendLog("info", "No saved scenes to clear.");
+      return;
+    }
+    recordUndoCheckpoint("Clear scenes");
+    scenesRef.current = {};
+    setScenes({});
+    appendLog("ok", `Cleared ${count} scene(s)`);
+  }, [appendLog, recordUndoCheckpoint]);
 
   const handleSavePng = useCallback(
     async (explicitFilename?: string, highRes = false) => {
@@ -2797,6 +3081,34 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
             assertValidSelection(innerExpr);
 
             const targetObj = objectsRef.current.find((o) => o.session.session_id === targetSid);
+            if (parsed.colorMethod === "coulomb" && targetObj) {
+              const hasCharges = hasPqrChargesInText(targetObj.session.data, targetObj.session.format);
+              const scopeExpr = (innerExpr || "all").trim() || "all";
+              recordUndoCheckpoint(`Color ${targetObj.session.name} coulomb`);
+              const nextObjs = objectsRef.current.map((o) =>
+                o.session.session_id === targetSid
+                  ? {
+                      ...o,
+                      layers: applyCoulombToLayers(o.layers, scopeExpr, o.baseColor, newLayerId),
+                    }
+                  : o
+              );
+              objectsRef.current = nextObjs;
+              setObjects(nextObjs);
+              const scopeSuffix = scopeExpr.toLowerCase() === "all" ? "" : ` (${scopeExpr})`;
+              if (hasCharges) {
+                appendLog(
+                  "ok",
+                  `Applied Coulombic ESP surface coloring (-10 to +10 kcal/(mol·e)) on ${targetObj.session.name}${scopeSuffix}`
+                );
+              } else {
+                appendLog(
+                  "warn",
+                  `Applied Coulombic ESP surface on ${targetObj.session.name}${scopeSuffix}, but no PQR partial charges were found (load a .pqr file).`
+                );
+              }
+              return;
+            }
             const singleChain = extractSingleChainTarget(innerExpr);
             if (singleChain && targetObj) {
               const matchedChain =
@@ -3232,6 +3544,8 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           case "bg_color":
             recordUndoCheckpoint(`Background ${parsed.color}`);
             bgColorRef.current = parsed.color;
+            bgExplicitRef.current = true;
+            setBgExplicit(true);
             setBgColor(parsed.color);
             appendLog("ok", `Background set to ${parsed.color}`);
             return;
@@ -3267,7 +3581,25 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           }
 
           case "measure_geometry":
-            await measureGeometry(parsed.kind, parsed.selections, parsed.queryOnly);
+            if (!parsed.queryOnly && !parsed.selections.length) {
+              setMouseMode("measure");
+              setMeasureKind(parsed.kind);
+              setPendingMeasurePt(null);
+              appendLog(
+                "info",
+                parsed.kind === "angle"
+                  ? "Measure Angle tool active — click three atoms in the 3D canvas."
+                  : "Measure Dihedral tool active — click four atoms in the 3D canvas."
+              );
+              return;
+            }
+            await measureGeometry(parsed.kind, parsed.selections, parsed.queryOnly, parsed.name);
+            break;
+          case "measure_inertia":
+            await analysis.inertia(parsed.expr, {
+              include_solvent: parsed.include_solvent,
+              include_hetero: parsed.include_hetero,
+            });
             break;
           case "interactions":
             await runInteractions(parsed.kind, parsed.selections, parsed.options, parsed.clear);
@@ -3318,10 +3650,59 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
             return;
 
           case "rock": {
-            const on = viewerRef.current?.toggleRock() ?? false;
+            const on = viewerRef.current?.toggleMotion({ kind: "rock", axis: "y" }) ?? false;
             appendLog("ok", on ? "Camera rock enabled" : "Camera rock stopped");
             return;
           }
+
+          case "roll": {
+            if (parsed.action === "stop") {
+              appendLog("info", viewerRef.current?.stopMotion() ? "Roll stopped" : "Nothing is rolling");
+              return;
+            }
+            if (objectsRef.current.length === 0) throw new Error("Load a structure first.");
+            const { axis, degPerSec } = parsed;
+            const on = viewerRef.current?.toggleMotion({ kind: "roll", axis, degPerSec }) ?? false;
+            appendLog("ok", on ? `Rolling about ${axis} at ${degPerSec}°/s` : "Roll stopped");
+            return;
+          }
+
+          case "movie": {
+            if (parsed.action === "stop") {
+              appendLog("info", viewerRef.current?.stopCameraTour() ? "Movie stopped" : "No movie is playing");
+              return;
+            }
+            const names = parsed.scenes.length ? parsed.scenes : Object.keys(scenesRef.current);
+            if (names.length < 2) {
+              throw new Error("A movie needs at least two saved scenes. Save one with: scene save <name>");
+            }
+            const views = names.map((name) => {
+              const sc = getScene(scenesRef.current, name);
+              if (!sc) throw new Error(`Unknown scene '${name}'. Run 'scene list' to see saved scenes.`);
+              return sc.camera_view;
+            });
+            viewerRef.current?.playCameraTour(views, (parsed.seconds ?? 3) * 1000, parsed.loop ?? false);
+            appendLog("ok", `Playing ${names.join(" → ")}${parsed.loop ? " (loop)" : ""}`);
+            return;
+          }
+
+          case "morph":
+            if (parsed.action === "stop") {
+              appendLog("info", stopMorph() ? "Morph stopped" : "No morph is active");
+            } else if (parsed.action === "seek") {
+              seekMorph(parsed.fraction);
+              appendLog("ok", `Morph at ${Math.round(parsed.fraction * 100)}%`);
+            } else if (parsed.action === "start") {
+              // Without names, morph from the first loaded object to the second.
+              const [o1, o2] = parsed.objA
+                ? resolvePairObjects(parsed.objA, parsed.objB)
+                : [...resolvePairObjects()].reverse();
+              startMorph(o1, o2, parsed);
+            } else {
+              setMorphPlaying(parsed.action === "play");
+              appendLog("ok", parsed.action === "play" ? "Morph playing" : "Morph paused");
+            }
+            return;
 
           case "spin_inertia": {
             if (!parsed.mode) {
@@ -3348,8 +3729,80 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           }
 
           case "set_view":
+            pendingCameraTargetRef.current = null;
             viewerRef.current?.setView(parsed.values);
             appendLog("ok", "Restored camera view");
+            return;
+
+          case "set_opacity": {
+            const targetObj = parsed.expr
+              ? objectsRef.current.find(
+                  (o) => o.session.name.toLowerCase() === parsed.expr!.trim().toLowerCase()
+                ) || activeObjectRef.current
+              : activeObjectRef.current;
+            if (!targetObj) throw new Error("Load a structure first.");
+            if (
+              parsed.expr &&
+              targetObj.session.name.toLowerCase() !== parsed.expr.trim().toLowerCase()
+            ) {
+              throw new Error(`Unknown object '${parsed.expr}'.`);
+            }
+            const matching = targetObj.layers.filter((l) => !parsed.rep || l.method === parsed.rep);
+            if (matching.length === 0) {
+              throw new Error(
+                parsed.rep
+                  ? `No '${parsed.rep}' layer on '${targetObj.session.name}'.`
+                  : `No representation layers on '${targetObj.session.name}'.`
+              );
+            }
+            recordUndoCheckpoint(`Set opacity ${Math.round(parsed.opacity * 100)}%`);
+            const next = objectsRef.current.map((o) =>
+              o.session.session_id === targetObj.session.session_id
+                ? {
+                    ...o,
+                    layers: o.layers.map((l) =>
+                      !parsed.rep || l.method === parsed.rep
+                        ? { ...l, opacity: parsed.opacity }
+                        : l
+                    ),
+                  }
+                : o
+            );
+            objectsRef.current = next;
+            setObjects(next);
+            appendLog(
+              "ok",
+              `Opacity set to ${Math.round(parsed.opacity * 100)}% (transparency ${Math.round((1 - parsed.opacity) * 100)}%) on ${targetObj.session.name}${parsed.rep ? ` (${parsed.rep})` : ""}`
+            );
+            return;
+          }
+
+          case "scene":
+            if (parsed.action === "list") {
+              const names = Object.keys(scenesRef.current);
+              if (!names.length) {
+                appendLog("info", "No saved scenes. Example: scene save overview");
+              } else {
+                appendLog("info", `Saved scenes (${names.length}): ${names.join(", ")}`);
+              }
+              return;
+            }
+            if (parsed.action === "clear") {
+              clearNamedScenes();
+              return;
+            }
+            if (parsed.action === "save") {
+              saveNamedScene(parsed.name || "");
+              return;
+            }
+            if (parsed.action === "recall") {
+              restoreNamedScene(parsed.name || "");
+              return;
+            }
+            if (parsed.action === "delete") {
+              deleteNamedScene(parsed.name || "");
+              return;
+            }
             return;
 
           case "alias":
@@ -3679,9 +4132,9 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
   }, []);
 
   const handleDetachConsole = useCallback(async () => {
-    const onTopPref = readStoredConsoleOnTop();
     if (isNativeDesktop()) {
-      const ok = await nativeOpenConsoleWindow(onTopPref);
+      // No pin UI any more: always open unpinned (a stale stored pin must not stick), at 95 %.
+      const ok = await nativeOpenConsoleWindow(false, CONSOLE_OPACITY);
       if (ok) {
         setConsoleDock((prev) => detachConsole(prev, prev.dockedHeight));
         broadcastConsoleState();
@@ -3978,6 +4431,22 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
   // and derived name lists only change with their source, so unrelated workbench renders
   // (picks, status updates, transient previews) skip those subtrees.
   const stable = useStableCallbacks();
+  // Studio chrome handlers (stable identities for the memoized ModePalette / Tabs).
+  const handleMouseModeChange = stable("palette.mode", (m: MouseMode) => {
+    setMouseMode(m);
+    setPendingMeasurePt(null);
+  });
+  const handleOpenInteractions = stable("palette.interactions", () => analysis.setOpen(true));
+  const handleClearMeasurements = stable("palette.clearMeasurements", () => {
+    cancelMeasurement();
+    if (measurementsRef.current.length > 0) {
+      recordUndoCheckpoint("Clear measurements");
+    }
+    measurementsRef.current = [];
+    setMeasurements([]);
+    setPendingMeasurePt(null);
+  });
+  const handleInspectorTab = stable("inspector.tab", (tab: InspectorTab) => analysis.setOpen(tab === "interactions"));
   const consoleObjectNames = useMemo(() => objects.map((o) => o.session.name), [objects]);
   const consoleSelectionNames = useMemo(() => Object.keys(selections), [selections]);
   const consoleAliasNames = useMemo(() => Object.keys(aliases), [aliases]);
@@ -3994,6 +4463,12 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       }
       className="flex h-full w-full flex-col overflow-hidden bg-panel text-ink"
     >
+      {/* Studio command bar: one 40px row. Container queries compact labels on narrow windows. */}
+      <header
+        data-testid="workbench-command-bar"
+        className="@container relative z-30 flex h-10 shrink-0 items-center border-b border-hairline bg-panel px-2 text-[11px]"
+      >
+      <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
       <MenuBar
         sequenceMode={sequenceMode}
         onSetSequenceMode={(mode) => {
@@ -4011,7 +4486,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         showSeq={showSeq}
         showConsole={showConsole}
         showAxes={showAxes}
-        bgDark={bgColor !== "#ffffff" && bgColor !== "#f8fafc"}
+        bgDark={!isLightViewerBackground(effectiveBg)}
         recentSessions={recentSessions}
         onOpenFile={handleOpenPicker}
         onOpenSession={() => void handleOpenSessionPicker()}
@@ -4092,8 +4567,12 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         }}
         onToggleBg={() => {
           recordUndoCheckpoint("Toggle background");
-          const next = bgColorRef.current === "#000000" ? "#f8fafc" : "#000000";
+          const next = isLightViewerBackground(themedViewerBackground(bgColorRef.current, theme, bgExplicit))
+            ? "#000000"
+            : "#f8fafc";
           bgColorRef.current = next;
+          bgExplicitRef.current = true;
+          setBgExplicit(true);
           setBgColor(next);
         }}
         onDownloadCommandPdf={() => void handleCommandReferencePdf()}
@@ -4103,132 +4582,141 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         }}
       />
 
-      {/* Compact Toolbar */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-line bg-panel px-3 py-1.5 text-[11px]">
-        <button
-          type="button"
-          onClick={handleOpenPicker}
-          className="flex items-center gap-1 rounded border border-line bg-raised px-2.5 py-1 font-medium text-ink hover:border-copper hover:bg-lift"
-        >
-          <FolderOpen className="h-3.5 w-3.5 text-copper-hi" />
-          Open File
-        </button>
-
-        <FetchBox
-          onLoaded={async (res) => {
-            try {
-              const sess = await editorFromText(res.id, res.data, res.format);
-              addLoadedSession(sess);
-              if (res.source === "AlphaFold DB") {
-                handleColorLayers(sess.session_id, "plddt", undefined, "protein", {
-                  skipHistory: true,
-                });
+      <ToolbarGroup label="File">
+        <IconButton label="Open File…" onClick={handleOpenPicker}>
+          <FolderOpen className="h-4 w-4 text-copper-hi" />
+        </IconButton>
+          <FetchBox
+            onLoaded={async (res) => {
+              try {
+                const sess = await editorFromText(res.id, res.data, res.format);
+                addLoadedSession(sess);
+                if (res.source === "AlphaFold DB") {
+                  handleColorLayers(sess.session_id, "plddt", undefined, "protein", {
+                    skipHistory: true,
+                  });
+                }
+                if (res.pae) {
+                  setPaeData(res.pae);
+                  setPaeLabel(res.filename || res.id);
+                  setPaeOpen(true);
+                }
+                if (res.pae_warning) {
+                  appendLog("warn", res.pae_warning);
+                }
+                if (res.warnings?.length) {
+                  res.warnings.forEach((w) => appendLog("warn", w));
+                }
+              } catch (err) {
+                appendLog("err", err instanceof Error ? err.message : "Failed to open fetched structure");
               }
-              if (res.pae) {
-                setPaeData(res.pae);
-                setPaeLabel(res.filename || res.id);
-                setPaeOpen(true);
-              }
-              if (res.pae_warning) {
-                appendLog("warn", res.pae_warning);
-              }
-              if (res.warnings?.length) {
-                res.warnings.forEach((w) => appendLog("warn", w));
-              }
-            } catch (err) {
-              appendLog("err", err instanceof Error ? err.message : "Failed to open fetched structure");
-            }
-          }}
-          onError={(msg) => msg && appendLog("err", msg)}
-        />
+            }}
+            onError={(msg) => msg && appendLog("err", msg)}
+          />
 
-        <span className="mx-1 h-4 w-px bg-line" />
+        <IconButton label="Save As…" disabled={!activeObject} onClick={() => handleSaveAs()}>
+          <Save className="h-4 w-4" />
+        </IconButton>
+      </ToolbarGroup>
 
-        <button
-          type="button"
-          disabled={!activeObject}
-          onClick={() => handleSaveAs()}
-          className="flex items-center gap-1 rounded border border-line bg-raised px-2.5 py-1 font-medium text-ink hover:border-copper hover:bg-lift disabled:opacity-40"
-        >
-          <Save className="h-3.5 w-3.5 text-ink-2" />
-          Save As…
-        </button>
-
-        <button
-          type="button"
+      <ToolbarGroup label="History">
+        <IconButton
+          label={historyMeta.undoLabel ? `Undo: ${historyMeta.undoLabel} (Ctrl+Z)` : "Undo (Ctrl+Z)"}
+          aria-label={historyMeta.undoLabel ? `Undo: ${historyMeta.undoLabel}` : "Undo"}
           disabled={!historyMeta.canUndo}
           onClick={handleUndo}
-          aria-label={historyMeta.undoLabel ? `Undo: ${historyMeta.undoLabel}` : "Undo"}
-          title={
-            historyMeta.undoLabel
-              ? `Undo: ${historyMeta.undoLabel} (Ctrl+Z)`
-              : "Undo (Ctrl+Z)"
-          }
-          className="flex items-center justify-center rounded border border-line bg-raised p-1.5 text-ink-2 hover:border-line-strong hover:text-ink disabled:opacity-35"
         >
-          <Undo2 className="h-3.5 w-3.5" />
-        </button>
-
-        <button
-          type="button"
-          disabled={!historyMeta.canRedo}
-          onClick={handleRedo}
-          aria-label={historyMeta.redoLabel ? `Redo: ${historyMeta.redoLabel}` : "Redo"}
-          title={
+          <Undo2 className="h-4 w-4" />
+        </IconButton>
+        <IconButton
+          label={
             historyMeta.redoLabel
               ? `Redo: ${historyMeta.redoLabel} (Ctrl+Y / Ctrl+Shift+Z)`
               : "Redo (Ctrl+Y / Ctrl+Shift+Z)"
           }
-          className="flex items-center justify-center rounded border border-line bg-raised p-1.5 text-ink-2 hover:border-line-strong hover:text-ink disabled:opacity-35"
+          aria-label={historyMeta.redoLabel ? `Redo: ${historyMeta.redoLabel}` : "Redo"}
+          disabled={!historyMeta.canRedo}
+          onClick={handleRedo}
         >
-          <Redo2 className="h-3.5 w-3.5" />
-        </button>
+          <Redo2 className="h-4 w-4" />
+        </IconButton>
+      </ToolbarGroup>
 
-        <span className="mx-1 h-4 w-px bg-line" />
-
-        {/* Compact 1-click Visual Presets */}
-        <div className="flex items-center gap-1" title="1-Click Visual Preset">
-          <span className="text-[10px] font-medium text-ink-3">
-            Preset
-          </span>
-          <div className="flex rounded border border-line bg-canvas">
-            {PRESET_OPTIONS.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                data-testid={`preset-btn-${p.id}`}
-                onClick={() => applyVisualPreset(p.id)}
-                className={`px-2 py-0.5 text-[10px] font-medium transition ${
-                  activePreset === p.id
-                    ? "bg-copper-lo text-ink"
-                    : "text-ink-2 hover:bg-lift hover:text-ink"
-                }`}
-              >
-                {p.label}
-              </button>
-            ))}
-          </div>
+      {/* 1-click visual presets: segmented on wide bars, a dropdown below 1280px (buttons stay mounted). */}
+      <ToolbarGroup label="1-Click Visual Preset">
+        <span className="pr-0.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-ink-3 @max-[2200px]:hidden">
+          Preset
+        </span>
+        <div
+          title="1-Click Visual Preset"
+          className="inline-flex items-center gap-0.5 rounded-[var(--radius-md)] bg-well p-0.5 ring-1 ring-inset ring-hairline @max-[1400px]:hidden"
+        >
+          {PRESET_OPTIONS.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              data-testid={`preset-btn-${p.id}`}
+              aria-pressed={activePreset === p.id}
+              title={p.label}
+              onClick={() => applyVisualPreset(p.id)}
+              className={`h-6 whitespace-nowrap rounded-[var(--radius-sm)] px-2 text-[11px] font-medium transition-colors ${
+                activePreset === p.id
+                  ? "studio-active bg-raised text-copper-hi shadow-[var(--shadow-raised)] ring-1 ring-inset ring-hairline"
+                  : "text-ink-3 hover:text-ink"
+              }`}
+            >
+              <span className="@max-[2200px]:hidden">{p.label}</span>
+              <span className="hidden @max-[2200px]:inline">{p.short}</span>
+            </button>
+          ))}
         </div>
+        <div className="hidden @max-[1400px]:block">
+          <Dropdown
+            title="1-Click Visual Preset"
+            trigger={
+              <span className="flex items-center gap-1">
+                <Sparkles className="h-3.5 w-3.5 text-copper" />
+                {PRESET_OPTIONS.find((p) => p.id === activePreset)?.short ?? "Preset"}
+                <ChevronDown className="h-3 w-3 text-ink-3" />
+              </span>
+            }
+            triggerClassName="flex h-7 items-center rounded-[var(--radius-sm)] px-2 text-[11px] font-medium text-ink-2 ring-1 ring-inset ring-hairline hover:bg-raised hover:text-ink"
+            items={PRESET_OPTIONS.map((p) => ({
+              id: p.id,
+              label: p.label,
+              checked: activePreset === p.id,
+              onClick: () => applyVisualPreset(p.id),
+            }))}
+          />
+        </div>
+      </ToolbarGroup>
 
+      {/* Scientific overlays. Active tints keep their encoding colours (pLDDT blue, thermal red). */}
+      <ToolbarGroup label="Overlays">
         <button
           type="button"
           data-testid="plddt-toggle-btn"
-          disabled={!activeObject?.session.editable}
+          aria-pressed={isPlddtActive}
+          disabled={!plddtToggleEnabled}
           onClick={handleTogglePlddt}
-          title="Color active structure by AlphaFold pLDDT confidence score (B-factor)"
-          className={`flex items-center gap-1 border px-2.5 py-1 font-medium transition disabled:opacity-40 ${
-            isPlddtActive
-              ? "border-[#0053D6] bg-[#0053D6]/30 text-ink"
-              : "border-line bg-raised text-ink hover:border-copper hover:bg-lift"
+          title={
+            !activeObject?.session.editable || plddtToggleEnabled
+              ? "Color active structure by AlphaFold pLDDT confidence score (B-factor)"
+              : "pLDDT unavailable: this structure has no verified pLDDT values. Use B-Factor (Thermal) instead."
+          }
+          className={`${OVERLAY_CHIP} ${
+            isPlddtActive ? "bg-[#0053D6]/25 text-ink ring-[#0053D6]/70" : OVERLAY_IDLE
           }`}
         >
-          <Palette className="h-3.5 w-3.5 text-[#65CBF3]" />
-          pLDDT Color
+          <Palette className="studio-plddt-ink h-3.5 w-3.5 text-[#65CBF3]" />
+          <span className="@max-[2200px]:hidden">pLDDT Color</span>
+          <span className="hidden @max-[2200px]:inline @max-[1400px]:hidden">pLDDT</span>
         </button>
 
         <button
           type="button"
           data-testid="bfactor-thermal-btn"
+          aria-pressed={isThermalActive}
           disabled={!activeObject?.session.editable}
           onClick={handleToggleThermal}
           title={
@@ -4236,34 +4724,29 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
               ? `Color by crystallographic / cryo-EM B-factor (thermal displacement), scaled to this structure (${activeBfactor.p05 ?? activeBfactor.min}–${activeBfactor.p95 ?? activeBfactor.max} Å²)`
               : "Color by B-factor column scaled to this structure's range (blue = rigid, red = mobile)"
           }
-          className={`flex items-center gap-1 border px-2.5 py-1 font-medium transition disabled:opacity-40 ${
-            isThermalActive
-              ? "border-danger bg-danger/20 text-ink"
-              : "border-line bg-raised text-ink hover:border-copper hover:bg-lift"
-          }`}
+          className={`${OVERLAY_CHIP} ${isThermalActive ? "bg-danger/20 text-ink ring-danger/70" : OVERLAY_IDLE}`}
         >
-          <Palette className="h-3.5 w-3.5 text-danger" />
-          B-Factor (Thermal)
+          <Thermometer className="h-3.5 w-3.5 text-danger" />
+          <span className="@max-[2200px]:hidden">B-Factor (Thermal)</span>
+          <span className="hidden @max-[2200px]:inline @max-[1400px]:hidden">B-Factor</span>
         </button>
 
         <button
           type="button"
           data-testid="pae-toggle-btn"
+          aria-pressed={paeOpen}
           onClick={() => setPaeOpen((v) => !v)}
           title="Open AlphaFold PAE (Predicted Aligned Error) 2D Heatmap panel"
-          className={`flex items-center gap-1 border px-2.5 py-1 font-medium transition ${
-            paeOpen
-              ? "border-copper bg-copper/[0.18] text-ink"
-              : "border-line bg-raised text-ink hover:border-copper hover:bg-lift"
-          }`}
+          className={`${OVERLAY_CHIP} ${paeOpen ? OVERLAY_ON : OVERLAY_IDLE}`}
         >
-          <Grid3X3 className="h-3.5 w-3.5 text-ink-2" />
-          PAE
+          <Grid3X3 className="h-3.5 w-3.5" />
+          <span className="@max-[1400px]:hidden">PAE</span>
         </button>
 
         <button
           type="button"
           data-testid="ca-dev-toggle-btn"
+          aria-pressed={caDevOpen}
           disabled={objects.filter((o) => o.session.editable).length < 2}
           onClick={() => {
             const next = !caDevOpen;
@@ -4271,31 +4754,65 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
             if (next) void refreshCaDeviation();
           }}
           title="Plot interactive per-residue Cα deviation (Å) between two loaded structures"
-          className={`flex items-center gap-1 border px-2.5 py-1 font-medium transition disabled:opacity-40 ${
-            caDevOpen
-              ? "border-copper bg-copper-lo text-ink"
-              : "border-line bg-raised text-ink hover:border-copper hover:bg-lift"
-          }`}
+          className={`${OVERLAY_CHIP} ${caDevOpen ? OVERLAY_ON : OVERLAY_IDLE}`}
         >
-          <Activity className="h-3.5 w-3.5 text-copper-hi" />
-          Cα Dev
+          <Activity className="h-3.5 w-3.5" />
+          <span className="@max-[1400px]:hidden">Cα Dev</span>
         </button>
+      </ToolbarGroup>
+      </div>
 
+      {/* Pinned right: never scrolls away. */}
+      <div className="ml-2 flex shrink-0 items-center gap-1 border-l border-hairline pl-2">
+        <ScenesPopover
+          sceneNames={Object.keys(scenes)}
+          onSave={saveNamedScene}
+          onRestore={restoreNamedScene}
+          onDelete={deleteNamedScene}
+          onError={(msg) => appendLog("err", msg)}
+          triggerClassName={OVERLAY_CHIP}
+          activeClassName={OVERLAY_ON}
+          idleClassName={OVERLAY_IDLE}
+        />
         <button
           type="button"
           data-testid="plots-btn"
+          aria-pressed={plotsOpen}
           disabled={!activeObject?.session.editable}
           onClick={() => openPlotDrawer(plotsTab)}
           title="Open Eumbra — Fovea Plots window (Ramachandran, Contact Map & Residue Profiles)"
-          className={`flex items-center gap-1 border px-2.5 py-1 font-medium transition disabled:opacity-40 ${
-            plotsOpen
-              ? "border-copper bg-copper-lo text-ink"
-              : "border-line bg-raised text-ink hover:border-copper hover:bg-lift"
-          }`}
+          className={buttonClass(plotsOpen ? "primary" : "secondary", "sm")}
         >
-          <BarChart3 className="h-3.5 w-3.5 text-copper" />
-          Fovea Plots
+          <BarChart3 className="h-3.5 w-3.5" />
+          <span className="@max-[1500px]:hidden">Fovea Plots</span>
         </button>
+        <span aria-hidden className="mx-0.5 h-4 w-px bg-hairline" />
+        <IconButton
+          label={showSeq ? "Hide sequence drawer" : "Show sequence drawer"}
+          active={showSeq}
+          onClick={() => setShowSeq((v) => !v)}
+        >
+          <PanelTop className="h-4 w-4" />
+        </IconButton>
+        <IconButton
+          label={
+            consoleDock.detached
+              ? "Dock Command Console"
+              : showConsole
+                ? "Hide Command Console"
+                : "Show Command Console"
+          }
+          active={showConsole || consoleDock.detached}
+          onClick={() => {
+            if (consoleDock.detached) {
+              handleDockConsole();
+            } else {
+              setShowConsole((v) => !v);
+            }
+          }}
+        >
+          <SquareTerminal className="h-4 w-4" />
+        </IconButton>
 
         <input
           ref={fileInputRef}
@@ -4325,54 +4842,37 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           }}
         />
       </div>
+      </header>
 
-      {toast && (
-        <div
-          data-testid="workbench-toast"
-          className={`flex items-center justify-between border-b px-3 py-1 text-[11px] font-medium ${
-            toast.kind === "err"
-              ? "border-danger-line bg-danger-wash text-ink"
-              : "border-copper/60 bg-lift text-ink"
-          }`}
-        >
-          <span>{toast.text}</span>
-          <button
-            type="button"
-            onClick={() => setToast(null)}
-            className="ml-3 text-[10px] text-ink-2 hover:text-ink"
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
+      {/* Studio body: drawers + recessed viewport on a well gutter, inspector dock on the right. */}
+      <div className="flex flex-1 min-h-0 overflow-hidden bg-well">
+        <div className="flex flex-1 flex-col min-w-0 p-1.5 pr-0">
+          {/* SEQ drawer */}
+          {showSeq && (
+            <div className="mb-1.5 shrink-0 overflow-hidden rounded-[var(--radius-lg)] ring-1 ring-inset ring-hairline">
+            <SequenceStrip
+              sequenceMode={sequenceMode}
+              onChangeSequenceMode={setSequenceMode}
+              onChainAction={handleSeqChainAction}
+              objectName={activeObject?.session.name || ""}
+              editable={Boolean(activeObject?.session.editable)}
+              chains={activeObject?.session.chains || []}
+              objects={seqObjects}
+              activeSessionId={activeObject?.session.session_id || ""}
+              paletteIndex={activeObject?.paletteIndex ?? 0}
+              colorByChain={activeColorByChain}
+              onSelectObject={handleSelectSeqObject}
+              selectedResidues={activeSele}
+              onChangeSelection={handleChangeSeqSelection}
+              onDeleteSelected={handleDeleteSelected}
+              onCropSelected={handleCropSelected}
+              onClearSelection={handleClearSeqSelection}
+              focusResidue={pickedAtom}
+            />
+            </div>
+          )}
 
-      {/* Top SEQ Strip */}
-      {showSeq && (
-        <SequenceStrip
-          sequenceMode={sequenceMode}
-          onChangeSequenceMode={setSequenceMode}
-          onChainAction={handleSeqChainAction}
-          objectName={activeObject?.session.name || ""}
-          editable={Boolean(activeObject?.session.editable)}
-          chains={activeObject?.session.chains || []}
-          objects={seqObjects}
-          activeSessionId={activeObject?.session.session_id || ""}
-          paletteIndex={activeObject?.paletteIndex ?? 0}
-          colorByChain={activeColorByChain}
-          onSelectObject={handleSelectSeqObject}
-          selectedResidues={activeSele}
-          onChangeSelection={handleChangeSeqSelection}
-          onDeleteSelected={handleDeleteSelected}
-          onCropSelected={handleCropSelected}
-          onClearSelection={handleClearSeqSelection}
-          focusResidue={pickedAtom}
-        />
-      )}
-
-      {/* Center Canvas + Right Panel */}
-      <div className="flex flex-1 min-h-0 overflow-hidden">
-        <div className="flex flex-1 flex-col min-w-0">
-          <div className="relative flex flex-1 min-h-0 overflow-hidden">
+          <div className="relative flex flex-1 min-h-0 overflow-hidden rounded-[var(--radius-lg)] bg-canvas">
             <div
               ref={viewportWrapperRef}
               className={`relative flex flex-1 flex-col min-w-0 min-h-0 overflow-hidden ${
@@ -4380,16 +4880,27 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
               }`}
               style={{ contain: "layout style" }}
             >
+              {morphing.morph && (
+                <MorphBar
+                  ref={morphing.barRef}
+                  first={morphing.morph.first.session.name}
+                  second={morphing.morph.second.session.name}
+                  playing={morphing.morph.playing}
+                  onPlayingChange={setMorphPlaying}
+                  onSeek={seekMorph}
+                  onClose={stopMorph}
+                />
+              )}
               <WorkbenchViewer
                 ref={viewerRef}
                 suspendResize={isDraggingLayout}
                 isActive={isActive}
                 spinInertia={spinInertia}
-                objects={objects}
+                objects={morphing.viewerObjects}
                 activeSessionId={activeObject?.session.session_id || ""}
                 selections={selections}
                 mouseMode={mouseMode}
-                bgColor={bgColor}
+                bgColor={effectiveBg}
                 outlineMode={outlineMode}
                 showAxes={showAxes}
                 activePreset={activePreset}
@@ -4469,6 +4980,8 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                 onChangeBgColor={(hex) => {
                   recordUndoCheckpoint(`Background ${hex}`);
                   bgColorRef.current = hex;
+                  bgExplicitRef.current = true;
+                  setBgExplicit(true);
                   setBgColor(hex);
                 }}
                 onSaveHighResPng={() => {
@@ -4490,76 +5003,207 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                 loadingMessage={loadingPairLabel}
               />
 
-              {isPlddtActive && plddtSummary && plddtSummary.residue_count > 0 && (
+              <ModePalette
+                mouseMode={mouseMode}
+                onMouseModeChange={handleMouseModeChange}
+                measureKind={analysis.kind}
+                onMeasureKindChange={setMeasureKind}
+                onOpenInteractions={handleOpenInteractions}
+                spinInertia={spinInertia}
+                onToggleSpinInertia={handleToggleSpinInertia}
+                measureCount={measurements.length}
+                onClearMeasurements={handleClearMeasurements}
+              />
+
+              {toast && (
                 <div
-                  data-testid="plddt-legend-overlay"
-                  className="pointer-events-auto absolute bottom-3 right-3 z-20 w-56 rounded-lg border border-line bg-well/95 p-2.5 text-[10px] shadow-lg shadow-black/40"
+                  data-testid="workbench-toast"
+                  role="status"
+                  className={`absolute left-1/2 top-14 z-30 flex max-w-[min(560px,calc(100%-140px))] -translate-x-1/2 items-center gap-3 rounded-[var(--radius-md)] px-3 py-1.5 text-[11px] font-medium shadow-[var(--shadow-float)] ${
+                    toast.kind === "err" ? "bg-danger-wash text-ink ring-1 ring-inset ring-danger-line" : "bg-raised text-ink"
+                  }`}
                 >
-                  <div className="mb-1.5 flex items-center justify-between">
-                    <span className="font-medium text-ink">
-                      AlphaFold pLDDT
-                    </span>
-                    <span className="font-mono font-medium text-[#65CBF3]">
-                      Mean {plddtSummary.mean_plddt.toFixed(1)}
-                    </span>
-                  </div>
-                  {plddtOnExperimental && (
-                    <div
-                      data-testid="plddt-experimental-notice"
-                      className="mb-1.5 rounded border border-warn/30 bg-warn/10 p-1.5 text-[10px] leading-snug text-ink"
-                    >
-                      Looks experimental{activeBfactor?.method ? ` (${activeBfactor.method})` : ""}: these are thermal
-                      B-factors ({activeBfactor?.min}–{activeBfactor?.max} Å²) mapped onto the pLDDT scale.
-                      <button
-                        type="button"
-                        onClick={handleToggleThermal}
-                        className="ml-1 font-medium text-warn underline hover:text-ink"
-                      >
-                        Use B-Factor (Thermal)
-                      </button>
-                    </div>
-                  )}
-                  <div className="space-y-1">
-                    {ALPHAFOLD_PLDDT_BINS.map((bin) => {
-                      const st = plddtSummary.bins[bin.key];
-                      return (
-                        <div key={bin.key} className="flex items-center justify-between gap-2">
-                          <span className="flex items-center gap-1.5 text-ink">
-                            <span
-                              className="inline-block h-2.5 w-2.5 rounded-sm border border-white/20"
-                              style={{ backgroundColor: bin.color }}
-                            />
-                            {bin.label}
-                          </span>
-                          <span className="font-mono tabular-nums text-ink-2">
-                            {st.pct.toFixed(0)}%
-                          </span>
-                        </div>
-                      );
-                    })}
-                  </div>
+                  <span
+                    aria-hidden
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${toast.kind === "err" ? "bg-danger" : "bg-copper"}`}
+                  />
+                  <span className="min-w-0 truncate">{toast.text}</span>
+                  <button
+                    type="button"
+                    onClick={() => setToast(null)}
+                    className="shrink-0 text-[10px] text-ink-3 hover:text-ink"
+                  >
+                    Dismiss
+                  </button>
                 </div>
               )}
+
             </div>
 
-              {isThermalActive && activeBfactor && activeBfactor.min !== null && (
-                <div
-                  data-testid="bfactor-thermal-legend"
-                  className="pointer-events-auto absolute bottom-3 right-3 z-20 w-56 rounded-lg border border-line bg-well/95 p-2.5 text-[10px] shadow-lg shadow-black/40"
-                >
-                  <div className="mb-1.5 flex items-center justify-between">
-                    <span className="font-medium text-ink">B-factor (thermal)</span>
-                    <span className="font-mono text-ink-2">Å²</span>
+            {activeLegends.length > 0 && (
+              <div
+                data-testid="color-legend-stack"
+                className="pointer-events-none absolute bottom-3 right-3 z-20 flex flex-col items-end gap-2"
+              >
+                {activeLegends.includes("plddt") && plddtSummary && plddtSummary.residue_count > 0 && (
+                  <div
+                    data-testid="plddt-legend-overlay"
+                    className="pointer-events-auto w-56 rounded-[var(--radius-md)] bg-panel p-2.5 text-[10px] shadow-[var(--shadow-float)]"
+                  >
+                    <div className="mb-1.5 flex items-center justify-between">
+                      <span className="font-medium text-ink">
+                        {plddtUnverified ? "B column" : "pLDDT"}
+                      </span>
+                      <span className="studio-plddt-ink font-mono font-medium text-[#65CBF3]">
+                        {plddtUnverified
+                          ? activeBfactor?.mean != null
+                            ? `Mean ${activeBfactor.mean.toFixed(1)}${activeBfactor.kind === "experimental" ? " Å²" : ""}`
+                            : "Unverified"
+                          : `Mean ${plddtSummary.mean_plddt.toFixed(1)}`}
+                      </span>
+                    </div>
+                    {plddtUnverified && (
+                      <div
+                        data-testid="plddt-experimental-notice"
+                        className="mb-1.5 rounded border border-warn/30 bg-warn/10 p-1.5 text-[10px] leading-snug text-ink"
+                      >
+                        {activeBfactor?.kind === "experimental"
+                          ? `Experimental B-factors (${activeBfactor.min ?? "?"}–${activeBfactor.max ?? "?"} Å²${activeBfactor.method ? `, ${activeBfactor.method}` : ""}) — not pLDDT confidence.`
+                          : `No pLDDT metadata (B: ${activeBfactor?.min ?? "?"}–${activeBfactor?.max ?? "?"}). Confidence is unverified; palette reflects raw B values.`}
+                        <button
+                          type="button"
+                          onClick={handleToggleThermal}
+                          className="ml-1 font-medium text-warn underline hover:text-ink"
+                        >
+                          Use B-Factor (Thermal)
+                        </button>
+                      </div>
+                    )}
+                    <div className="space-y-1">
+                      {ALPHAFOLD_PLDDT_BINS.map((bin) => {
+                        const st = plddtSummary.bins[bin.key];
+                        const label = plddtUnverified
+                          ? bin.key === "very_high"
+                            ? "B ≥ 90"
+                            : bin.key === "confident"
+                              ? "B 70–90"
+                              : bin.key === "low"
+                                ? "B 50–70"
+                                : "B < 50"
+                          : bin.label;
+                        const showPct = !plddtUnverified || plddtSummary.scale !== "0-1";
+                        return (
+                          <div key={bin.key} className="flex items-center justify-between gap-2">
+                            <span className="flex items-center gap-1.5 text-ink">
+                              <span
+                                className="inline-block h-2.5 w-2.5 rounded-sm border border-white/20"
+                                style={{ backgroundColor: bin.color }}
+                              />
+                              {label}
+                            </span>
+                            {showPct && (
+                              <span className="font-mono tabular-nums text-ink-2">
+                                {st.pct.toFixed(0)}%
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
-                  <div className="h-2.5 w-full rounded-sm border border-white/20 bg-gradient-to-r from-[#0000ff] via-white to-[#ff0000]" />
-                  <div className="mt-1 flex justify-between font-mono tabular-nums text-ink-2">
-                    <span>≤{activeBfactor.p05 ?? activeBfactor.min}</span>
-                    <span>mean {activeBfactor.mean}</span>
-                    <span>≥{activeBfactor.p95 ?? activeBfactor.max}</span>
+                )}
+
+                {activeLegends.includes("bfactor_thermal") && activeBfactor && activeBfactor.min !== null && (
+                  <div
+                    data-testid="bfactor-thermal-legend"
+                    className="pointer-events-auto w-56 rounded-[var(--radius-md)] bg-panel p-2.5 text-[10px] shadow-[var(--shadow-float)]"
+                  >
+                    <div className="mb-1.5 flex items-center justify-between">
+                      <span className="font-medium text-ink">B-factor (thermal)</span>
+                      <span className="font-mono text-ink-2">Å²</span>
+                    </div>
+                    <div className="h-2.5 w-full rounded-sm border border-white/20 bg-gradient-to-r from-[#0000ff] via-white to-[#ff0000]" />
+                    <div className="mt-1 flex justify-between font-mono tabular-nums text-ink-2">
+                      <span>≤{activeBfactor.p05 ?? activeBfactor.min}</span>
+                      <span>mean {activeBfactor.mean}</span>
+                      <span>≥{activeBfactor.p95 ?? activeBfactor.max}</span>
+                    </div>
+                    <div className="mt-1 text-ink-3">Blue = rigid, red = mobile (5th–95th percentile of Cα B).</div>
                   </div>
-                  <div className="mt-1 text-ink-3">Blue = rigid, red = mobile (5th–95th percentile of Cα B).</div>
-                </div>
-              )}
+                )}
+
+                {activeLegends.includes("bfactor") && (
+                  <div
+                    data-testid="bfactor-spectrum-legend"
+                    className="pointer-events-auto w-56 rounded-[var(--radius-md)] bg-panel p-2.5 text-[10px] shadow-[var(--shadow-float)]"
+                  >
+                    <div className="mb-1.5 flex items-center justify-between">
+                      <span className="font-medium text-ink">B-factor</span>
+                      <span className="font-mono text-ink-2">
+                        {activeBfactor?.kind === "experimental" ? "Å²" : "0–100"}
+                      </span>
+                    </div>
+                    <div
+                      className="h-2.5 w-full rounded-sm border border-white/20"
+                      style={{ background: BFACTOR_ROYGB_GRADIENT }}
+                    />
+                    <div className="mt-1 flex justify-between font-mono tabular-nums text-ink-2">
+                      <span>0</span>
+                      <span>50</span>
+                      <span>100</span>
+                    </div>
+                    <div className="mt-1 text-ink-3">Fixed ROYGB scale (0–100).</div>
+                  </div>
+                )}
+
+                {activeLegends.includes("coulomb") && (
+                  <div
+                    data-testid="coulomb-legend"
+                    className="pointer-events-auto w-56 rounded-[var(--radius-md)] bg-panel p-2.5 text-[10px] shadow-[var(--shadow-float)]"
+                  >
+                    <div className="mb-1.5 flex items-center justify-between">
+                      <span className="font-medium text-ink">Coulombic ESP</span>
+                      <span className="font-mono text-ink-2">kcal/(mol·e)</span>
+                    </div>
+                    {!activeHasPqrCharges && (
+                      <div className="mb-1.5 rounded border border-warn/30 bg-warn/10 p-1.5 text-[10px] leading-snug text-ink">
+                        No PQR partial charges found. Load a .pqr file to compute electrostatic potential.
+                      </div>
+                    )}
+                    <div
+                      className="h-2.5 w-full rounded-sm border border-white/20"
+                      style={{ background: COULOMB_GRADIENT_CSS }}
+                    />
+                    <div className="mt-1 flex justify-between font-mono tabular-nums text-ink-2">
+                      <span>−10</span>
+                      <span>0</span>
+                      <span>+10</span>
+                    </div>
+                    <div className="mt-1 text-ink-3">Red = negative, blue = positive (surface only, ε = 4r).</div>
+                  </div>
+                )}
+
+                {activeLegends.includes("rainbow") && (
+                  <div
+                    data-testid="spectrum-legend"
+                    className="pointer-events-auto w-56 rounded-[var(--radius-md)] bg-panel p-2.5 text-[10px] shadow-[var(--shadow-float)]"
+                  >
+                    <div className="mb-1.5 flex items-center justify-between">
+                      <span className="font-medium text-ink">Spectrum (Rainbow)</span>
+                      <span className="font-mono text-ink-2">N → C</span>
+                    </div>
+                    <div
+                      className="h-2.5 w-full rounded-sm border border-white/20"
+                      style={{ background: RAINBOW_SPECTRUM_GRADIENT }}
+                    />
+                    <div className="mt-1 flex justify-between font-mono text-ink-2">
+                      <span>N-term</span>
+                      <span>C-term</span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
             <PaeHeatmapPanel
               open={paeOpen}
               paeData={paeData}
@@ -4577,6 +5221,11 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
               onSelectResidueIndex={handleFocusPaeResidueIndex}
               onClose={() => setPaeOpen(false)}
               onError={(msg) => appendLog("err", msg)}
+            />
+            {/* Recessed canvas edge: inset shadow + hairline drawn above the WebGL surface (no blur). */}
+            <div
+              aria-hidden
+              className="studio-viewport-frame pointer-events-none absolute inset-0 z-[25] rounded-[var(--radius-lg)] shadow-[var(--shadow-inset)]"
             />
           </div>
 
@@ -4613,7 +5262,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                     setConsoleHeight
                   )
                 }
-                className="h-1 shrink-0 cursor-row-resize bg-line hover:bg-copper transition-colors"
+                className="studio-grab studio-grab-row h-1.5 cursor-row-resize"
               />
               <CommandConsole
                 height="var(--wb-console-h)"
@@ -4655,13 +5304,14 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
               setRightWidth
             )
           }
-          className="w-1 shrink-0 cursor-col-resize bg-line hover:bg-copper transition-colors"
+          className="studio-grab studio-grab-col w-1.5 cursor-col-resize"
         />
 
         {/* Resizable Right Panel: Objects + Representations */}
         <aside
           style={{ width: "var(--wb-right-w)" }}
-          className="flex shrink-0 flex-col bg-panel overflow-hidden"
+          aria-label="Inspector"
+          className="flex shrink-0 flex-col overflow-hidden border-l border-hairline bg-panel"
         >
           <ObjectsPanel
             // The pair summary card gets its own room so the object list keeps the user's height.
@@ -4834,22 +5484,20 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
                   : undefined
               )
             }
-            className="h-1 shrink-0 cursor-row-resize bg-line hover:bg-copper transition-colors"
+            className="studio-grab studio-grab-row h-1.5 cursor-row-resize border-t border-hairline"
           />
 
-          <div className="flex shrink-0 border-b border-line-strong bg-raised text-[11px]" role="group" aria-label="Object tools">
-            {["Representations", "Interactions"].map((title, index) => (
-              <button key={title} type="button" aria-pressed={analysis.open === Boolean(index)}
-                onClick={() => analysis.setOpen(Boolean(index))}
-                className={"flex-1 border-b-2 py-1.5 hover:text-copper-soft " +
-                  (analysis.open === Boolean(index) ? "border-copper text-copper-soft" : "border-transparent text-ink-2")}>
-                {title}
-              </button>
-            ))}
-          </div>
+          <Tabs
+            ariaLabel="Object tools"
+            value={analysis.open ? "interactions" : "reps"}
+            onChange={handleInspectorTab}
+            items={INSPECTOR_TABS}
+          />
           {analysis.open ? (
             <InteractionsPanel key={activeObject?.session.session_id || "none"} analysis={analysis}
               measurements={measurements} activeId={activeObject?.session.session_id || ""}
+              activeEditable={Boolean(activeObject?.session.editable)}
+              activeFormat={activeObject?.session.format}
               measuring={mouseMode === "measure"}
               onStart={stable("interactions.start", (kind) => { setPendingMeasurePt(null); setMeasureKind(kind); setMouseMode("measure"); })} />
           ) : <RepresentationsPanel
@@ -4962,38 +5610,14 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       </div>
 
       <StatusBar
-        measureKind={analysis.kind}
-        onMeasureKindChange={setMeasureKind}
-        onOpenInteractions={() => analysis.setOpen(true)}
         mouseMode={mouseMode}
-        onMouseModeChange={(m) => {
-          setMouseMode(m);
-          setPendingMeasurePt(null);
-        }}
-        showSeq={showSeq}
-        onToggleSeq={() => setShowSeq((v) => !v)}
-        showConsole={showConsole || consoleDock.detached}
-        onToggleConsole={() => {
-          if (consoleDock.detached) {
-            handleDockConsole();
-          } else {
-            setShowConsole((v) => !v);
-          }
-        }}
-        spinInertia={spinInertia}
-        onToggleSpinInertia={handleToggleSpinInertia}
+        measureKind={analysis.kind}
+        objectName={activeObject?.session.name}
+        ssMethod={activeObject?.session.ss_method}
         counts={activeObject?.session.counts || null}
         selectedCount={activeSele.length}
         measureCount={measurements.length}
-        onClearMeasurements={() => {
-          cancelMeasurement();
-          if (measurementsRef.current.length > 0) {
-            recordUndoCheckpoint("Clear measurements");
-          }
-          measurementsRef.current = [];
-          setMeasurements([]);
-          setPendingMeasurePt(null);
-        }}
+        spinInertia={spinInertia}
       />
 
       <PlotsModal

@@ -284,6 +284,77 @@ def test_eumbra_session_multi_protein_roundtrip_and_recent_list(tmp_path: Path, 
     assert len(r_up.json()["session"]["objects"]) == 2
 
 
+def test_eumbra_session_scenes_validation_and_roundtrip():
+    from backend.core.session_file import decode_session_bytes, encode_session_bytes
+
+    payload = {
+        "schema_version": 1,
+        "bg_color": "#000000",
+        "bg_explicit": False,
+        "objects": [
+            {
+                "session": {
+                    "session_id": "pqr1",
+                    "name": "test_pqr",
+                    "editable": False,
+                    "format": "pqr",
+                    "data": "ATOM 1 OD1 ASP A 1 0.0 0.0 0.0 -0.80 1.52\n",
+                },
+                "baseColor": "#26e626",
+                "paletteIndex": 0,
+                "visible": True,
+                "labelMode": "none",
+                "layers": [
+                    {"id": "surf1", "selection": "all", "method": "surface", "colorMethod": "coulomb", "opacity": 0.8, "visible": True}
+                ],
+            }
+        ],
+        "scenes": {
+            "overview": {
+                "name": "overview",
+                "camera_view": [1, 2, 3, -40, 0, 0, 0, 1],
+                "bg_color": "#000000",
+                "bg_explicit": False,
+                "outline_mode": True,
+                "active_preset": "ligand",
+                "active_session_id": "s1",
+                "objects": {
+                    "s1": {
+                        "name": "5FJV",
+                        "visible": True,
+                        "layers": [
+                            {"id": "l1", "method": "surface", "colorMethod": "coulomb", "opacity": 0.45, "visible": True},
+                            {"id": "l2", "method": "cartoon", "colorMethod": "chain", "opacity": True, "visible": True},
+                            {"id": "l3", "method": "cartoon", "colorMethod": "chain", "opacity": 10**400, "visible": True},
+                        ],
+                    }
+                },
+            },
+            "constructor": {"name": "constructor", "camera_view": [0, 0, 0, -20, 0, 0, 0, 1]},
+            "__proto__": {"name": "__proto__", "camera_view": [0, 0, 0, -20, 0, 0, 0, 1]},
+            "bad_short_cam": {"camera_view": [1, 2, 3]},
+            "bad_9_cam": {"camera_view": [1, 2, 3, 4, 5, 6, 7, 8, 9]},
+            "bad_bool_cam": {"camera_view": [True, 2, 3, 4, 5, 6, 7, 8]},
+            "bad_str_cam": {"camera_view": ["1", 2, 3, 4, 5, 6, 7, 8]},
+            "bad_overflow_cam": {"camera_view": [10**400, 2, 3, 4, 5, 6, 7, 8]},
+            "bad_nan_cam": {"camera_view": [1, 2, 3, float("nan"), 0, 0, 0, 1]},
+        },
+    }
+    raw = encode_session_bytes(payload)
+    restored = decode_session_bytes(raw)
+    assert restored["bg_explicit"] is False
+    assert restored["objects"][0]["layers"][0]["colorMethod"] == "coulomb"
+    assert set(restored["scenes"].keys()) == {"overview", "constructor"}
+    sc = restored["scenes"]["overview"]
+    assert sc["camera_view"] == [1.0, 2.0, 3.0, -40.0, 0.0, 0.0, 0.0, 1.0]
+    assert sc["bg_color"] == "#000000" and sc["bg_explicit"] is False and sc["outline_mode"] is True and sc["active_preset"] == "ligand"
+    assert sc["objects"]["s1"]["name"] == "5FJV"
+    assert sc["objects"]["s1"]["layers"][0]["colorMethod"] == "coulomb"
+    assert sc["objects"]["s1"]["layers"][0]["opacity"] == pytest.approx(0.45)
+    assert sc["objects"]["s1"]["layers"][1]["opacity"] == 1.0
+    assert sc["objects"]["s1"]["layers"][2]["opacity"] == 1.0
+
+
 def test_corrupted_or_missing_eumbra_session_preserves_existing_scene(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("EUMBRA_DATA_DIR", str(tmp_path / "app_data"))
     pdb_file = tmp_path / "5FJV.pdb"
@@ -401,6 +472,8 @@ def test_icons_resolve_under_frozen_meipass(tmp_path: Path, monkeypatch, platfor
     native = platform_support.platform_icon_path()
     assert native.parent == root / "packaging" / "assets"
     assert native.is_file()
+    (root / "bin").mkdir()
+    (root / "bin" / platform_support.usalign_binary_name()).write_bytes(b"x")
     assert platform_support.missing_bundle_assets() == []
 
 
@@ -543,3 +616,75 @@ def test_spec_bundles_biopython_substitution_matrices_and_smoke_checks_it(tmp_pa
     blosum.parent.mkdir(parents=True, exist_ok=True)
     blosum.write_text("# mock BLOSUM62\n", encoding="utf-8")
     assert platform_support.missing_bundle_assets(root=root) == []
+
+
+def test_spec_bundles_top8000_tables_and_frozen_meipass_resolves_offline(tmp_path: Path, monkeypatch):
+    import shutil
+    import gemmi
+    from backend.core.plots import _RAMA_TABLES, compute_ramachandran
+
+    spec_src = (REPO_ROOT / "packaging" / "eumbra.spec").read_text(encoding="utf-8")
+    assert '"backend/data/top8000"' in spec_src
+
+    root = _fake_resource_root(tmp_path)
+    (root / "backend").mkdir()
+    missing = platform_support.missing_bundle_assets(root=root)
+    assert "backend/data/top8000/PROVENANCE.json" in missing
+    assert "backend/data/top8000/LICENSE.md" in missing
+    for stem, _, _ in _RAMA_TABLES.values():
+        assert f"backend/data/top8000/rama8000-{stem}.data" in missing
+
+    shutil.copytree(REPO_ROOT / "backend" / "data" / "top8000", root / "backend" / "data" / "top8000")
+    assert platform_support.missing_bundle_assets(root=root) == []
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(root), raising=False)
+    st = gemmi.read_pdb_string(
+        "ATOM      1  CA  ALA A   1       0.000   1.000   0.000  1.00 10.00           C\n"
+        "ATOM      2  C   ALA A   1       0.000   0.000   0.000  1.00 10.00           C\n"
+        "ATOM      3  N   GLY A   2       1.320   0.000   0.000  1.00 10.00           N\n"
+        "ATOM      4  CA  GLY A   2       2.000   1.200   0.200  1.00 10.00           C\n"
+        "ATOM      5  C   GLY A   2       3.500   1.100   0.100  1.00 10.00           C\n"
+        "ATOM      6  N   ALA A   3       4.150   0.000   0.000  1.00 10.00           N\nEND\n"
+    )
+    rama = compute_ramachandran(st, "s_frozen", "frozen_gly")
+    assert rama["total_evaluated"] == 1
+    assert rama["points"][0]["type"] == "Glycine"
+    assert rama["reference"]["license"] == "CC-BY-4.0"
+
+
+_EXTREME_PDB = "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 20.00           C  \nEND\n"
+
+
+@pytest.mark.parametrize("extreme", ["1e999", "-1e999", "NaN", "1" + "0" * 400, "9" * 5000, "-" + "9" * 5000],
+                         ids=["inf", "-inf", "nan", "400-digits", "5000-digits", "-5000-digits"])
+def test_session_opens_with_extreme_numbers_in_every_numeric_field(tmp_path, extreme):
+    point = {"x": "@", "y": 0, "z": 0, "label": "p"}
+    layer = {"id": "l", "method": "cartoon", "colorMethod": "chain", "opacity": "@"}
+    payload = {
+        "schema_version": 1,
+        "color_counter": "@",
+        "camera_view": ["@"] * 8,
+        "selections": {"sele": {"residues": [{"chain": "A", "seq": "@"}, {"chain": "A", "seq": 1}]}},
+        "measurements": [{"a": point, "b": point, "distance": "@"}],
+        "scenes": {
+            "bad": {"camera_view": ["@"] * 8},
+            "good": {"camera_view": [0, 0, 0, 0, 0, 0, 0, 1], "objects": {"one": {"layers": [layer]}}},
+        },
+        "objects": [{
+            "session": {"session_id": "one", "name": "one", "format": "pdb", "data": _EXTREME_PDB},
+            "paletteIndex": "@",
+            "layers": [layer],
+        }],
+    }
+    path = tmp_path / "extreme.eumbra"
+    path.write_text(json.dumps(payload).replace('"@"', extreme), encoding="utf-8")
+
+    response = TestClient(create_app()).post("/api/sessions/open", json={"path": str(path)})
+    assert response.status_code == 200, response.text
+    session = response.json()["session"]
+    assert session["color_counter"] == 1 and session["camera_view"] == [] and session["measurements"] == []
+    assert [r["seq"] for r in session["selections"]["sele"]["residues"]] == [1]
+    assert list(session["scenes"]) == ["good"]
+    assert session["objects"][0]["paletteIndex"] == 0
+    assert session["objects"][0]["layers"][0]["opacity"] == 1.0

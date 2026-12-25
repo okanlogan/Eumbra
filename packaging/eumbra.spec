@@ -19,6 +19,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from backend.config import APP_VERSION  # noqa: E402
+from backend.engines.usalign_distribution import verify_distribution  # noqa: E402
 
 assets_dir = ROOT / "packaging" / "assets"
 required_icons = (
@@ -41,14 +42,15 @@ if not (frontend_dist / "index.html").exists():
 
 datas = [
     (str(ROOT / "backend" / "engines" / "scripts"), "backend/engines/scripts"),
+    (str(ROOT / "backend" / "data" / "top8000"), "backend/data/top8000"),
     (str(frontend_dist), "frontend/dist"),
 ]
 
 if assets_dir.exists():
     datas.append((str(assets_dir), "packaging/assets"))
 
-if (ROOT / "bin").exists():
-    datas.append((str(ROOT / "bin"), "bin"))
+verify_distribution(ROOT / "bin" / ("USalign.exe" if is_win else "USalign"))
+datas.append((str(ROOT / "bin"), "bin"))
 
 pdf_manual = ROOT / "docs" / "Eumbra_Command_Reference.pdf"
 if pdf_manual.exists():

@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Plotly from "plotly.js-dist-min";
 import { jsPDF } from "jspdf";
-import { Download, FileImage } from "lucide-react";
+import { BarChart3, BoxSelect, Download, FileImage, ScatterChart } from "lucide-react";
+import { Segmented, Tabs } from "./ui";
+import { getTheme } from "../lib/theme";
+import { PLOT_CHROME } from "../lib/plotChrome";
 import type { PairResult } from "../types/api";
 import { exportChartToPath } from "../lib/api";
 import { nativeSaveFile, triggerDataUrlDownload } from "../lib/native";
@@ -18,6 +21,7 @@ export default function ChartsPanel({ results }: ChartsPanelProps) {
   // Without TM-scores (USalign missing / not selected) show the RMSD distribution instead of an empty plot.
   const boxMetric = hasTm ? boxMetricChoice : "complex_rmsd";
   const [exportMsg, setExportMsg] = useState("");
+  const [tab, setTab] = useState<"scatter" | "box" | "bar">("scatter");
   const boxRef = useRef<HTMLDivElement | null>(null);
   const barRef = useRef<HTMLDivElement | null>(null);
   const scatterRef = useRef<HTMLDivElement | null>(null);
@@ -153,7 +157,12 @@ export default function ChartsPanel({ results }: ChartsPanelProps) {
         payloadUrl = pngDataUrl;
         if (format === "pdf") {
           const pdf = new jsPDF({ orientation: "landscape", unit: "pt", format: [900, 480] });
-          pdf.setFillColor(18, 14, 12);
+          const paper = PLOT_CHROME[getTheme()].paper;
+          pdf.setFillColor(
+            parseInt(paper.slice(1, 3), 16),
+            parseInt(paper.slice(3, 5), 16),
+            parseInt(paper.slice(5, 7), 16)
+          );
           pdf.rect(0, 0, 900, 480, "F");
           pdf.addImage(pngDataUrl, "PNG", 20, 15, 860, 445);
           payloadUrl = pdf.output("datauristring");
@@ -249,129 +258,97 @@ export default function ChartsPanel({ results }: ChartsPanelProps) {
     );
   }, [okResults]);
 
+  // Tabs keep every chart mounted (exports and Plotly effects unchanged); the newly shown chart
+  // is resized once because Plotly measured it while it was display:none.
+  useEffect(() => {
+    const el = tab === "scatter" ? scatterRef.current : tab === "box" ? boxRef.current : barRef.current;
+    if (!el) return;
+    const id = requestAnimationFrame(() => {
+      try {
+        void Plotly.Plots.resize(el);
+      } catch {
+        /* not yet plotted */
+      }
+    });
+    return () => cancelAnimationFrame(id);
+  }, [tab]);
+
   if (okResults.length === 0) return null;
 
+  const exportBtn =
+    "flex h-7 items-center gap-1 rounded-[var(--radius-sm)] bg-raised px-2.5 text-[11px] font-medium text-ink-2 ring-1 ring-inset ring-hairline hover:bg-lift hover:text-ink";
+  const exportRow = (el: () => HTMLDivElement | null, base: string) => (
+    <div className="flex items-center gap-1.5">
+      <span className="mr-1 text-[10px] font-semibold uppercase tracking-[0.08em] text-ink-3">Export</span>
+      <button type="button" onClick={() => handleSaveChart(el(), base, "png")} className={exportBtn}>
+        <FileImage className="h-3.5 w-3.5 text-copper" /> PNG
+      </button>
+      <button type="button" onClick={() => handleSaveChart(el(), base, "svg")} className={exportBtn}>
+        <Download className="h-3.5 w-3.5 text-ink-3" /> SVG
+      </button>
+      <button type="button" onClick={() => handleSaveChart(el(), base, "pdf")} className={exportBtn}>
+        <Download className="h-3.5 w-3.5 text-copper-hi" /> PDF
+      </button>
+    </div>
+  );
+
   return (
-    <section className="space-y-4 rounded-lg border border-line bg-panel p-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+    <section
+      data-testid="benchmark-charts"
+      className="overflow-hidden rounded-[var(--radius-lg)] bg-panel ring-1 ring-inset ring-hairline"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-3 px-4 pt-3">
         <div>
-          <h2 className="text-sm font-medium text-ink">Oligomeric Category Visualizations</h2>
-          <p className="text-xs text-ink-2">
+          <h2 className="text-[13px] font-semibold text-ink">Oligomeric Category Visualizations</h2>
+          <p className="text-[11px] text-ink-3">
             Compare quaternary assembly accuracy across oligomeric groups (high-res 3× export).
           </p>
         </div>
-        <div className="flex items-center gap-2">
-          <div className="flex rounded-lg bg-canvas p-1 text-xs">
-            <button
-              type="button"
-              onClick={() => setBoxMetric("complex_tm")}
-              disabled={!hasTm}
-              title={hasTm ? undefined : "No TM-scores in this run (USalign unavailable or TM-score not selected)"}
-              className={`rounded px-2.5 py-1 font-medium ${
-                boxMetric === "complex_tm" ? "bg-copper-lo text-ink" : "text-ink-2"
-              }`}
-            >
-              TM-Score Box
-            </button>
-            <button
-              type="button"
-              onClick={() => setBoxMetric("complex_rmsd")}
-              className={`rounded px-2.5 py-1 font-medium ${
-                boxMetric === "complex_rmsd" ? "bg-copper-lo text-ink" : "text-ink-2"
-              }`}
-            >
-              RMSD Box
-            </button>
-          </div>
-        </div>
+        {tab === "box" && (
+          <Segmented
+            ariaLabel="Box plot metric"
+            value={boxMetric}
+            onChange={setBoxMetric}
+            options={[
+              {
+                value: "complex_tm",
+                label: "TM-Score Box",
+                disabled: !hasTm,
+                title: hasTm ? undefined : "No TM-scores in this run (USalign unavailable or TM-score not selected)",
+              },
+              { value: "complex_rmsd", label: "RMSD Box" },
+            ]}
+          />
+        )}
       </div>
 
-      {exportMsg && (
-        <div className="rounded-lg border border-line bg-raised px-3 py-1.5 text-xs text-ok">
-          {exportMsg}
-        </div>
-      )}
+      <Tabs
+        className="mt-2 px-3"
+        ariaLabel="Benchmark charts"
+        value={tab}
+        onChange={setTab}
+        items={[
+          { value: "scatter", label: "TM vs RMSD", icon: <ScatterChart className="h-3.5 w-3.5" />, testId: "chart-tab-scatter" },
+          { value: "box", label: "Box plot", icon: <BoxSelect className="h-3.5 w-3.5" />, testId: "chart-tab-box" },
+          { value: "bar", label: "Category bar", icon: <BarChart3 className="h-3.5 w-3.5" />, testId: "chart-tab-bar" },
+        ]}
+        trailing={
+          exportMsg ? <span className="truncate text-[11px] text-ok">{exportMsg}</span> : undefined
+        }
+      />
 
-      <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
-        <div className="rounded-lg border border-line bg-well p-3">
-          <div ref={boxRef} className="h-[340px] w-full" />
-          <div className="mt-2 flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => handleSaveChart(boxRef.current, `eumbra_${boxMetric}_boxplot`, "png")}
-              className="flex items-center gap-1 rounded border border-line bg-raised px-2.5 py-1 text-xs text-ink hover:border-copper hover:bg-lift"
-            >
-              <FileImage className="h-3.5 w-3.5 text-copper" /> PNG
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSaveChart(boxRef.current, `eumbra_${boxMetric}_boxplot`, "svg")}
-              className="flex items-center gap-1 rounded border border-line bg-raised px-2.5 py-1 text-xs text-ink hover:border-copper hover:bg-lift"
-            >
-              <Download className="h-3.5 w-3.5 text-ink-3" /> SVG
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSaveChart(boxRef.current, `eumbra_${boxMetric}_boxplot`, "pdf")}
-              className="flex items-center gap-1 rounded border border-line bg-raised px-2.5 py-1 text-xs text-ink hover:border-copper hover:bg-lift"
-            >
-              <Download className="h-3.5 w-3.5 text-copper-hi" /> PDF
-            </button>
-          </div>
+      <div className="p-3">
+        <div className={tab === "scatter" ? "rounded-[var(--radius-md)] bg-well p-3 shadow-[var(--shadow-inset)]" : "hidden"}>
+          <div ref={scatterRef} className="h-[400px] w-full" />
+          <div className="mt-2 flex justify-end">{exportRow(() => scatterRef.current, "eumbra_tm_vs_rmsd_scatter")}</div>
         </div>
-
-        <div className="rounded-lg border border-line bg-well p-3">
-          <div ref={barRef} className="h-[340px] w-full" />
-          <div className="mt-2 flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => handleSaveChart(barRef.current, "eumbra_tm_comparison_bar", "png")}
-              className="flex items-center gap-1 rounded border border-line bg-raised px-2.5 py-1 text-xs text-ink hover:border-copper hover:bg-lift"
-            >
-              <FileImage className="h-3.5 w-3.5 text-copper" /> PNG
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSaveChart(barRef.current, "eumbra_tm_comparison_bar", "svg")}
-              className="flex items-center gap-1 rounded border border-line bg-raised px-2.5 py-1 text-xs text-ink hover:border-copper hover:bg-lift"
-            >
-              <Download className="h-3.5 w-3.5 text-ink-3" /> SVG
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSaveChart(barRef.current, "eumbra_tm_comparison_bar", "pdf")}
-              className="flex items-center gap-1 rounded border border-line bg-raised px-2.5 py-1 text-xs text-ink hover:border-copper hover:bg-lift"
-            >
-              <Download className="h-3.5 w-3.5 text-copper-hi" /> PDF
-            </button>
-          </div>
+        <div className={tab === "box" ? "rounded-[var(--radius-md)] bg-well p-3 shadow-[var(--shadow-inset)]" : "hidden"}>
+          <div ref={boxRef} className="h-[400px] w-full" />
+          <div className="mt-2 flex justify-end">{exportRow(() => boxRef.current, `eumbra_${boxMetric}_boxplot`)}</div>
         </div>
-      </div>
-
-      <div className="rounded-lg border border-line bg-well p-3">
-        <div ref={scatterRef} className="h-[360px] w-full" />
-        <div className="mt-2 flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={() => handleSaveChart(scatterRef.current, "eumbra_tm_vs_rmsd_scatter", "png")}
-            className="flex items-center gap-1 rounded border border-line bg-raised px-2.5 py-1 text-xs text-ink hover:border-copper hover:bg-lift"
-          >
-            <FileImage className="h-3.5 w-3.5 text-copper" /> PNG
-          </button>
-          <button
-            type="button"
-            onClick={() => handleSaveChart(scatterRef.current, "eumbra_tm_vs_rmsd_scatter", "svg")}
-            className="flex items-center gap-1 rounded border border-line bg-raised px-2.5 py-1 text-xs text-ink hover:border-copper hover:bg-lift"
-          >
-            <Download className="h-3.5 w-3.5 text-ink-3" /> SVG
-          </button>
-          <button
-            type="button"
-            onClick={() => handleSaveChart(scatterRef.current, "eumbra_tm_vs_rmsd_scatter", "pdf")}
-            className="flex items-center gap-1 rounded border border-line bg-raised px-2.5 py-1 text-xs text-ink hover:border-copper hover:bg-lift"
-          >
-            <Download className="h-3.5 w-3.5 text-copper-hi" /> PDF
-          </button>
+        <div className={tab === "bar" ? "rounded-[var(--radius-md)] bg-well p-3 shadow-[var(--shadow-inset)]" : "hidden"}>
+          <div ref={barRef} className="h-[400px] w-full" />
+          <div className="mt-2 flex justify-end">{exportRow(() => barRef.current, "eumbra_tm_comparison_bar")}</div>
         </div>
       </div>
     </section>

@@ -332,6 +332,22 @@ def test_corrupt_malformed_and_non_coordinate_files(tmp_path: Path, monkeypatch:
     assert not (tmp_path / "escaped.pdb").exists()
 
 
+def test_pae_rejects_duplicate_and_invalid_values_preserves_direction():
+    data = {"residue1": [1, 1, 2, 2], "residue2": [1, 2, 1, 2], "distance": [0, 1.123456, 2, 0]}
+    result = parse_pae_json(json.dumps(data))
+    assert result["matrix"] == [[0, 1.123456], [2, 0]]
+    assert result["mean_pae"] == pytest.approx(3.123456 / 4)
+    for bad in [
+        dict(data, max_predicted_aligned_error=-1), dict(data, max_predicted_aligned_error=True),
+        dict(data, max_predicted_aligned_error=10**500),
+        dict(data, residue1=[1, 1, 1, 2]), dict(data, residue2=[1, 2, 1.5, 2]),
+        dict(data, distance=[0, 1, -1, 0]), dict(data, residue2=[True, 2, 1, 2]),
+        {"pae": [[-1]]}, {"pae": [[True]]}, {"pae": [["3"]]}, [data, data],
+    ]:
+        with pytest.raises(PAEError):
+            parse_pae_json(json.dumps(bad))
+
+
 def test_pae_json_stress_all_schemas_and_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Stress PAE parser and API with AF2, AF3, sparse triplets, downsampling, NaN/Inf, malformed, oversized."""
     monkeypatch.setenv("EUMBRA_DATA_DIR", str(tmp_path / "data"))
@@ -589,7 +605,7 @@ def test_concurrent_api_stress_sessions_batch_convert_export(tmp_path: Path, mon
         )
         assert r4.status_code == 200 and r4.json()["rmsd"] < 0.05
         r5 = client.get(f"/api/analysis/{s1}/plddt")
-        assert r5.status_code == 200 and r5.json()["residue_count"] == 48
+        assert r5.status_code == 200 and r5.json()["mean_plddt"] is None
         r6 = client.post(
             "/api/analysis/pae",
             files={"file": (f"p_{idx}.json", pae_bytes, "application/json")},

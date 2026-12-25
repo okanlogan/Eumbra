@@ -13,11 +13,16 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.app import create_app
-from backend.config import get_sample_zip_path
+from backend.config import get_sample_zip_path, get_top8000_dir
 from backend.core.plots import (
+    TOP8000_PROVENANCE,
+    _RAMA_TABLES,
     _classify_rama_region,
     _detect_bfactor_mode,
     _eval_rama_grid,
+    _load_rama_grid,
+    _rama_angles,
+    _rama_type,
     compute_contact_map,
     compute_plddt_summary,
     compute_ramachandran,
@@ -29,6 +34,255 @@ SKIP_NO_SAMPLE = pytest.mark.skipif(
     not get_sample_zip_path().exists(),
     reason="sample_data/Part III.zip not present",
 )
+
+
+def test_top8000_nodes_interpolation_and_periodic_seam():
+    # Four transcribed General file nodes, ordered by psi then phi.
+    a, b, c, d = 0.9947157178664311, 0.9567866289765165, 0.9344730176641965, 0.8802982934877109
+    assert _eval_rama_grid(-63, -41, "General") == a
+    assert _eval_rama_grid(-62.5, -39.5, "General") == pytest.approx((3*a+b+9*c+3*d)/16)
+    seam = np.mean([0.005560270487425575, 0.007019335197746127, 0.0034230091396416297, 0.004306548647892551])
+    assert _eval_rama_grid(180, -180, "General") == pytest.approx(seam)
+    assert _eval_rama_grid(-180, 540, "General") == pytest.approx(seam)
+    assert _eval_rama_grid(0, 0, "General") == 0
+    assert _eval_rama_grid(-63, -41, "Cis-Proline") == pytest.approx(0.0060207991242474)
+
+
+@pytest.mark.parametrize("aa,following,omega,label,cut", [
+    ("G", "P", None, "Glycine", 0.001),
+    ("P", "P", -89.9, "Cis-Proline", 0.002),
+    ("P", "A", 90, "Trans-Proline", 0.001),
+    ("I", "P", None, "Pre-Proline", 0.001),
+    ("V", "A", None, "Isoleucine / Valine", 0.001),
+    ("A", "A", None, "General", 0.0005),
+])
+def test_top8000_class_priority_and_boundaries(aa, following, omega, label, cut):
+    assert _rama_type(aa, following, omega) == label
+    assert _classify_rama_region(0.02, label) == "Favored"
+    assert _classify_rama_region(cut, label) == "Allowed"
+    assert _classify_rama_region(np.nextafter(cut, 0), label) == "Outlier"
+
+
+def _rama_triplet():
+    st = gemmi.read_pdb_string(
+        "ATOM      1  CA  ALA A   1       0.000   1.000   0.000  1.00 10.00           C\n"
+        "ATOM      2  C   ALA A   1       0.000   0.000   0.000  1.00 10.00           C\n"
+        "ATOM      3  N   PRO A   1A      1.300   0.000   0.000  1.00 10.00           N\n"
+        "ATOM      4  CA APRO A   1A      1.300   0.000   1.000  0.30 10.00           C\n"
+        "ATOM      5  CA BPRO A   1A      1.300   1.000   0.000  0.70 10.00           C\n"
+        "ATOM      6  C   PRO A   1A      2.200   1.500   1.000  1.00 10.00           C\n"
+        "ATOM      7  N   ALA A   2       2.500   2.500   1.200  1.00 10.00           N\nEND\n"
+    )
+    st.setup_entities()
+    return st
+
+
+def test_top8000_altloc_prefers_geometry_over_occupancy():
+    st = _rama_triplet()
+    current = st[0][0][1]
+    current[2].pos = current[0].pos  # CA B lies on N, leaving CA A as the valid conformer.
+
+    result = compute_ramachandran(st, "s", "alternate")
+
+    assert result["total_evaluated"] == 1
+    assert result["points"][0]["altloc"] == "A"
+    assert "undefined_angle" not in result["skip_reasons"]
+
+
+def test_top8000_peptide_link_excludes_two_angstrom_boundary():
+    st = _rama_triplet()
+    st[0][0][0][1].pos = gemmi.Position(-0.7, 0, 0)
+
+    result = compute_ramachandran(st, "s", "link boundary")
+
+    assert result["points"] == []
+    assert result["skip_reasons"]["chain_break"] == 1
+
+
+def test_top8000_keeps_first_model_and_chain_boundaries():
+    st = _rama_triplet()
+    second_chain = st[0][0].clone()
+    second_chain.name = "B"
+    st[0].add_chain(second_chain)
+    second_model = gemmi.Model(2)
+    second_model.add_chain(st[0][0].clone())
+    st.add_model(second_model)
+
+    result = compute_ramachandran(st, "s", "ensemble")
+
+    assert [point["chain"] for point in result["points"]] == ["A", "B"]
+    assert result["total_evaluated"] == 2
+    assert result["skipped_count"] == 4
+
+
+def test_top8000_insertion_altloc_omega_modified():
+    st = _rama_triplet()
+    prev, curr, nxt = st[0][0]
+    result = compute_ramachandran(st, "s", "alt")
+    point, = result["points"]
+    assert (point["seq"], point["icode"], point["altloc"], point["type"]) == (1, "A", "B", "Cis-Proline")
+    assert result["skip_reasons"] == {"terminus": 2}
+    assert set(result["contours"]) == set(result["contour_thresholds"]) == set(result["histogram_by_type"])
+    assert len(result["contours"]) == 6
+    assert result["contours"]["General"][0] == result["contours"]["General"][-1]
+    prev[0].pos.y = -1
+    assert compute_ramachandran(st, "s", "trans")["points"][0]["type"] == "Trans-Proline"
+    curr.name = "MSE"
+    curr.het_flag = "H"
+    assert compute_ramachandran(st, "s", "modified")["points"][0]["type"] == "General"
+    curr[0].altloc = "C"
+    with pytest.raises(ValueError, match="incompatible_altloc"):
+        _rama_angles(prev, curr, nxt, False)
+
+
+def test_top8000_break_missing_atoms_and_degenerate_backbone():
+    st = _rama_triplet()
+    prev, curr, nxt = st[0][0]
+    nxt[0].pos.x += 10
+    with pytest.raises(ValueError, match="chain_break"):
+        _rama_angles(prev, curr, nxt, True)
+    nxt[0].pos.x -= 10
+    del prev[0]
+    with pytest.raises(ValueError, match="missing_omega"):
+        _rama_angles(prev, curr, nxt, True)
+    assert _rama_angles(prev, curr, nxt, False)[2] is None
+    curr[1].pos = curr[2].pos = gemmi.Position(2, 0, 0)
+    with pytest.raises(ValueError, match="undefined_angle"):
+        _rama_angles(prev, curr, nxt, False)
+    del curr[0]
+    with pytest.raises(ValueError, match="missing_backbone"):
+        _rama_angles(prev, curr, nxt, False)
+
+
+def test_top8000_provenance_checksums_and_corruption_detection(tmp_path: Path):
+    import hashlib
+    import json
+    import shutil
+
+    data_dir = get_top8000_dir()
+    prov_path = data_dir / "PROVENANCE.json"
+    lic_path = data_dir / "LICENSE.md"
+    assert prov_path.is_file() and lic_path.is_file()
+    prov = json.loads(prov_path.read_text(encoding="utf-8"))
+    assert prov["license"] == "CC-BY-4.0" and prov["modified"] is False
+    assert set(prov["tables"]) == set(_RAMA_TABLES) == set(TOP8000_PROVENANCE["tables"])
+
+    for cls_name, (stem, allowed, expected_sha) in _RAMA_TABLES.items():
+        tbl_meta = prov["tables"][cls_name]
+        fpath = data_dir / f"rama8000-{stem}.data"
+        raw = fpath.read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == expected_sha == tbl_meta["sha256"]
+        assert len(raw) == tbl_meta["bytes"]
+        assert tbl_meta["allowed_threshold"] == allowed
+        assert tbl_meta["favored_threshold"] == 0.02
+        grid = _load_rama_grid(cls_name, data_dir)
+        assert int(np.count_nonzero(grid)) == tbl_meta["nonzero_bins"]
+
+    # Tampered offline file must fail SHA-256 verification cleanly.
+    bad_dir = tmp_path / "top8000_tampered"
+    shutil.copytree(data_dir, bad_dir)
+    target = bad_dir / "rama8000-cispro.data"
+    target.write_bytes(target.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="Top8000 checksum mismatch"):
+        _load_rama_grid("Cis-Proline", bad_dir)
+
+
+def test_top8000_unk_zero_occupancy_modified_and_microheterogeneity():
+    # 1. UNK (8TKG cryo-EM backbone), SAR (sarcosine, gemmi code 'g'), HYP (code 'p'),
+    #    D-alanine DAL (ResidueKind.AAD), and zero-occupancy terminal N (1K32 crystallographic pattern).
+    st = gemmi.read_pdb_string(
+        "ATOM      1  CA  ALA A   1       0.000   1.000   0.000  1.00 10.00           C\n"
+        "ATOM      2  C   ALA A   1       0.000   0.000   0.000  1.00 10.00           C\n"
+        "ATOM      3  N   UNK A   2       1.320   0.000   0.000  1.00 10.00           N\n"
+        "ATOM      4  CA  UNK A   2       2.000   1.200   0.000  1.00 10.00           C\n"
+        "ATOM      5  C   UNK A   2       3.500   1.100   0.000  1.00 10.00           C\n"
+        "HETATM    6  N   SAR A   3       4.150   0.000   0.000  1.00 10.00           N\n"
+        "HETATM    7  CA  SAR A   3       5.600   0.000   0.000  1.00 10.00           C\n"
+        "HETATM    8  C   SAR A   3       6.200   1.350   0.000  1.00 10.00           C\n"
+        "HETATM    9  N   HYP A   4       7.500   1.450   0.000  1.00 10.00           N\n"
+        "HETATM   10  CA  HYP A   4       8.200   2.700   0.000  1.00 10.00           C\n"
+        "HETATM   11  C   HYP A   4       9.700   2.600   0.000  1.00 10.00           C\n"
+        "ATOM     12  N   ASN A   5      10.350   1.450   0.100  0.00 40.00           N\n"
+        "ATOM     13  CA  ASN A   5      11.800   1.400   0.100  0.00 40.00           C\n"
+        "ATOM     14  C   ASN A   5      12.400   2.750   0.100  0.00 40.00           C\nEND\n"
+    )
+    res = compute_ramachandran(st, "s_edge", "edge")
+    assert res["points"] == []
+    assert res["skip_reasons"] == {"terminus": 2, "unsupported_residue": 3}
+    assert res["reference"]["license"] == "CC-BY-4.0"
+
+    # D-amino acid (DAL) must be excluded as unsupported_residue, not scored on L-amino Top8000 grids.
+    st_d = gemmi.read_pdb_string(
+        "ATOM      1  C   ALA A   1       0.000   0.000   0.000  1.00 10.00           C\n"
+        "HETATM    2  N   DAL A   2       1.320   0.000   0.000  1.00 10.00           N\n"
+        "HETATM    3  CA  DAL A   2       2.000   1.200   0.000  1.00 10.00           C\n"
+        "HETATM    4  C   DAL A   2       3.500   1.100   0.000  1.00 10.00           C\n"
+        "ATOM      5  N   ALA A   3       4.150   0.000   0.000  1.00 10.00           N\nEND\n"
+    )
+    res_d = compute_ramachandran(st_d, "s_d", "dal")
+    assert res_d["points"] == []
+    assert res_d["skip_reasons"] == {"terminus": 2, "unsupported_residue": 1}
+
+    # 2. Microheterogeneity at position 2 (ASER@0.65 vs BGLY@0.35) must not cross-merge A and B or pair SER2->GLY2.
+    st_micro = gemmi.read_pdb_string(
+        "ATOM      1  CA  ALA A   1       0.000   1.000   0.000  1.00 10.00           C\n"
+        "ATOM      2  C   ALA A   1       0.000   0.000   0.000  1.00 10.00           C\n"
+        "ATOM      3  N  ASER A   2       1.320   0.000   0.000  0.65 10.00           N\n"
+        "ATOM      4  CA ASER A   2       2.000   1.200   0.200  0.65 10.00           C\n"
+        "ATOM      5  C  ASER A   2       3.500   1.100   0.100  0.65 10.00           C\n"
+        "ATOM      6  N  BGLY A   2       1.320   0.050  -0.100  0.35 10.00           N\n"
+        "ATOM      7  CA BGLY A   2       2.050   1.220  -0.300  0.35 10.00           C\n"
+        "ATOM      8  C  BGLY A   2       3.520   1.120  -0.200  0.35 10.00           C\n"
+        "ATOM      9  N   PRO A   3       4.150   0.000   0.000  1.00 10.00           N\n"
+        "ATOM     10  CA  PRO A   3       5.600   0.000   0.000  1.00 10.00           C\n"
+        "ATOM     11  C   PRO A   3       6.200   1.350   0.000  1.00 10.00           C\nEND\n"
+    )
+    res_micro = compute_ramachandran(st_micro, "s_micro", "micro")
+    (pt_micro,) = res_micro["points"]
+    assert (pt_micro["seq"], pt_micro["resn"], pt_micro["altloc"], pt_micro["type"]) == (
+        2,
+        "SER",
+        "A",
+        "Pre-Proline",
+    )
+
+    # 3. Non-Proline conformer selection must not be biased by optional prev.CA having only altloc A.
+    st_unbiased = gemmi.read_pdb_string(
+        "ATOM      1  CA AALA A   1       0.000   1.000   0.000  1.00 10.00           C\n"
+        "ATOM      2  C   ALA A   1       0.000   0.000   0.000  1.00 10.00           C\n"
+        "ATOM      3  N   VAL A   2       1.320   0.000   0.000  1.00 10.00           N\n"
+        "ATOM      4  CA AVAL A   2       1.320   0.000   1.000  0.45 10.00           C\n"
+        "ATOM      5  CA BVAL A   2       1.320   1.000   0.000  0.55 10.00           C\n"
+        "ATOM      6  C   VAL A   2       2.200   1.500   1.000  1.00 10.00           C\n"
+        "ATOM      7  N   ALA A   3       2.500   2.500   1.200  1.00 10.00           N\nEND\n"
+    )
+    (pt_val,) = compute_ramachandran(st_unbiased, "s_unb", "unb")["points"]
+    assert (pt_val["altloc"], pt_val["type"], pt_val["omega"]) == ("B", "Isoleucine / Valine", None)
+
+
+def test_modified_polymer_sasa_and_missing_rsa():
+    st = gemmi.read_pdb_string(
+        "ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 10.00           C\n"
+        "HETATM    2  CA  MSE A   2       3.800   0.000   0.000  1.00 10.00           C\n"
+        "HETATM    3  CA  SEP A   3       7.600   0.000   0.000  1.00 10.00           C\n"
+        "ATOM      4  CA  ALA A   4      11.400   0.000   0.000  1.00 10.00           C\nEND\n"
+    )
+    st.setup_entities()
+    profile = compute_residue_profiles(st, "s", "modified")
+    _, mse, sep, _ = profile["residues"]
+    assert mse["sasa"] > 0 and mse["rsa"] == pytest.approx(mse["sasa"] / 224, abs=1e-4)
+    assert sep["sasa"] > 0 and sep["rsa"] is None
+    assert profile["buried_count"] + profile["exposed_count"] == 3
+
+
+def test_missing_surface_is_not_buried(monkeypatch):
+    from backend.core import plots
+
+    monkeypatch.setattr(plots.ShrakeRupley, "compute", lambda *args, **kwargs: None)
+    profile = plots._compute_residue_profiles_uncached(_two_chain_structure(), "s", "missing")
+    assert all(r["sasa"] is None and r["rsa"] is None for r in profile["residues"])
+    assert profile["mean_sasa"] is None
+    assert profile["buried_count"] == profile["exposed_count"] == 0
 
 
 def _two_chain_structure():
@@ -84,13 +338,13 @@ def test_all_vs_named_chain_is_rectangular():
 
 
 @pytest.mark.parametrize("marker", ["chai", "chai1", "Chai-1", "chai_1"])
-def test_chai_token_detection(marker):
+def test_model_name_alone_is_not_confidence_evidence(marker):
     st = gemmi.Structure()
     st.raw_remarks = ["REMARK 350 APPLY THE FOLLOWING TO CHAINS: A"]
     assert _detect_bfactor_mode(st, "chain_A.pdb", "foo_chain_A", [25]) == "bfactor"
-    assert _detect_bfactor_mode(st, f"model_{marker}.cif", "", [25]) == "plddt"
+    assert _detect_bfactor_mode(st, f"model_{marker}.cif", "", [25]) == "bfactor"
     st.raw_remarks = [f"REMARK   1 MODEL {marker}"]
-    assert _detect_bfactor_mode(st, "model", "", [25]) == "plddt"
+    assert _detect_bfactor_mode(st, "model", "", [25]) == "bfactor"
 
 
 def test_experimental_evidence_beats_model_markers_and_invalidates_cache():
@@ -132,15 +386,142 @@ def test_profile_cache_includes_cell_and_secondary_structure_headers():
 
 def test_normalized_confidence_matches_summary_and_preserves_experimental_values():
     st = _two_chain_structure()
+    assert compute_plddt_summary(st)["mean_plddt"] is None
+    assert _detect_bfactor_mode(st, "af_model", "", [90, 92]) == "bfactor"
+    st.raw_remarks = ["REMARK   1 B-FACTORS CONTAIN PLDDT"]
+    assert _detect_bfactor_mode(st, "", "", [105]) == "bfactor"
     summary = compute_plddt_summary(st)
     profile = compute_residue_profiles(st, "unit", "model")
     assert profile["bfactor_mode"] == "plddt"
     assert [r["bfactor"] for r in profile["residues"]] == [95, 75]
+    assert [r["raw_bfactor"] for r in profile["residues"]] == pytest.approx([0.95, 0.75])
     assert summary["mean_plddt"] == profile["mean_bfactor"] == 85
     st.resolution = 1.6
     experimental = compute_residue_profiles(st, "unit", "model")
     assert experimental["bfactor_mode"] == "bfactor"
     assert experimental["mean_bfactor"] == 0.85
+
+
+def test_alphafold_cif_preserves_plddt_across_session_roundtrip():
+    from backend.core.editor import SESSIONS
+
+    st = _two_chain_structure()
+    for ch in st[0]:
+        for res in ch:
+            for atom in res:
+                atom.b_iso = 92.5
+    sw = gemmi.SoftwareItem()
+    sw.name = "AlphaFold"
+    st.meta.software = [sw]
+    sess = SESSIONS.open_structure("fold_4l0p_af_model_0", st)
+    try:
+        assert sess["bfactor"]["kind"] == "plddt"
+        assert sess["format"] == "cif"
+        restored = SESSIONS.open_text("fold_4l0p_af_model_0", sess["data"], sess["format"])
+        try:
+            assert restored["bfactor"]["kind"] == "plddt"
+        finally:
+            SESSIONS.delete_session(restored["session_id"])
+    finally:
+        SESSIONS.delete_session(sess["session_id"])
+
+
+_AFDB_TITLE = "ALPHAFOLD MONOMER V2.0 PREDICTION FOR HEMOGLOBIN SUBUNIT ALPHA (P69905)"
+
+
+def _plddt_model(source: str) -> gemmi.Structure:
+    """Two-chain model whose pLDDT provenance is either mmCIF software metadata or a PDB TITLE."""
+    st = _two_chain_structure()
+    for ch in st[0]:
+        for res in ch:
+            for atom in res:
+                atom.b_iso = 92.5
+    if source == "software":
+        sw = gemmi.SoftwareItem()
+        sw.name = "AlphaFold"
+        st.meta.software = [sw]
+    elif source == "title":
+        st.info["_struct.title"] = _AFDB_TITLE
+        st = gemmi.read_pdb_string(st.make_pdb_string())  # exactly what a downloaded PDB yields
+    return st
+
+
+def test_alphafold_db_pdb_title_is_confidence_evidence():
+    st = _plddt_model("title")
+    assert _detect_bfactor_mode(st, "", "", [92.5]) == "plddt"
+    assert _detect_bfactor_mode(st, "", "", [105]) == "bfactor"
+    assert compute_plddt_summary(st)["mean_plddt"] == 92.5
+    st.resolution = 1.8  # experimental evidence always wins
+    assert _detect_bfactor_mode(st, "", "", [92.5]) == "bfactor"
+
+
+@pytest.mark.parametrize("title", [
+    "CRYSTAL STRUCTURE SOLVED WITH AN ALPHAFOLD PREDICTION",
+    "ALPHAFOLD-GUIDED DESIGN OF A BINDER",
+    "COMPARISON WITH THE ALPHAFOLD MONOMER V2.0 PREDICTION FOR P69905",
+    "",
+])
+def test_title_mentioning_alphafold_is_not_confidence_evidence(title):
+    st = _plddt_model("none")
+    st.info["_struct.title"] = title
+    assert _detect_bfactor_mode(st, "", "", [92.5]) == "bfactor"
+
+
+_PLDDT_SOURCES = [("software", "plddt"), ("title", "plddt"), ("none", "unknown")]
+
+
+@pytest.mark.parametrize("source,kind", _PLDDT_SOURCES)
+def test_sync_sessions_preserves_bfactor_kind(source, kind):
+    from backend.core.editor import EditorSessionStore
+
+    store = EditorSessionStore()
+    opened = store.open_structure("model", _plddt_model(source))
+    sid = opened["session_id"]
+    assert opened["bfactor"]["kind"] == kind
+
+    # A payload carrying coordinates replaces the live structure, as undo/redo does.
+    # Two passes prove that the serialized form is stable.
+    for _ in range(2):
+        target = EditorSessionStore()
+        target.sync_sessions([opened])
+        restored = target.get_summary(sid)
+        assert restored["bfactor"] == opened["bfactor"]
+        assert restored["chains"] == opened["chains"]
+        assert restored["counts"] == opened["counts"]
+        summary = compute_plddt_summary(target._get(sid).structure)
+        assert summary["available"] is (kind == "plddt")
+        opened = restored
+
+    for part in target.split_chains(sid):
+        assert part["bfactor"]["kind"] == kind
+
+
+@pytest.mark.parametrize("source,kind", _PLDDT_SOURCES)
+def test_eumbra_file_preserves_bfactor_kind(source, kind, tmp_path: Path):
+    from backend.core.editor import SESSIONS
+
+    client = TestClient(create_app())
+    opened = SESSIONS.open_structure("model", _plddt_model(source))
+    sid = opened["session_id"]
+    try:
+        payload = {
+            "schema_version": 1,
+            "active_session_id": sid,
+            "objects": [{"session": opened, "visible": True, "layers": []}],
+        }
+        path = str(tmp_path / "model.eumbra")
+        assert client.post("/api/sessions/save", json={"path": path, "session": payload}).status_code == 200
+        SESSIONS.clear_all()  # the file must be the only source of the metadata
+        resp = client.post("/api/sessions/open", json={"path": path})
+        assert resp.status_code == 200, resp.text
+        restored = resp.json()["session"]["objects"][0]["session"]
+        assert restored["bfactor"] == opened["bfactor"]
+        assert restored["bfactor"]["kind"] == kind
+        assert restored["counts"] == opened["counts"]
+        plddt = client.get(f"/api/analysis/{sid}/plddt").json()
+        assert plddt["available"] is (kind == "plddt")
+    finally:
+        SESSIONS.clear_all()
 
 
 def _extract_pair(tmp_path: Path) -> tuple[Path, Path]:
@@ -172,9 +553,8 @@ def test_ramachandran_4l0p_and_outlier(tmp_path: Path):
         data["favored_count"] + data["allowed_count"] + data["outlier_count"]
         == data["total_evaluated"]
     )
-    assert len(data["grid_axes"]) == 73
-    assert len(data["contours"]["General"]) == 73
-    assert len(data["contours"]["General"][0]) == 73
+    assert data["grid_axes"] == [-180, *range(-179, 180, 2), 180]
+    assert np.shape(data["contours"]["General"]) == (182, 182)
 
     # 36x36 VMD-style 3D histogram bins & counts
     assert len(data["histogram_bins"]) == 36
@@ -407,10 +787,31 @@ def test_synthetic_plots_sessions_and_charts_bundle(tmp_path: Path):
     r_prof = client.get(f"/api/analysis/{sid}/profiles")
     assert r_prof.status_code == 200
     prof = r_prof.json()
-    assert prof["bfactor_mode"] == "plddt"
+    assert prof["bfactor_mode"] == "bfactor"
     assert [b["chain"] for b in prof["chain_boundaries"]] == ["A", "B", "C", "D", "E"]
     assert prof["ss_summary"]["counts"]["H"] >= 20
 
     r_sess = client.get("/api/editor/sessions")
     assert r_sess.status_code == 200
     assert any(s["session_id"] == sid for s in r_sess.json()["sessions"])
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize("distance", [7.996, 8.0, 8.004])
+def test_contact_slider_uses_unrounded_distances(monkeypatch, sparse, distance):
+    """A 15 Å fetch must support a subsequent inclusive 8 Å UI/CSV filter."""
+    st = _two_chain_structure()
+    st[0][1][0][0].pos = gemmi.Position(distance, 0, 0)
+    if sparse:
+        monkeypatch.setattr("backend.core.plots._DENSE_CONTACT_LIMIT", 1)
+    result = compute_contact_map(st, "sid", "two", cutoff=15.0)
+    assert result["sparse"] is sparse
+    if sparse:
+        (x, y, reported), = result["contacts"]
+        assert (x, y) == (1, 0)
+    else:
+        reported = result["matrix"][0][1]
+    assert reported == distance
+    expected = int(distance <= 8.0)
+    assert int(reported <= 8.0) == expected
+    assert compute_contact_map(st, "sid", "two", cutoff=8.0)["contact_count"] == expected

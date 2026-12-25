@@ -774,3 +774,118 @@ def test_console_opacity_config_and_native_apply(tmp_path: Path, monkeypatch: py
     win.native.queued[0]()
     assert win.native.Opacity == pytest.approx(0.84)
     eumbra.apply_window_opacity(types.SimpleNamespace(native=None), 0.5)  # no native window: no-op
+
+
+def test_console_pin_reasserts_win32_topmost_and_runtime_opacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Pin applies Form.TopMost *and* SetWindowPos(HWND_TOPMOST) on the UI thread, a Deactivate
+    guard re-pins the console when focus returns to the main window, get_console_on_top reports
+    the real native flag, and the pop-out opacity defaults to 0.95 with a runtime override."""
+    import sys
+    import types
+
+    import eumbra
+
+    monkeypatch.setenv("EUMBRA_DATA_DIR", str(tmp_path / "data"))
+
+    class _Func:
+        def __class_getitem__(cls, _item):
+            return lambda fn: fn
+
+    monkeypatch.setitem(sys.modules, "System", types.SimpleNamespace(Func=_Func, Type=object))
+    monkeypatch.setattr(eumbra.sys, "platform", "win32")
+    topmost_calls: list[tuple[int, bool]] = []
+    monkeypatch.setattr(eumbra, "set_window_topmost", lambda hwnd, flag: topmost_calls.append((hwnd, flag)) or True)
+    monkeypatch.setattr(eumbra, "apply_windows_icon_async", lambda *a, **k: None)
+
+    class FakeHandle:
+        def ToInt64(self):  # noqa: N802 - .NET name
+            return 4242
+
+    class FakeDeactivate:
+        def __init__(self) -> None:
+            self.handlers: list = []
+
+        def __iadd__(self, fn):
+            self.handlers.append(fn)
+            return self
+
+    class FakeNative:
+        def __init__(self) -> None:
+            self.TopMost = False
+            self.Opacity = 1.0
+            self.Handle = FakeHandle()
+            self.Deactivate = FakeDeactivate()
+            self.queued: list = []
+
+        def BeginInvoke(self, fn):  # noqa: N802 - .NET name
+            self.queued.append(fn)
+
+        def run(self):
+            while self.queued:
+                self.queued.pop(0)()
+
+    class FakeEvent:
+        def __iadd__(self, fn):
+            return self
+
+    class FakeWindow:
+        def __init__(self, *args, **kwargs) -> None:
+            self.native = FakeNative()
+            self.events = types.SimpleNamespace(moved=FakeEvent(), resized=FakeEvent(), closed=FakeEvent())
+            self._Window__on_top = kwargs.get("on_top", False)
+
+        def show(self):
+            pass
+
+    windows: list = []
+
+    def fake_create_window(*args, **kwargs):
+        w = FakeWindow(*args, **kwargs)
+        windows.append(w)
+        return w
+
+    monkeypatch.setattr(eumbra.webview, "windows", windows)
+    monkeypatch.setattr(eumbra.webview, "screens", [])
+    monkeypatch.setattr(eumbra.webview, "create_window", fake_create_window)
+
+    coord = eumbra.DesktopCoordinator("http://127.0.0.1:1")
+    assert coord.get_console_opacity() == pytest.approx(0.95)  # legacy 0.84 config default upgraded
+    assert coord.open_console_window(False) is True
+    cw = windows[0]
+    assert len(cw.native.Deactivate.handlers) == 1
+
+    assert coord.set_console_on_top(True) is True
+    assert coord.get_console_on_top() is False  # not applied until the UI thread runs it
+    cw.native.run()
+    assert cw.native.TopMost is True and topmost_calls[-1] == (4242, True)
+    assert coord.get_console_on_top() is True
+
+    topmost_calls.clear()
+    cw.native.Deactivate.handlers[0](None, None)  # focus moved to the main window
+    assert topmost_calls == [(4242, True)]
+
+    coord.set_console_on_top(False)
+    cw.native.run()
+    assert cw.native.TopMost is False and topmost_calls[-1] == (4242, False)
+    topmost_calls.clear()
+    cw.native.Deactivate.handlers[0](None, None)
+    assert topmost_calls == []  # unpinned: no re-pin
+
+    assert coord.set_console_opacity(1.0) == pytest.approx(1.0)
+    cw.native.run()
+    assert cw.native.Opacity == pytest.approx(1.0)
+    assert coord.set_console_opacity(0.1) == pytest.approx(0.3)  # clamped
+    assert coord.get_console_opacity() == pytest.approx(0.3)
+    coord.close_child_windows()
+
+
+def test_console_opacity_legacy_defaults_upgrade_to_095(monkeypatch: pytest.MonkeyPatch):
+    """Untouched shipped defaults (0.84, 0.94) become the fixed 0.95; custom values are kept."""
+    import eumbra
+
+    for cfg, expected in ((0.84, 0.95), (0.94, 0.95), (0.7, 0.7), (1.0, 1.0)):
+        monkeypatch.setattr(eumbra, "get_console_opacity", lambda cfg=cfg: cfg)
+        assert eumbra.default_console_opacity() == pytest.approx(expected)
+    assert eumbra.clamp_console_opacity("bad") == pytest.approx(0.95)
