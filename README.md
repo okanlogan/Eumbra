@@ -105,6 +105,10 @@ Build USalign for the host OS with g++ (MinGW-w64 on Windows, Apple Clang's g++ 
 ```powershell
 python -c "from backend.engines.usalign import USALIGN_ENGINE; USALIGN_ENGINE.install(print)"
 ```
+Reduce and Probe are optional. With them the package can compute all-atom clashes and the MolProbity Clashscore. The command builds both from pinned source (Apache License 2.0) and adds their licenses, a SHA-256 manifest and the 66 MB hydrogen dictionary:
+```powershell
+python -c "from backend.engines.molprobity import build; build(print)"
+```
 Then build:
 ```powershell
 python packaging/build.py

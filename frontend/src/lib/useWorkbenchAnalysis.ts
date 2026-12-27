@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import type { WorkbenchViewerHandle } from "../components/workbench/WorkbenchViewer";
 import { analyzeInteractions, fetchMassProperties, measureGeometry } from "./api";
-import { createMassRequestTracker, formatInteractionSummary, formatMassPropertiesSummary, selectInteractionLines, type InteractionLine } from "./interactions";
+import { clashCaveats, createMassRequestTracker, formatInteractionSummary, formatMassPropertiesSummary, selectInteractionLines, type InteractionLine } from "./interactions";
 import { measurementObjectIds, type DistanceMeasurement, type MeasureKind, type PickedMeasurePoint } from "./measurements";
 import { resolveObjectPrefixExpr } from "./selection";
 import type { AtomRef, InteractionKind, InteractionOptions, InteractionPair, InteractionSummary, MassPropertiesResult } from "../types/api";
@@ -209,6 +209,7 @@ export function useWorkbenchAnalysis(ctx: Context) {
       setResults(old => [...old.filter(r => r.owner !== owner || r.kind !== type), next]);
       if (activeRef.current === owner) setFocus(old => old?.kind === type ? null : old);
       appendLog("ok", formatInteractionSummary(type, pairs, summary));
+      if (type === "clashes") for (const note of clashCaveats(summary)) appendLog("info", "  " + note);
     } catch (e) {
       if (requests.current.get(key) === req) {
         if (activeRef.current === owner) throw e;

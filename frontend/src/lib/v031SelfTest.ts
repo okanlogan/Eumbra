@@ -41,7 +41,7 @@ import {
 import { completeConsoleInput, CONSOLE_COMMAND_NAMES } from "./autocomplete";
 import { cameraMotionAngle, matchMorphAtoms, morphElapsed, morphFraction, nextTourLeg } from "./movie";
 import { applyMorphFrame, buildMorphPlan, fitRigid } from "./morph";
-import { atomLabel, createMassRequestTracker, formatInteractionSummary, formatMassPropertiesSummary, hbondBasis, bridgeBasis, interactionCsv, isTentative, isTentativeHBond, INTERACTION_LIMIT, selectInteractionLines, type InteractionLine } from "./interactions";
+import { atomLabel, clashBasis, clashCaveats, createMassRequestTracker, formatInteractionSummary, formatMassPropertiesSummary, hbondBasis, bridgeBasis, interactionCsv, isTentative, isTentativeHBond, INTERACTION_LIMIT, selectInteractionLines, type InteractionLine } from "./interactions";
 import { BFACTOR_ROYGB_GRADIENT, resolveActiveLegends, roygbHex } from "./colorLegend";
 import { applyCoulombToLayers, computeCoulombPotentials, coulombColor, hasPqrChargesInText, parsePqrAtoms } from "./coulomb";
 import { applySceneToObjects, getScene, isValidSceneName, removeScene, setScene } from "./scenes";
@@ -1936,6 +1936,8 @@ function testInteractionCommands(): void {
   parses("clashes 5FJV chain A, overlap = .6, exclude_14=1", (p) =>
     p.type === "interactions" && p.selections[0] === "5FJV chain A" &&
     p.options.overlap === 0.6 && p.options.exclude_14 === true);
+  parses("clashes method=all_atom hydrogens=keep nuclear=on", (p) =>
+    p.type === "interactions" && p.options.method === "all_atom" && p.options.hydrogens === "keep" && p.options.nuclear === true);
   parses("saltbridges include_his=true cutoff=4", (p) =>
     p.type === "interactions" && !p.selections.length && p.options.include_his === true && p.options.cutoff === 4);
   parses("saltbridges chain A include_unverified=on", (p) =>
@@ -1948,6 +1950,7 @@ function testInteractionCommands(): void {
     "hbonds cutoff=NaN", "hbonds cutoff=Infinity", "hbonds angle=181", "hbonds angle=-1",
     "hbonds h_distance=0", "hbonds acceptor_angle=181", "hbonds include_unverified=maybe",
     "saltbridges include_unverified=maybe", "clashes include_unverified=on", "clashes h_distance=2", "hbonds chain A,,chain B", "hbonds clear cutoff=3", "hbonds unknown=2", "hbonds cutoff=0",
+    "clashes method=probe", "hbonds method=heavy", "clashes nuclear=on", "clashes method=heavy hydrogens=keep", "clashes hydrogens=add",
     "clashes overlap=-.4", "clashes cutoff=3.5", "clashes overlap=.4 overlap=.6",
     "saltbridges a,b,c", "saltbridges include_his=maybe", "saltbridges cutoff=",
   ]) rejects(bad);
@@ -2581,6 +2584,34 @@ function testInteractionResults(): void {
     hbRow.endsWith("2.45,151.25,1.9,calculated,his_tautomer;direction,backbone-sidechain"),
     `hbonds CSV states method and assumptions (got ${hbRow})`);
   check(interactionCsv("clashes", [clash.pair]).includes("2.45,0.75,severe"), "CSV includes overlap and severity");
+  const probe = {
+    count: 1, inter_chain: 1, intra_chain: 0, min_distance: 2.45, mean_distance: 2.45, severe: 1, moderate: 0, max_overlap: 0.75,
+    method: "all_atom" as const, engine: "probe" as const, clashscore: 2.386634844868735, clashscore_clashes: 12, clashscore_atoms: 5028,
+    hydrogens: { source: "reduce" as const, existing: 0, added: 2452, removed: 0, flips_allowed: false, flipped: [] }, without_hydrogens: ["LIG"],
+  };
+  const [clHeader, clRow] = interactionCsv("clashes", [{ ...clash.pair, a: { ...a, added: true } }], probe).split("\r\n");
+  check(clHeader.startsWith("session_a,atom_a,session_b,atom_b,distance_A,overlap_A,severity,method,engine,clashscore") &&
+    clHeader.split(",").length === clRow.split(",").length && clRow.includes("severe,all_atom,probe,2.386634844868735,OD2,"),
+    `clash CSV states method and unrounded Clashscore (got ${clRow})`);
+  check(formatInteractionSummary("clashes", [clash.pair], probe).includes("Clashes [all atoms, Probe] · 1 pair") &&
+    formatInteractionSummary("clashes", [clash.pair], probe).includes("Clashscore 2.39 (12 clashes / 5,028 atoms"), "clash summary shows the Clashscore");
+  const systemFormat = Number.prototype.toLocaleString;
+  try {
+    Number.prototype.toLocaleString = function (locale, options) { return systemFormat.call(this, locale ?? "tr-TR", options); };
+    check(formatInteractionSummary("clashes", [clash.pair], probe).includes("Clashscore 2.39 (12 clashes / 5,028 atoms") &&
+      clashCaveats(probe).some((t) => t.includes("2,452 hydrogens")), "counts do not follow the number format of the system");
+  } finally {
+    Number.prototype.toLocaleString = systemFormat;
+  }
+  const fallback = { ...probe, method: "heavy" as const, engine: "built-in" as const, clashscore: null, hydrogens: undefined,
+    fallback_code: "probe_missing", fallback_message: "Probe is not installed." };
+  check(!formatInteractionSummary("clashes", [clash.pair], fallback).includes("Clashscore") &&
+    clashCaveats(fallback)[0].startsWith("All-atom analysis was not possible: Probe is not installed.") &&
+    clashCaveats(fallback).some((t) => t.includes("not a MolProbity Clashscore")), "a failed all-atom analysis never shows a score");
+  check(clashCaveats(probe).some((t) => t.includes("Calculated, not observed")) && clashCaveats(probe).some((t) => t.includes("No hydrogens on LIG")),
+    "added hydrogens and missing coverage are stated");
+  check(clashBasis({ ...clash.pair, a: { ...a, added: true }, assumptions: ["bond_distance"] }).includes("unrecorded bond, hydrogen placed by Reduce"),
+    "clash tooltip explains notes and added hydrogens");
   const escaped = interactionCsv("saltbridges", [{ ...pair, a: { ...a, chain: '=A,"B' } }]);
   check(escaped.includes(`"'=A,""B:`), "CSV escapes quotes and guards against formula evaluation");
 

@@ -192,9 +192,12 @@ export const COMMAND_TOPIC_HELP: Record<string, string[]> = {
     "  1–2, 1–3, and 1–4 bonded pairs are excluded by default (use exclude_14=off to include 1–4). Example: hbonds protein, ligand",
   ],
   clashes: [
-    "Usage: clashes [<sel1> [, <sel2>]] [overlap=0.4] [exclude_14=on] [inter_chain=off] | clashes clear",
-    "  Report van der Waals overlap in Å. 1–2, 1–3, and 1–4 bonded pairs are excluded by default (use exclude_14=off to include 1–4).",
-    "  Example: clashes chain A, chain B overlap=0.6",
+    "Usage: clashes [<sel1> [, <sel2>]] [method=heavy|all_atom] [overlap=0.4] [exclude_14=on] [inter_chain=off] | clashes clear",
+    "  Overlap in Å = sum of the van der Waals radii − distance. Atoms up to three bonds apart are excluded, up to four with a hydrogen.",
+    "  method=heavy compares heavy atoms only and has no Clashscore. exclude_14=off includes pairs three bonds apart.",
+    "  method=all_atom adds hydrogens with Reduce and runs Probe (Tool Manager). Only this gives a MolProbity Clashscore, always for the whole structure.",
+    "  All-atom options: hydrogens=rebuild|keep, flips=off (Asn/Gln/His), nuclear=off (neutron structures: hydrogens=keep nuclear=on).",
+    "  Example: clashes chain A, chain B overlap=0.6 | clashes method=all_atom",
   ],
   saltbridges: SALTBRIDGE_HELP,
   salt_bridges: SALTBRIDGE_HELP,
@@ -613,10 +616,17 @@ function parseInteractionCommand(kind: InteractionKind, rest: string): ParsedCom
         key === "inter_chain" ||
         (key === "exclude_14" && (kind === "clashes" || kind === "hbonds")) ||
         (key === "include_unverified" && kind !== "clashes") ||
-        (key === "include_his" && kind === "saltbridges")
+        (key === "include_his" && kind === "saltbridges") ||
+        ((key === "flips" || key === "nuclear") && kind === "clashes")
       ) {
         if (!/^(on|off|true|false|1|0)$/.test(raw)) throw new Error(`Use ${key}=on or ${key}=off`);
         options[key] = /^(on|true|1)$/.test(raw);
+      } else if (key === "method" && kind === "clashes") {
+        if (raw !== "heavy" && raw !== "all_atom") throw new Error("Use method=heavy or method=all_atom");
+        options.method = raw;
+      } else if (key === "hydrogens" && kind === "clashes") {
+        if (raw !== "rebuild" && raw !== "keep") throw new Error("Use hydrogens=rebuild or hydrogens=keep");
+        options.hydrogens = raw;
       } else if (
         (key === "cutoff" && kind !== "clashes") ||
         ((key === "angle" || key === "acceptor_angle" || key === "h_distance") && kind === "hbonds") ||
@@ -635,6 +645,9 @@ function parseInteractionCommand(kind: InteractionKind, rest: string): ParsedCom
         throw new Error(`Unsupported ${kind} option '${key}'`);
       }
     }
+  }
+  if (options.method !== "all_atom" && (options.hydrogens || options.flips || options.nuclear)) {
+    throw new Error("hydrogens, flips and nuclear need method=all_atom");
   }
   return { type: "interactions", kind, clear: false, selections, options };
 }

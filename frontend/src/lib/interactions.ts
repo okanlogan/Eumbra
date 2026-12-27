@@ -3,6 +3,9 @@ import type { BridgeGeometry, ChargeState, HBondMethod, InteractionAtom, Interac
 export type InteractionLine = { kind: InteractionKind; pair: InteractionPair };
 export const INTERACTION_LIMIT = 750;
 
+/** English digit grouping on every system. With Turkish or German settings 5028 would read "5.028" beside decimals such as 2.39. */
+export const formatCount = (n: number) => n.toLocaleString("en-US");
+
 /** Bound only the drawing work. Keep the full result set for inspection and export. */
 export function selectInteractionLines(
   lines: InteractionLine[],
@@ -112,16 +115,65 @@ export function bridgeBasis(pair: InteractionPair): string {
   return parts.join(". ");
 }
 
+const CLASH_NOTES: Record<string, string> = {
+  bond_distance: "bonding distance, possibly an unrecorded bond",
+  not_in_clashscore: "a clash by Probe, but lost in the reference evaluation (cctbx), so not part of the Clashscore",
+  coincident_atoms: "both atoms at the same position",
+  partial_occupancy: "partly occupied atoms, possibly alternatives to each other",
+};
+
+/** Overlap class and notes of a clash row in plain words, for tooltips. */
+export function clashBasis(pair: InteractionPair): string {
+  const notes = (pair.assumptions ?? []).map((a) => CLASH_NOTES[a] ?? a);
+  if (pair.a.added || pair.b.added) notes.push("hydrogen placed by Reduce, not part of the structure");
+  return [pair.severity || "Focus pair", ...(notes.length ? [`Note: ${notes.join(", ")}`] : [])].join(". ");
+}
+
+/** Method of a clash analysis, as shown in the panel, the console and the CSV. */
+export function clashMethodLabel(summary?: InteractionSummary): string {
+  if (!summary?.method) return "";
+  if (summary.method === "heavy") return "heavy atoms";
+  return summary.engine === "probe" ? "all atoms, Probe" : "all atoms, built-in approximation";
+}
+
+/** What the numbers of a clash analysis do and do not cover. */
+export function clashCaveats(summary?: InteractionSummary): string[] {
+  if (!summary?.method) return [];
+  const out: string[] = [];
+  const n = (count: number | undefined, noun: string) => `${formatCount(count ?? 0)} ${noun}${count === 1 ? "" : "s"}`;
+  if (summary.fallback_code) out.push(`All-atom analysis was not possible: ${summary.fallback_message ?? summary.fallback_code} Showing ${clashMethodLabel(summary)} instead, without a Clashscore.`);
+  if (summary.method === "heavy") {
+    out.push("Hydrogens are not considered, so most clashes are missed. This is not a MolProbity Clashscore.");
+    if (summary.hydrogens_ignored) out.push(`${n(summary.hydrogens_ignored, "hydrogen")} of the file not used.`);
+  } else if (summary.engine !== "probe") {
+    out.push("Approximation of Probe. Not a MolProbity Clashscore.");
+  }
+  const h = summary.hydrogens;
+  if (h?.source === "reduce") {
+    out.push(`Reduce placed ${n(h.added, "hydrogen")}${h.removed ? ` after removing the ${formatCount(h.removed)} of the file` : ""}. Calculated, not observed. ` +
+      (h.flips_allowed ? `Side chains flipped for this calculation: ${h.flipped.length ? h.flipped.join(", ") : "none"}.` : "No side chain was flipped."));
+  } else if (h) {
+    out.push(`The ${n(h.existing, "hydrogen")} of the file were used.`);
+  }
+  if (summary.without_hydrogens?.length) out.push(`No hydrogens on ${summary.without_hydrogens.join(", ")}: contacts of these residues are incomplete.`);
+  if (summary.clashscore_uncounted) out.push(`${n(summary.clashscore_uncounted, "listed clash").replace("clashs", "clashes")} not part of the Clashscore, because the reference evaluation (cctbx) loses ${summary.clashscore_uncounted === 1 ? "it" : "them"}.`);
+  if (summary.treated_as_bonded) out.push(`${n(summary.treated_as_bonded, "heavy-atom pair")} at bonding distance or at the same position not counted by Probe. The heavy-atom method lists them.`);
+  if (summary.unknown_radius) out.push(`${n(summary.unknown_radius, "atom")} without a known radius not checked (${summary.unknown_elements?.join(", ")}).`);
+  if (summary.zero_occupancy) out.push(`${n(summary.zero_occupancy, "atom")} with zero occupancy not checked.`);
+  if (summary.duplicate_atoms) out.push(`${n(summary.duplicate_atoms, "atom")} recorded twice in the file.`);
+  return out;
+}
+
 /** Rows that are only possible interactions. They are drawn grey. */
 export function isTentative({ kind, pair }: InteractionLine): boolean {
   return kind === "hbonds" ? isTentativeHBond(pair)
     : kind === "saltbridges" && (pair.state === "ambiguous" || pair.state === "unverified");
 }
 
-export function interactionCsv(kind: InteractionKind, pairs: InteractionPair[]): string {
+export function interactionCsv(kind: InteractionKind, pairs: InteractionPair[], summary?: InteractionSummary): string {
   const header = {
     hbonds: "donor_session,donor,acceptor_session,acceptor,distance_A,angle_deg,h_distance_A,method,assumptions,category",
-    clashes: "session_a,atom_a,session_b,atom_b,distance_A,overlap_A,severity",
+    clashes: "session_a,atom_a,session_b,atom_b,distance_A,overlap_A,severity,method,engine,clashscore,added_hydrogens,notes",
     saltbridges: "acidic_session,acidic_atom,basic_session,basic_atom,distance_A,centroid_distance_A,geometry,charge_state,atom_contacts,acidic_group,basic_group,assumptions",
   };
   const rows = [header[kind]];
@@ -129,7 +181,8 @@ export function interactionCsv(kind: InteractionKind, pairs: InteractionPair[]):
     const notes = p.assumptions?.join(";");
     const extra = {
       hbonds: [p.angle, p.h_distance, p.method, notes, p.category],
-      clashes: [p.overlap, p.severity],
+      clashes: [p.overlap, p.severity, summary?.method, summary?.engine, summary?.clashscore,
+        [p.a, p.b].filter((atom) => atom.added).map((atom) => atom.name).join(";"), notes],
       saltbridges: [p.centroid_distance, p.geometry, p.state, p.atom_contacts, p.a_group, p.b_group, notes],
     };
     rows.push([p.a.sid, atomLabel(p.a), p.b.sid, atomLabel(p.b), p.distance, ...extra[kind]].map(csvField).join(","));
@@ -157,14 +210,18 @@ export function formatInteractionSummary(
 ): string {
   const title = INTERACTION_TITLES[kind];
   const count = summary?.count ?? pairs.length;
-  const quantity = (n: number, noun: string) => `${n.toLocaleString()} ${noun}${n === 1 ? "" : "s"}`;
+  const quantity = (n: number, noun: string) => `${formatCount(n)} ${noun}${n === 1 ? "" : "s"}`;
   const reason = kind === "saltbridges" ? "uncertain terminal or ligand charge" : "unknown residue chemistry";
   const hidden = (summary?.his_hidden
     ? ` · ${quantity(summary.his_hidden, "contact")} with uncertain histidine charge not listed (include_his=on)`
     : "") + (summary?.unverified_hidden
     ? ` · ${quantity(summary.unverified_hidden, "contact")} with ${reason} not listed (include_unverified=on)`
     : "");
-  if (!count) return `${title} · 0 pairs${hidden}`;
+  const score = kind === "clashes" && summary?.clashscore != null
+    ? ` · Clashscore ${summary.clashscore.toFixed(2)} (${formatCount(summary.clashscore_clashes ?? 0)} clashes / ${formatCount(summary.clashscore_atoms ?? 0)} atoms, whole structure)`
+    : "";
+  const method = kind === "clashes" && summary?.method ? ` [${clashMethodLabel(summary)}]` : "";
+  if (!count) return `${title}${method} · 0 pairs${score}${hidden}`;
   const amount = kind === "saltbridges"
     ? `${quantity(count, "group pair")}, ${quantity(summary?.residue_pairs ?? countResiduePairs(pairs), "residue pair")}, ` +
       quantity(summary?.atom_contacts ?? pairs.reduce((n, p) => n + (p.atom_contacts ?? 1), 0), "atom contact")
@@ -211,7 +268,7 @@ export function formatInteractionSummary(
       details.push(`min ${minD.toFixed(2)} Å, mean ${meanD.toFixed(2)} Å`);
     }
   }
-  return `${title} · ${amount} (${details.join("; ")})${hidden}`;
+  return `${title}${method} · ${amount} (${details.join("; ")})${score}${hidden}`;
 }
 
 export function formatMassPropertiesSummary(res: MassPropertiesResult, label?: string): string {
@@ -227,7 +284,7 @@ export function formatMassPropertiesSummary(res: MassPropertiesResult, label?: s
     parts.push(`geometric fallback (${res.unknown_mass_count} unknown mass)`);
   }
   parts.push(`I = [${i1.toFixed(1)}, ${i2.toFixed(1)}, ${i3.toFixed(1)}] ${res.inertia_unit}`);
-  parts.push(`${res.atom_count.toLocaleString()} atoms`);
+  parts.push(`${formatCount(res.atom_count)} atoms`);
   const excl: string[] = [];
   if (res.excluded_solvent > 0) excl.push(`${res.excluded_solvent} solvent`);
   if (res.excluded_hetero > 0) excl.push(`${res.excluded_hetero} hetero`);

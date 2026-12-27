@@ -547,6 +547,11 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     verify_distribution(ROOT / "bin" / usalign_name)
+    from backend.engines import molprobity
+
+    if not molprobity.verify_distribution(ROOT / "bin"):
+        print("  Reduce and Probe are not in bin/. The package will have no MolProbity Clashscore. Build them with: "
+              'python -c "from backend.engines.molprobity import build; build(print)"')
     frontend_dir = ROOT / "frontend"
     old_pdf = ROOT / "docs" / "Cherry_Command_Reference.pdf"
     if old_pdf.exists():

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException
 from fastapi.exceptions import RequestValidationError
@@ -13,6 +13,7 @@ from ..core.editor import EditorError, SESSIONS, SessionNotFoundError
 from ..core.interactions import (
     AtomScene,
     compute_mass_properties,
+    detect_clashes,
     detect_interactions,
     summarize_interactions,
 )
@@ -83,6 +84,10 @@ class HBondRequest(ContactRequest):
 class ClashRequest(ContactRequest):
     overlap: Annotated[float, Field(ge=0)] = 0.4
     exclude_14: bool = True
+    method: Literal["heavy", "all_atom"] = "heavy"
+    hydrogens: Literal["rebuild", "keep"] = "rebuild"
+    flips: bool = False
+    nuclear: bool = False
 
 
 class SaltBridgeRequest(ContactRequest):
@@ -127,9 +132,9 @@ def _contacts(sid: str, req: ContactRequest, mode: str):
         hidden = {"his_hidden": missing.count({"include_his"}),
                   "unverified_hidden": sum("include_unverified" in m for m in missing)}
         return {"pairs": pairs, "summary": {**summarize_interactions(mode, pairs), **hidden}}
-    if mode != "hbonds":
-        pairs = detect_interactions(scene, mode, left, right, **options)
-        return {"pairs": pairs, "summary": summarize_interactions(mode, pairs)}
+    if mode == "clashes":
+        pairs, info = detect_clashes(scene, left, right, **options)
+        return {"pairs": pairs, "summary": {**summarize_interactions(mode, pairs), **info}}
     # Contacts of residues with unknown chemistry are counted even when they are not listed.
     show = options.pop("include_unverified")
     found = detect_interactions(scene, mode, left, right, include_unverified=True, **options)

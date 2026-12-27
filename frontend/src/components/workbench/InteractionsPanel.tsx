@@ -1,7 +1,7 @@
 import { memo, useMemo, useState } from "react";
 import { Download } from "lucide-react";
 import { exportChartToPath } from "../../lib/api";
-import { atomLabel, bridgeBasis, BRIDGE_GEOMETRIES, CHARGE_STATES, formatInteractionSummary, hbondBasis, HBOND_METHODS, interactionCsv, INTERACTION_LIMIT } from "../../lib/interactions";
+import { atomLabel, bridgeBasis, BRIDGE_GEOMETRIES, CHARGE_STATES, clashBasis, clashCaveats, clashMethodLabel, formatCount, formatInteractionSummary, hbondBasis, HBOND_METHODS, interactionCsv, INTERACTION_LIMIT } from "../../lib/interactions";
 import { measurementLabel, measurementObjectIds, type DistanceMeasurement, type MeasureKind } from "../../lib/measurements";
 import { nativeSaveFile, triggerBlobDownload } from "../../lib/native";
 import type { ResultSet, WorkbenchAnalysis } from "../../lib/useWorkbenchAnalysis";
@@ -31,7 +31,7 @@ async function download(result: ResultSet) {
   const name = result.kind + ".csv";
   const path = await nativeSaveFile(name, ["CSV Table (*.csv)"]);
   if (path === null || path === "") return;
-  const csv = interactionCsv(result.kind, result.pairs);
+  const csv = interactionCsv(result.kind, result.pairs, result.summary);
   if (path === undefined) triggerBlobDownload(new Blob([csv], { type: "text/csv;charset=utf-8" }), name);
   else await exportChartToPath("data:text/csv;charset=utf-8," + encodeURIComponent(csv), path);
 }
@@ -39,6 +39,7 @@ async function download(result: ResultSet) {
 function Options({ analysis, result }: { analysis: WorkbenchAnalysis; result?: ResultSet }) {
   const type = analysis.selected;
   const opts = result?.options || {};
+  const [allAtom, setAllAtom] = useState(opts.method === "all_atom");
   return (
     <details className="ia-settings">
       <summary>Selections &amp; cutoffs</summary>
@@ -51,7 +52,14 @@ function Options({ analysis, result }: { analysis: WorkbenchAnalysis; result?: R
         const options: InteractionOptions = { inter_chain: data.has("inter_chain") };
         if (type === "clashes") {
           options.overlap = Number(data.get("overlap"));
-          options.exclude_14 = data.has("exclude_14");
+          options.method = allAtom ? "all_atom" : "heavy";
+          if (allAtom) {
+            options.hydrogens = data.has("keep_hydrogens") ? "keep" : "rebuild";
+            options.flips = data.has("flips");
+            options.nuclear = data.has("nuclear");
+          } else {
+            options.exclude_14 = data.has("exclude_14");
+          }
         } else {
           options.cutoff = Number(data.get("cutoff"));
           if (type === "hbonds") {
@@ -70,8 +78,18 @@ function Options({ analysis, result }: { analysis: WorkbenchAnalysis; result?: R
         <input name="one" aria-label="First selection" placeholder="First selection · all" defaultValue={result?.selections[0]} />
         <input name="two" aria-label="Second selection" placeholder="Second selection · optional" defaultValue={result?.selections[1]} />
         {type === "clashes" ? <>
-          <label>Min. overlap (Å)<input required name="overlap" type="number" min="0" step="any" defaultValue={opts.overlap ?? 0.4}/></label>
-          <label><input type="checkbox" name="exclude_14" defaultChecked={opts.exclude_14 ?? true}/>Exclude 1–4 pairs</label>
+          <label><input type="radio" name="method" checked={!allAtom} onChange={() => setAllAtom(false)}/>Heavy atoms, no Clashscore</label>
+          <label title="Hydrogens from Reduce, contacts from Probe. Install both in the Tool Manager">
+            <input type="radio" name="method" checked={allAtom} onChange={() => setAllAtom(true)}/>All atoms, MolProbity Clashscore</label>
+          <label>Min. overlap (Å)<input required name="overlap" type="number" min={allAtom ? "0.4" : "0"} step="any" defaultValue={opts.overlap ?? 0.4}/></label>
+          {allAtom ? <>
+            <label title="By default the hydrogens of the file are replaced for the calculation, as MolProbity does">
+              <input type="checkbox" name="keep_hydrogens" defaultChecked={opts.hydrogens === "keep"}/>Keep hydrogens of the file</label>
+            <label title="For the calculation only. The structure is not changed">
+              <input type="checkbox" name="flips" defaultChecked={opts.flips}/>Allow Asn/Gln/His flips</label>
+            <label title="Radii and bond lengths for neutron structures">
+              <input type="checkbox" name="nuclear" defaultChecked={opts.nuclear}/>Nuclear hydrogen positions</label>
+          </> : <label><input type="checkbox" name="exclude_14" defaultChecked={opts.exclude_14 ?? true}/>Exclude 1–4 pairs</label>}
         </> : <>
           <label>Max. distance (Å)<input required name="cutoff" type="number" min="0.0001" step="any" defaultValue={opts.cutoff ?? (type === "hbonds" ? 3.5 : 4)}/></label>
           {type === "hbonds" ? <>
@@ -125,11 +143,16 @@ function Results({ result, analysis }: { result: ResultSet; analysis: WorkbenchA
   const inspect = (pair: InteractionPair) => analysis.inspect({ kind, pair });
   return <>
     <div className="ia-row">
-      <strong>{pairs.length.toLocaleString()} pairs</strong>
+      <strong>{formatCount(pairs.length)} pairs</strong>
       <button className="inline-flex items-center gap-1" disabled={!pairs.length} onClick={() => void download(result).catch(analysis.report)}><Download className="h-3 w-3" aria-hidden="true" />CSV</button>
       <button onClick={() => void analysis.run(kind, [], {}, true)}>Clear</button>
     </div>
     {(!!pairs.length || !!result.summary?.unverified_hidden || !!result.summary?.his_hidden) && <p>{formatInteractionSummary(kind, pairs, result.summary)}</p>}
+    {kind === "clashes" && result.summary?.method && <div data-testid="clash-method">
+      <p><strong>{result.summary.clashscore != null ? `Clashscore ${result.summary.clashscore.toFixed(2)}` : "No Clashscore"}</strong> · {clashMethodLabel(result.summary)}</p>
+      {clashCaveats(result.summary).map(note => <p key={note} className={result.summary?.fallback_code && note.startsWith("All-atom") ? "ia-severe" : ""}>{note}</p>)}
+      {result.summary.tools && <p>{Object.values(result.summary.tools).join(" · ")}</p>}
+    </div>}
     {kind === "hbonds" && <p>* calculated from a hydrogen that is not in the file. — candidate: hydrogen position unknown. Candidate and unverified rows are not confirmed bonds and are grey in 3D. † rests on an assumption, shown when you hover over the row.</p>}
     {kind === "saltbridges" && <p>One row per pair of charged groups, measured between the nearest N and O. Center Å: distance between the centroids of the charged atoms. Ambiguous and unverified rows are not confirmed bridges and are grey in 3D. † has a note, shown when you hover over the row.</p>}
     {size > 1 && <div className="ia-row">
@@ -148,12 +171,12 @@ function Results({ result, analysis }: { result: ResultSet; analysis: WorkbenchA
         </tr></thead>
         <tbody>{sorted.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE).map((pair, i) => (
           <tr key={i} tabIndex={0} aria-selected={analysis.focused?.pair === pair}
-            title={kind === "hbonds" ? hbondBasis(pair) : kind === "saltbridges" ? bridgeBasis(pair) : pair.severity || "Focus pair"} onClick={() => inspect(pair)}
+            title={kind === "hbonds" ? hbondBasis(pair) : kind === "saltbridges" ? bridgeBasis(pair) : clashBasis(pair)} onClick={() => inspect(pair)}
             onKeyDown={e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); inspect(pair); } }}>
             <td>{atomLabel(pair.a)}</td><td>{atomLabel(pair.b)}</td><td>{pair.distance.toFixed(2)}</td>
             {kind === "hbonds" && <td>{pair.angle?.toFixed(1) ?? "—"}{pair.method === "calculated" && "*"}</td>}
             {kind === "hbonds" && <td>{pair.method && HBOND_METHODS[pair.method].label.replace(" H", "")}{!!pair.assumptions?.length && " †"}</td>}
-            {kind === "clashes" && <td className={pair.severity === "severe" ? "ia-severe" : ""}>{pair.overlap?.toFixed(2)}</td>}
+            {kind === "clashes" && <td className={pair.severity === "severe" ? "ia-severe" : ""}>{pair.overlap?.toFixed(2)}{!!pair.assumptions?.length && " †"}</td>}
             {kind === "saltbridges" && <>
               <td>{pair.centroid_distance?.toFixed(2) ?? "—"}</td>
               <td>{pair.geometry ? BRIDGE_GEOMETRIES[pair.geometry].label : "—"}</td>
@@ -242,7 +265,7 @@ function MassInertiaSection({
               : `Geometric fallback (${res.unknown_mass_count} unknown mass)`}
           </div>
           <div>
-            Atoms: {res.atom_count.toLocaleString()}
+            Atoms: {formatCount(res.atom_count)}
             {(res.excluded_solvent > 0 || res.excluded_hetero > 0) &&
               ` (−${res.excluded_solvent} solv, −${res.excluded_hetero} het)`}
           </div>
@@ -295,12 +318,12 @@ function InteractionsPanel({ analysis, measurements, activeId, activeEditable = 
             void analysis.run(k, [], {}).catch(analysis.report)} />
         <button aria-pressed={selected === k} onClick={() => analysis.setSelected(k)}>
           <span className="studio-legend-glyph" style={{ color: categories[k].color }}>┄</span> {categories[k].title}
-          <span>{analysis.busy(k) ? "…" : layer?.pairs.length.toLocaleString()}</span>
+          <span>{analysis.busy(k) ? "…" : layer && formatCount(layer.pairs.length)}</span>
         </button>
       </div>;
     })}
     {analysis.total > INTERACTION_LIMIT && <p role="status">
-      Showing {INTERACTION_LIMIT} of {analysis.total.toLocaleString()} pairs in 3D, ranked by overlap or proximity. Tables and CSV include all pairs.
+      Showing {INTERACTION_LIMIT} of {formatCount(analysis.total)} pairs in 3D, ranked by overlap or proximity. Tables and CSV include all pairs.
     </p>}
     {analysis.error && <p className="ia-severe" role="alert">{analysis.error}</p>}
     {activeId ? <>

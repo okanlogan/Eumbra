@@ -12,7 +12,8 @@ from typing import Any
 import gemmi
 import numpy as np
 
-from .chemformats import covalent_radius, vdw_radius
+from .chemformats import covalent_radius
+from .clashes import analyze_clashes
 from .geometry import bond_angle, dihedral_angle, mass_properties
 from .hbonds import ACCEPTOR_ANGLE, H_DISTANCE, METHODS, MIN_DISTANCE, HBondModel
 from .saltbridges import CUTOFF as SALT_BRIDGE_CUTOFF, GEOMETRIES, STATES, find_salt_bridges
@@ -178,17 +179,12 @@ class AtomScene:
             yield distances(hits)
 
 
-# Bondi radii, with Mantina values for additional main-group elements (Angstrom).
-_VDW = {"H": 1.20, "D": 1.20, "B": 1.92, "C": 1.70, "N": 1.55, "O": 1.52,
-        "F": 1.47, "SI": 2.10, "P": 1.80, "S": 1.80, "CL": 1.75, "SE": 1.90,
-        "BR": 1.85, "I": 1.98}
 _POLAR = {"N", "O", "S", "F"}
 
 
 @lru_cache(maxsize=128)
-def _radii(element: str) -> tuple[float, float]:
-    vdw = _VDW[element] if element in _VDW else vdw_radius(element)
-    return covalent_radius(element), vdw
+def _covalent(element: str) -> float:
+    return covalent_radius(element)
 
 
 def _compatible(a: _Site, b: _Site) -> bool:
@@ -257,6 +253,15 @@ def _near_bond(graph, i, j, exclude_14):
     return exclude_14 and any(not graph[k].isdisjoint(graph[j]) for k in graph[i])
 
 
+def covalent_graph(scene: AtomScene) -> list[set[int]]:
+    return _bond_graph(scene, np.array([_covalent(s.element) for s in scene.sites]))
+
+
+def detect_clashes(scene: AtomScene, left: np.ndarray, right: np.ndarray, **options) -> tuple[list[dict], dict]:
+    """Steric clashes and what was computed, see `core.clashes`."""
+    return analyze_clashes(scene, covalent_graph(scene), left, right, **options)
+
+
 def detect_interactions(scene: AtomScene, mode: str, left: np.ndarray, right: np.ndarray, *,
                         cutoff: float | None = None, angle: float = 120.0, overlap: float = 0.4,
                         inter_chain: bool = False, exclude_14: bool | None = None,
@@ -282,9 +287,9 @@ def detect_interactions(scene: AtomScene, mode: str, left: np.ndarray, right: np
     if not left.any() or not right.any():
         return []
 
-    cov, vdw = np.array([_radii(s.element) for s in sites]).T
-    radius = 2 * vdw.max() if mode == "clashes" else cutoff
-    graph = _bond_graph(scene, cov)
+    if mode == "clashes":
+        return detect_clashes(scene, left, right, overlap=overlap, inter_chain=inter_chain, exclude_14=exclude_14)[0]
+    graph = covalent_graph(scene)
     if mode == "saltbridges":
         def excluded(x, y):
             a, b = sites[x], sites[y]
@@ -293,44 +298,28 @@ def detect_interactions(scene: AtomScene, mode: str, left: np.ndarray, right: np
 
         return find_salt_bridges(scene, graph, left, right, cutoff=cutoff, excluded=excluded,
                                  include_his=include_his, include_unverified=include_unverified)
-    hbonds = HBondModel(scene, graph, angle=angle, h_distance=h_distance,
-                        acceptor_angle=acceptor_angle) if mode == "hbonds" else None
+    hbonds = HBondModel(scene, graph, angle=angle, h_distance=h_distance, acceptor_angle=acceptor_angle)
     pairs = []
-    listed: dict[frozenset, int] = {}  # H-bonds by atom identity: some files record an atom twice
-    for i, j, dist in scene.neighbors(radius, left, right):
-        if mode == "clashes":
-            overlaps = vdw[i] + vdw[j] - dist
-            selected = overlaps >= overlap - 1e-12
-        else:
-            selected = dist <= cutoff
-            if mode == "hbonds":
-                selected &= dist >= MIN_DISTANCE
-
-        for k in np.flatnonzero(selected):
+    listed: dict[frozenset, int] = {}  # by atom identity: some files record an atom twice
+    for i, j, dist in scene.neighbors(cutoff, left, right):
+        for k in np.flatnonzero((dist <= cutoff) & (dist >= MIN_DISTANCE)):
             x, y = i[k], j[k]
             a, b = sites[x], sites[y]
             if (not _compatible(a, b) or (inter_chain and a.sid == b.sid and a.chain == b.chain)
                     or _near_bond(graph, x, y, exclude_14)):
                 continue
-            row = {"distance": float(dist[k])}
-            if mode == "clashes":
-                row.update(overlap=float(overlaps[k]),
-                           severity="severe" if overlaps[k] >= 0.60 - 1e-12 else "moderate")
-            else:
-                match = hbonds.match(int(x), int(y))
-                if match is None or (match.method == "unverified" and not include_unverified):
-                    continue
-                a, b = sites[match.donor], sites[match.acceptor]
-                row.update(angle=match.angle, h_distance=match.h_distance, method=match.method,
-                           assumptions=list(match.assumptions),
-                           category="-".join(sorted((hbonds.group(match.donor), hbonds.group(match.acceptor)))))
-            pair = dict(a=a.describe(), b=b.describe(), **row)
-            if hbonds is not None:
-                known = listed.setdefault(frozenset((s.residue, s.name, s.altloc) for s in (a, b)), len(pairs))
-                if known < len(pairs):
-                    order = lambda p: (METHODS.index(p["method"]), -(p["angle"] or 0.0), p["distance"])
-                    pairs[known] = min(pairs[known], pair, key=order)
-                    continue
+            match = hbonds.match(int(x), int(y))
+            if match is None or (match.method == "unverified" and not include_unverified):
+                continue
+            a, b = sites[match.donor], sites[match.acceptor]
+            pair = dict(a=a.describe(), b=b.describe(), distance=float(dist[k]), angle=match.angle,
+                        h_distance=match.h_distance, method=match.method, assumptions=list(match.assumptions),
+                        category="-".join(sorted((hbonds.group(match.donor), hbonds.group(match.acceptor)))))
+            known = listed.setdefault(frozenset((s.residue, s.name, s.altloc) for s in (a, b)), len(pairs))
+            if known < len(pairs):
+                order = lambda p: (METHODS.index(p["method"]), -(p["angle"] or 0.0), p["distance"])
+                pairs[known] = min(pairs[known], pair, key=order)
+                continue
             pairs.append(pair)
     return pairs
 

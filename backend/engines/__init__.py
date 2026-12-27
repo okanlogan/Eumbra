@@ -6,6 +6,7 @@ from . import (
     dssp,
     hmmer,
     modeller,
+    molprobity,
     muscle,
     pymol,
     usalign,
@@ -28,4 +29,5 @@ __all__ = [
     "hmmer",
     "dssp",
     "modeller",
+    "molprobity",
 ]

@@ -19,6 +19,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from backend.config import APP_VERSION  # noqa: E402
+from backend.engines import molprobity  # noqa: E402
 from backend.engines.usalign_distribution import verify_distribution  # noqa: E402
 
 assets_dir = ROOT / "packaging" / "assets"
@@ -50,6 +51,7 @@ if assets_dir.exists():
     datas.append((str(assets_dir), "packaging/assets"))
 
 verify_distribution(ROOT / "bin" / ("USalign.exe" if is_win else "USalign"))
+molprobity.verify_distribution(ROOT / "bin")  # optional programs, but never incomplete or modified ones
 datas.append((str(ROOT / "bin"), "bin"))
 
 pdf_manual = ROOT / "docs" / "Eumbra_Command_Reference.pdf"

@@ -13,6 +13,7 @@ import os
 import re
 import socket
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -817,6 +818,28 @@ def _build_smoke_structures(out_dir: Path) -> tuple[Path, Path, int]:
     return p_pdb, p_cif, atom_count
 
 
+def _smoke_molprobity(base: str) -> dict:
+    """Run Reduce and Probe through the API as the workbench does. They are optional, so their absence is not an error."""
+    from backend.core.editor import SESSIONS
+
+    with httpx.Client(base_url=base, timeout=180.0, trust_env=False) as client:
+        tools = {t["id"]: t for t in client.get("/api/tools").json()["tools"] if t["id"] in ("probe", "reduce")}
+        found = {name: {key: t[key] for key in ("path", "version")} for name, t in tools.items() if t["found"]}
+        if len(found) < 2:
+            return {"tools": found, "clashscore": None}
+        with tempfile.TemporaryDirectory() as td:
+            text = _build_smoke_structures(Path(td))[0].read_text(encoding="utf-8")
+        sid = SESSIONS.open_text("smoke", text, "pdb")["session_id"]
+        try:
+            reply = client.post(f"/api/analysis/{sid}/clashes", json={"method": "all_atom"})
+            summary = reply.json().get("summary", {})
+        finally:
+            SESSIONS.delete_session(sid)
+    keys = ("clashscore", "clashscore_clashes", "clashscore_atoms", "fallback_message", "hydrogens")
+    return {"tools": found, **{key: summary.get(key) for key in keys},
+            "ok": summary.get("engine") == "probe" and summary.get("clashscore") is not None}
+
+
 def run_smoke_test(timeout: float = 20.0) -> int:
     """Headless packaging check: assets present, embedded server serves UI + API, clean shutdown.
 
@@ -860,6 +883,8 @@ def run_smoke_test(timeout: float = 20.0) -> int:
                 r = client.get(path)
                 report["checks"][f"GET {path}"] = r.status_code
                 ok = ok and r.status_code == 200
+        report["molprobity"] = _smoke_molprobity(base)
+        ok = ok and report["molprobity"].get("ok", True)
     except Exception as exc:
         report["error"] = f"{type(exc).__name__}: {exc}"
         ok = False

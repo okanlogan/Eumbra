@@ -102,7 +102,8 @@ def test_api_health_and_tools():
     assert r_tools.status_code == 200
     tools_payload = r_tools.json()
     tools = tools_payload["tools"]
-    assert len(tools) == 8
+    assert len(tools) == 10
+    assert {"probe", "reduce"} <= {t["id"] for t in tools}
     assert all(t["id"] != "usalign" for t in tools)
     assert "usalign" not in tools_payload["config"]["tool_paths"]
     assert client.post("/api/tools/usalign/install").status_code == 404

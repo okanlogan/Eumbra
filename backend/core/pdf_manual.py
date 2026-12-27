@@ -451,7 +451,7 @@ def generate_command_reference_pdf(output_path: Path) -> Path:
             ("angle / get_angle a, b, c", "Bond angle in degrees at b. Each selection must match one atom.", "angle a, b, c"),
             ("dihedral / get_dihedral a, b, c, d", "Signed torsion about b-c. Select four atoms in order.", "dihedral a, b, c, d"),
             ("hbonds [s1[, s2]]", "Hydrogen bonds (D-A 3.5 A, H-A 2.5 A, 120 deg). Calculated H is marked.", "hbonds protein, ligand cutoff=3.5"),
-            ("clashes [s1[, s2]]", "VdW overlaps of at least 0.4 A. Use clear to remove contacts.", "clashes overlap=0.4 | clashes clear"),
+            ("clashes [s1[, s2]]", "VdW overlaps from 0.4 A. method=all_atom: MolProbity Clashscore.", "clashes overlap=0.4 | clashes method=all_atom"),
             ("roll [x|y|z] [deg/s]", "Rotate the view continuously. roll stop ends it.", "roll y 30"),
             ("movie [scene1, scene2...]", "Fly the camera through saved scenes", "movie a, b seconds=3 loop=on"),
             ("morph <obj1>, <obj2>", "Morph between two aligned conformations", "morph open, closed loop=on"),

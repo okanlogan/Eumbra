@@ -551,6 +551,8 @@ export interface InteractionAtom extends AtomRef {
   y: number;
   z: number;
   resname: string;
+  /** Hydrogen placed by Reduce. It is not part of the structure. */
+  added?: boolean;
 }
 
 /**
@@ -565,6 +567,19 @@ export type HBondMethod = "explicit" | "calculated" | "candidate" | "unverified"
  */
 export type ChargeState = "explicit" | "standard" | "ambiguous" | "unverified";
 export type BridgeGeometry = "salt_bridge" | "n_o_bridge" | "ion_pair";
+
+/** Heavy atoms only, or all atoms including hydrogens. */
+export type ClashMethod = "heavy" | "all_atom";
+
+/** What Reduce did, or that the hydrogens of the file were kept. */
+export interface HydrogenTreatment {
+  source: "reduce" | "file";
+  existing: number;
+  added: number;
+  removed: number;
+  flips_allowed: boolean;
+  flipped: string[];
+}
 
 export interface InteractionPair {
   a: InteractionAtom;
@@ -602,6 +617,10 @@ export interface InteractionOptions {
   h_distance?: number;
   acceptor_angle?: number;
   include_unverified?: boolean;
+  method?: ClashMethod;
+  hydrogens?: "rebuild" | "keep";
+  flips?: boolean;
+  nuclear?: boolean;
 }
 
 export interface InteractionSummary {
@@ -613,6 +632,27 @@ export interface InteractionSummary {
   severe?: number;
   moderate?: number;
   max_overlap?: number | null;
+  /** Clashes only. `clashscore` is set only if Probe ran, never for the built-in methods. */
+  method?: ClashMethod;
+  engine?: "built-in" | "probe";
+  clashscore?: number | null;
+  clashscore_clashes?: number;
+  clashscore_atoms?: number;
+  /** Clashes that Probe reports and cctbx loses: listed, not in the score. */
+  clashscore_uncounted?: number;
+  hydrogens?: HydrogenTreatment;
+  tools?: Record<string, string>;
+  nuclear?: boolean;
+  /** Residue types without any hydrogen in an all-atom analysis: their contacts are incomplete. */
+  without_hydrogens?: string[];
+  treated_as_bonded?: number;
+  unknown_radius?: number;
+  unknown_elements?: string[];
+  zero_occupancy?: number;
+  hydrogens_ignored?: number;
+  duplicate_atoms?: number;
+  fallback_code?: string;
+  fallback_message?: string;
   with_angle?: number;
   heavy_only?: number;
   explicit?: number;

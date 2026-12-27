@@ -18,7 +18,7 @@
   text-transform: uppercase;
 }
 .ia-panel p { margin: 4px 0; color: var(--color-ink-2); overflow-wrap: anywhere; }
-.ia-panel button, .ia-panel summary, .ia-panel input[type=checkbox] { cursor: pointer; }
+.ia-panel button, .ia-panel summary, .ia-panel input:is([type=checkbox], [type=radio]) { cursor: pointer; }
 .ia-panel button {
   padding: 3px 8px;
   border-radius: var(--radius-sm);
@@ -49,7 +49,7 @@
 .ia-settings { padding: 8px 0; margin: 8px 0; border-block: 1px solid var(--color-hairline); }
 .ia-settings summary { color: var(--color-copper-hi); }
 .ia-settings form { display: grid; gap: 8px; margin-top: 8px; }
-.ia-settings input:not([type=checkbox]) {
+.ia-settings input:not([type=checkbox], [type=radio]) {
   min-width: 0;
   padding: 2px 4px;
   background: var(--color-well);
