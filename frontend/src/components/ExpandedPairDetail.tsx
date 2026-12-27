@@ -3,6 +3,7 @@ import { Box, Download } from "lucide-react";
 import type { PairResult } from "../types/api";
 import SubunitTopologyDiagram from "./SubunitTopologyDiagram";
 import { Readout } from "./Readout";
+import { LDDT_METHOD, lddtCoverage, lddtDetails, lddtIncomplete, lddtUnavailable } from "../lib/lddt";
 import { CORRECTION_SCOPE, correctionNotice } from "../lib/correctionNotice";
 
 const f3 = (v: number | null | undefined) => (typeof v === "number" && Number.isFinite(v) ? v.toFixed(3) : "—");
@@ -29,6 +30,7 @@ export default function ExpandedPairDetail({
   note,
   onSaveCorrected,
   onOpenCorrected,
+  onSaveLddt,
 }: {
   row: PairResult;
   tmMap: string;
@@ -37,6 +39,7 @@ export default function ExpandedPairDetail({
   note?: string;
   onSaveCorrected: () => void;
   onOpenCorrected: () => void;
+  onSaveLddt: () => void;
 }) {
   const notice = correctionNotice(row.topology?.status, diverged);
   const rmsdByModel = new Map((row.rmsd_chains || []).map((rc) => [rc.model_chain, rc]));
@@ -92,7 +95,15 @@ export default function ExpandedPairDetail({
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="mr-1 font-mono text-[12px] font-medium text-copper-soft">{row.pdb_id}</span>
           <Chip label="Complex TM" value={f3(row.complex_tm)} cls="text-emerald-400" title="USalign -mm 1 -ter 1, normalised by the native" />
-          <Chip label="Complex lDDT" value={f3(row.complex_lddt)} cls="text-teal-300" title="Superposition-independent Cα-lDDT (thresholds 0.5/1/2/4 Å, 15 Å radius)" />
+          <Chip label="Complex Cα-lDDT" value={f3(row.complex_lddt)} cls="text-teal-300" title={lddtUnavailable(row.lddt_detail) ? `Not available: ${lddtUnavailable(row.lddt_detail)}` : LDDT_METHOD} />
+          {row.lddt_detail && (
+            <Chip
+              label="lDDT coverage"
+              value={lddtCoverage(row.lddt_detail)}
+              cls={lddtIncomplete(row.lddt_detail) ? "text-warn" : "text-ink-2"}
+              title={lddtDetails(row.lddt_detail)}
+            />
+          )}
           <Chip
             label="Complex RMSD"
             value={`${f2(row.complex_rmsd)} Å`}
@@ -127,6 +138,18 @@ export default function ExpandedPairDetail({
           )}
         </div>
         <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+          {row.lddt_detail?.status === "ok" && (
+            <button
+              type="button"
+              data-testid={`save-lddt-${row.pair_id}`}
+              onClick={onSaveLddt}
+              title="Per-residue Cα-lDDT, coverage and conserved distances of every native residue"
+              className="inline-flex h-7 items-center gap-1 rounded-[var(--radius-sm)] bg-raised px-2 font-medium text-ink-2 ring-1 ring-inset ring-hairline hover:bg-lift hover:text-ink"
+            >
+              <Download className="h-3 w-3" />
+              Cα-lDDT CSV…
+            </button>
+          )}
           <button
             type="button"
             data-testid={`save-corrected-${row.pair_id}`}
@@ -179,7 +202,7 @@ export default function ExpandedPairDetail({
                 <th className={`${th} text-emerald-400`}>TM</th>
                 <th className={th} title="Residues USalign aligned structurally and their RMSD">USalign core</th>
                 {diverged && <th className={`${th} text-sky-300`}>RMSD map</th>}
-                <th className={`${th} text-teal-300`} title="Intra-chain Cα-lDDT">lDDT</th>
+                <th className={`${th} text-teal-300`} title="Cα-lDDT within the chain. Residues missing in the model lower it.">Cα-lDDT</th>
                 <th className={`${th} text-sky-300`}>Full RMSD</th>
                 <th className={th}>Pruned</th>
               </tr>

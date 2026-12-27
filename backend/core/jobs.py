@@ -95,6 +95,8 @@ class PairResult:
     complex_lddt: float | None = None
     per_chain_lddt_mean: float | None = None
     per_chain_lddt_list: str = ""
+    # Coverage and counts behind complex_lddt (engines/lddt.py, ComplexLDDTResult.summary)
+    lddt_detail: dict[str, Any] | None = None
 
     native_complex_sasa: float | None = None
     model_complex_sasa: float | None = None

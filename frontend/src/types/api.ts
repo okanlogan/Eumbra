@@ -45,6 +45,30 @@ export interface ChainRMSDResult {
   aligned_ca: number;
 }
 
+/** Coverage and counts behind a C-alpha lDDT (backend engines/lddt.py). Not pLDDT. */
+export interface LddtDetail {
+  status: "ok" | "no_protein" | "no_reference_pairs" | "no_matched_residues" | "failed";
+  error?: string;
+  /** Distances missing in the model count as not kept. */
+  complex_lddt: number | null;
+  /** Only distances present in both structures. Never the headline score. */
+  comparable_lddt?: number | null;
+  reference_residues?: number;
+  model_residues?: number;
+  matched_residues?: number;
+  missing_residues?: number;
+  unmapped_model_residues?: number;
+  reference_pairs?: number;
+  comparable_pairs?: number;
+  missing_pairs?: number;
+  conserved?: number[];
+  thresholds?: number[];
+  residue_coverage?: number | null;
+  pair_coverage?: number | null;
+  unmapped_native_chains?: string[];
+  missing?: Array<{ chain: string; seq: number; icode: string; resn: string; status: "missing" | "no_model_ca" }>;
+}
+
 export interface PairResult {
   pair_id: string;
   category: string;
@@ -68,6 +92,7 @@ export interface PairResult {
   complex_lddt?: number | null;
   per_chain_lddt_mean?: number | null;
   per_chain_lddt_list?: string;
+  lddt_detail?: LddtDetail | null;
   native_complex_sasa: number | null;
   model_complex_sasa: number | null;
   native_per_chain_sasa_mean: number | null;
@@ -444,6 +469,8 @@ export interface CaDeviationPoint {
   model_icode: string;
   model_resn: string;
   distance: number;
+  /** Per-residue C-alpha lDDT, null without a reference distance. */
+  lddt?: number | null;
 }
 
 export interface CaDeviationChain {
@@ -465,6 +492,7 @@ export interface CaDeviationResponse {
   max_deviation: number;
   total_residues: number;
   chain_mapping: Record<string, string>;
+  lddt?: LddtDetail;
   chains: CaDeviationChain[];
 }
 

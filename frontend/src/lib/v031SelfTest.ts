@@ -122,6 +122,7 @@ import {
 import { applyNonDestructiveColor } from "./layerStyling";
 import { EMPTY_SUPERPOSE_STATE, formatPairLoadLog, summarizePairMetrics } from "./pairMetrics";
 import { CORRECTION_SCOPE, correctionNotice } from "./correctionNotice";
+import { formatLddtLog, lddtCoverage, lddtDetails, lddtIncomplete, lddtUnavailable } from "./lddt";
 import { resolvePymolColor } from "./pymolColors";
 import {
   chainCopyName,
@@ -1126,6 +1127,19 @@ function testPairMetricsAndPasteStorm(): void {
   const maps = correctionNotice("topology_match", true);
   check(maps?.level === "warn" && !/quaternary mismatch/i.test(maps.title), "equivalent symmetric maps are not a mismatch");
   check(correctionNotice(undefined, false) === null, "no topology, no claim");
+
+  // C-alpha lDDT: coverage is always next to the score, and an undefined score is never shown as a number.
+  const ld = {
+    status: "ok" as const, complex_lddt: 0.45003, comparable_lddt: 0.82867, reference_residues: 76, model_residues: 58, matched_residues: 58,
+    missing_residues: 18, unmapped_model_residues: 0, reference_pairs: 1416, comparable_pairs: 769, missing_pairs: 647,
+    conserved: [391, 626, 763, 769], thresholds: [0.5, 1, 2, 4], residue_coverage: 58 / 76, pair_coverage: 769 / 1416, unmapped_native_chains: ["B"],
+  };
+  check(formatLddtLog(ld) === "Cα-lDDT 0.450 · coverage: residues 76.3% · pairs 54.3% · 18 native residues missing in the model", formatLddtLog(ld));
+  check(lddtIncomplete(ld) && /Comparable distances only: 0\.829/.test(lddtDetails(ld)) && /1,416/.test(lddtDetails(ld)) && /partner: B/.test(lddtDetails(ld)), "lDDT counts");
+  check(lddtCoverage({ ...ld, pair_coverage: 0.99999, residue_coverage: 1 }) === "residues 100.0% · pairs 99.9%", "100% only if complete");
+  const none = { ...ld, status: "no_reference_pairs" as const, complex_lddt: null, pair_coverage: null };
+  check(/closer than 15 Å/.test(lddtUnavailable(none) || "") && /not available/.test(formatLddtLog(none)) && !/0\.000/.test(formatLddtLog(none)), "undefined lDDT states the reason");
+  check(lddtUnavailable(null) === null && lddtCoverage(null) === "—" && lddtDetails(undefined) === "", "no lDDT requested");
 
   // Oversized hostile paste: 64 lines, invalid commands mixed in; parse must never throw out of the splitter.
   const lines: string[] = [];

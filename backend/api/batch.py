@@ -7,10 +7,12 @@ import json
 import threading
 import time
 import uuid
+from dataclasses import asdict
 from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi.responses import Response
 from pydantic import BaseModel
 
 from ..config import get_jobs_dir, get_sample_zip_path
@@ -18,6 +20,8 @@ from ..core.analyzer import AnalysisOptions, analyze_structure_pair
 from ..core.archives import ArchiveError, is_archive_file
 from ..core.jobs import JOB_MANAGER
 from ..core.matcher import MatchReport, match_archive, match_file_list, match_folder
+from ..core.structure_io import StructureError, load_structure
+from ..engines.lddt import compute_ca_lddt, residues_csv
 
 router = APIRouter(tags=["batch"])
 
@@ -239,6 +243,25 @@ def start_batch(req: BatchRequest):
         "unpaired": job.unpaired,
         "ignored": job.ignored,
     }
+
+
+@router.get("/jobs/{job_id}/pairs/{pair_id}/lddt")
+def get_pair_lddt(job_id: str, pair_id: str, format: Literal["json", "csv"] = "json"):
+    """Per-residue C-alpha lDDT of a finished pair, with the chain mapping and method of the batch result."""
+    pair = JOB_MANAGER.get_pair(job_id, pair_id)
+    if pair is None or pair.status != "ok":
+        raise HTTPException(status_code=404, detail="No finished result for this pair")
+    try:
+        result = compute_ca_lddt(
+            load_structure(Path(pair.model_path)).analysis_structure,
+            load_structure(Path(pair.native_path)).analysis_structure,
+            [(c.model_chain, c.native_chain) for c in pair.rmsd_chains],
+        )
+    except (StructureError, ValueError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if format == "csv":
+        return Response(content=residues_csv(result), media_type="text/csv; charset=utf-8")
+    return {**result.summary(), "residues": [asdict(r) for r in result.residues]}
 
 
 @router.post("/jobs/{job_id}/cancel")

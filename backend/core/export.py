@@ -10,6 +10,24 @@ import pandas as pd
 
 from .jobs import BatchJob
 
+# Column -> key of PairResult.lddt_detail. Complex_lDDT counts missing distances as not conserved, lDDT_Comparable
+# leaves them out.
+LDDT_COLUMNS = {
+    "lDDT_Comparable": "comparable_lddt",
+    "lDDT_Residue_Coverage": "residue_coverage",
+    "lDDT_Pair_Coverage": "pair_coverage",
+    "lDDT_Reference_Residues": "reference_residues",
+    "lDDT_Model_Residues": "model_residues",
+    "lDDT_Matched_Residues": "matched_residues",
+    "lDDT_Missing_Residues": "missing_residues",
+    "lDDT_Unmapped_Model_Residues": "unmapped_model_residues",
+    "lDDT_Reference_Pairs": "reference_pairs",
+    "lDDT_Comparable_Pairs": "comparable_pairs",
+    "lDDT_Missing_Pairs": "missing_pairs",
+    "lDDT_Conserved_Pairs": "conserved",
+    "lDDT_Status": "status",
+}
+
 ALL_DATA_COLUMNS = [
     "Category",
     "PDB_ID",
@@ -32,6 +50,7 @@ ALL_DATA_COLUMNS = [
     "Complex_Pruned_RMSD",
     "Complex_lDDT",
     "Per_Chain_lDDT",
+    *LDDT_COLUMNS,
 ]
 
 NUMERIC_METRIC_COLUMNS = [
@@ -50,6 +69,9 @@ NUMERIC_METRIC_COLUMNS = [
     "Complex_Pruned_RMSD",
     "Complex_lDDT",
     "Per_Chain_lDDT",
+    "lDDT_Comparable",
+    "lDDT_Residue_Coverage",
+    "lDDT_Pair_Coverage",
 ]
 
 PER_CHAIN_COLUMNS = [
@@ -78,6 +100,13 @@ def _sanitize_sheet_name(name: str, used: set[str]) -> str:
         suffix += 1
     used.add(cand)
     return cand
+
+
+def _lddt_cells(detail: dict[str, Any] | None) -> dict[str, Any]:
+    cells = {col: (detail or {}).get(key) for col, key in LDDT_COLUMNS.items()}
+    if cells["lDDT_Conserved_Pairs"] is not None:  # at 0.5 / 1 / 2 / 4 A
+        cells["lDDT_Conserved_Pairs"] = "/".join(map(str, cells["lDDT_Conserved_Pairs"]))
+    return cells
 
 
 def build_export_dataframes(job: BatchJob) -> dict[str, pd.DataFrame]:
@@ -111,6 +140,7 @@ def build_export_dataframes(job: BatchJob) -> dict[str, pd.DataFrame]:
                 "Complex_Pruned_RMSD": r.complex_pruned_rmsd,
                 "Complex_lDDT": r.complex_lddt,
                 "Per_Chain_lDDT": r.per_chain_lddt_mean,
+                **_lddt_cells(r.lddt_detail),
             }
         )
         for ch in r.chains:

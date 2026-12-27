@@ -9,10 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **All-atom clashes and MolProbity Clashscore (`engines/molprobity.py`, `core/clashes.py`):** `clashes method=all_atom` adds hydrogens with Reduce and finds contacts with Probe, following cctbx. Both programs are optional and are built from pinned source in Tool Manager. Without them, or after an error, no Clashscore is shown and the fallback method is named.
+- **C-alpha lDDT coverage and per-residue results (`engines/lddt.py`, `api/batch.py`, `core/export.py`, `lib/lddt.ts`):** Batch Analysis, the Fovea `Cα Dev` panel, the console, CSV and Excel show residue and distance coverage and the missing residues next to the score. Per-residue scores are available as a plot and as CSV. The score over comparable distances only is a separate value.
 
 ### Changed
+- **C-alpha lDDT counts missing parts (`engines/lddt.py`):** The score is now the share of all native distances below 15 Å that the model keeps. Residues and chains missing in the model lower it; before, they were left out and an incomplete model could score 1.0. Scores of incomplete models are therefore lower than in earlier versions and cannot be compared with them. The score is stored unrounded, and stays empty with a stated reason if it is undefined.
+- **C-alpha lDDT speed and memory (`engines/lddt.py`):** Distances are found with a k-d tree. For 4V6X the step takes 0.6 s instead of 11.9 s, and peak process memory fell from 1147 to 540 MiB (Linux, one measurement).
 - **Steric clash method (`core/clashes.py`, `core/interactions.py`):** Radii depend on the chemical environment. Hydrogen bonds, metal coordination, bonded neighbours and contacts hidden behind other atoms are no longer reported as clashes. Against Probe on the 7-structure regression panel, F1 rose from 0.386 to 0.918 (heavy atoms) and from 0.457 to 0.962 (built-in all-atom method). The heavy-atom method skips N/O hydrogen-bond pairs down to 2.4 Å and therefore misses some short contacts.
-- **Command reference PDF (`core/pdf_manual.py`):** Updated for hydrogen bonds, salt bridges, steric clashes, the MolProbity Clashscore and corrected exports.
+- **Command reference PDF (`core/pdf_manual.py`):** Updated for hydrogen bonds, salt bridges, steric clashes, the MolProbity Clashscore, C-alpha lDDT and corrected exports.
 - **`*_corrected` exports state what they do (`core/correction.py`, `api/viewer.py`, `api/editor.py`, `lib/correctionNotice.ts`):** Batch Analysis and Fovea 3D now say that correction only renames chain IDs and warn that a quaternary mismatch is not repaired. Files carry the same facts as `REMARK 999 EUMBRA` lines (PDB) or `_eumbra_correction` items (mmCIF). Coordinates are written as before.
 
 ### Fixed
@@ -21,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Validation
 - **Clashscore:** Equal to cctbx in all 27 files that cctbx completed, and equal on Windows 11 and Linux in 19 of 19 comparisons (structures up to 60,000 atoms).
 - **Corrected exports:** In 14 native/AlphaFold pairs (Linux), Complex TM did not change and coordinates moved only as one rigid body, if at all.
+- **C-alpha lDDT:** 142 scored comparisons differ from OpenStructure 2.12.0 by at most 6.3e-6 (global, same atoms and residue mapping) and are identical to a brute-force calculation. Single residues differ by up to 0.021, because OpenStructure uses float32 and counts distances exactly at a limit differently. When OpenStructure selects atoms and maps residues itself, the difference is up to 0.0104. All 143 cases give the same result on Windows 11 and Linux.
+- **Known limits of C-alpha lDDT:** Proteins only. In symmetric complexes the score depends on the chain mapping chosen for the RMSD.
+- **Known test debt:** 5 of 9 phases of `scripts/stress_test.py` fail, as they did before the C-alpha lDDT change. The first one expects pLDDT for a generated file without prediction metadata, which Eumbra no longer reports; the other four need its result.
 - **Not validated:** The 4V6X Clashscore has no independent check, because cctbx did not complete on that structure. Nothing was run on macOS; Reduce and Probe were only cross-compiled for ARM64. 20 tests are skipped because their datasets or `mkdssp` are not available.
 
 ## [0.3.6] - 2026-12-14

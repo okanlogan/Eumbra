@@ -1247,6 +1247,33 @@ def _clean_polymer_copy(st: gemmi.Structure) -> gemmi.Structure:
     return copy
 
 
+def _panel_lddt(native_st, model_st, pairs, chains_out) -> dict[str, Any]:
+    """C-alpha lDDT for the deviation panel. Adds ``lddt`` to every point.
+
+    It uses the RMSD-optimal chain mapping as Batch Analysis does, whatever frame the structures are shown in, so that
+    both places give the same score.
+    """
+    from ..engines.lddt import compute_ca_lddt
+    from .superpose import compute_optimal_rmsd
+
+    by_residue: dict[tuple[str, int, str], float | None] = {}
+    try:
+        result = compute_ca_lddt(model_st, native_st, pairs or compute_optimal_rmsd(model_st, native_st).pairs)
+        by_residue = {(r.chain, r.seq, r.icode): r.lddt for r in result.residues}
+        out = result.summary()
+        out["missing"] = [
+            {"chain": r.chain, "seq": r.seq, "icode": r.icode, "resn": r.resn, "status": r.status}
+            for r in result.residues
+            if r.status != "matched"
+        ]
+    except ValueError as exc:
+        out = {"complex_lddt": None, "status": "failed", "error": str(exc)}
+    for ch in chains_out:
+        for p in ch["points"]:
+            p["lddt"] = by_residue.get((ch["native_chain"], p["seq"], p["icode"]))
+    return out
+
+
 def compute_ca_deviation(
     native_st: gemmi.Structure,
     model_st: gemmi.Structure,
@@ -1367,6 +1394,7 @@ def compute_ca_deviation(
         )
 
     return {
+        "lddt": _panel_lddt(native_st, model_st, pairs if chain_mapping else None, chains_out),
         "native_name": native_name,
         "model_name": model_name,
         "fitted": fit,

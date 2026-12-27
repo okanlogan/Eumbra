@@ -298,6 +298,13 @@ export async function parsePaeText(
   });
 }
 
+/** Per-residue C-alpha lDDT of a batch pair as CSV. */
+export async function fetchPairLddtCsv(jobId: string, pairId: string): Promise<string> {
+  const resp = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/pairs/${encodeURIComponent(pairId)}/lddt?format=csv`);
+  if (!resp.ok) throw new Error((await resp.json().catch(() => null))?.detail || `HTTP ${resp.status}`);
+  return resp.text();
+}
+
 export async function fetchCaDeviation(payload: {
   native_sid: string;
   model_sid: string;

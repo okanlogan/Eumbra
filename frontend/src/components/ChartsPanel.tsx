@@ -210,7 +210,7 @@ export default function ChartsPanel({ results }: ChartsPanelProps) {
         hovertext: items.map(
           (r) =>
             `${r.pdb_id} (${r.category})<br>Complex TM: ${r.complex_tm?.toFixed(3) ?? "—"}` +
-            `<br>Complex lDDT: ${r.complex_lddt != null ? r.complex_lddt.toFixed(3) : "—"}` +
+            `<br>Complex Cα-lDDT: ${r.complex_lddt != null ? r.complex_lddt.toFixed(3) : "—"}` +
             `<br>Complex RMSD: ${r.complex_rmsd?.toFixed(2) ?? "—"} Å` +
             `<br>ΔSASA (N/M): ${
               r.native_interface_sasa != null

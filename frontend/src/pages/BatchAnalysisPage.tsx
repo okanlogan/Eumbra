@@ -27,12 +27,15 @@ import {
 import ChartsPanel from "../components/ChartsPanel";
 import { Badge, badgeClass, buttonClass, PageHeader, Segmented, surfaceClass } from "../components/ui";
 import ExpandedPairDetail from "../components/ExpandedPairDetail";
+import { lddtCoverage, lddtIncomplete, lddtUnavailable } from "../lib/lddt";
 import {
   cancelJob,
+  exportChartToPath,
   exportDataAsBlob,
   exportDataToPath,
   exportTextReport,
   fetchCorrectedModel,
+  fetchPairLddtCsv,
   fetchHealth,
   fetchJob,
   previewBatch,
@@ -193,7 +196,7 @@ function KpiCard({
 }
 
 const BatchResultRow = memo(function BatchResultRow({
-  jobId, row, isOpen, showPerChain, note, setExpandedPairs, handleSaveCorrected,
+  jobId, row, isOpen, showPerChain, note, setExpandedPairs, handleSaveCorrected, handleSaveLddt,
 }: {
   jobId: string;
   row: PairResult;
@@ -202,6 +205,7 @@ const BatchResultRow = memo(function BatchResultRow({
   note?: string;
   setExpandedPairs: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
   handleSaveCorrected: (row: PairResult, objective: "rmsd" | "tm") => Promise<void>;
+  handleSaveLddt: (row: PairResult) => Promise<void>;
 }) {
   const navigate = useNavigate();
   const tmMap = row.complex_tm == null ? "" : row.tm_chain_mapping || row.chain_mapping;
@@ -296,9 +300,10 @@ const BatchResultRow = memo(function BatchResultRow({
         </td>
         <td
           className="px-2 py-2 whitespace-nowrap tabular-nums font-medium text-teal-300"
-          title={row.per_chain_lddt_list ? `Per-chain lDDT: ${row.per_chain_lddt_list}` : "Cα-lDDT"}
+          title={lddtUnavailable(row.lddt_detail) ? `Cα-lDDT not available: ${lddtUnavailable(row.lddt_detail)}` : [row.per_chain_lddt_list ? `Per-chain Cα-lDDT: ${row.per_chain_lddt_list}` : "Cα-lDDT", row.lddt_detail ? `Coverage: ${lddtCoverage(row.lddt_detail)}` : ""].filter(Boolean).join("\n")}
         >
           {row.complex_lddt != null ? row.complex_lddt.toFixed(3) : "—"}
+          {lddtIncomplete(row.lddt_detail) && <span className="ml-0.5 text-warn" aria-label="Native residues are missing in the model">*</span>}
         </td>
         <td className="px-2 py-2 tabular-nums text-ink">
           <div className="whitespace-nowrap font-medium">
@@ -385,6 +390,7 @@ const BatchResultRow = memo(function BatchResultRow({
               diverged={diverged}
               note={note}
               onSaveCorrected={() => void handleSaveCorrected(row, "rmsd")}
+              onSaveLddt={() => void handleSaveLddt(row)}
               onOpenCorrected={() =>
                 navigate(
                   `/?job_id=${encodeURIComponent(jobId)}&pair_id=${encodeURIComponent(row.pair_id)}&pdb_id=${encodeURIComponent(row.pdb_id)}&corrected=1`
@@ -454,6 +460,21 @@ export default function BatchAnalysisPage() {
         const res = await fetchCorrectedModel({ job_id: jobId, pair_id: row.pair_id, output_path: chosen, objective });
         setCorrectedNote((p) => ({ ...p, [row.pair_id]: `Saved ${res.path} (chain IDs: ${res.description}; coordinates unchanged)` }));
       }
+    } catch (err) {
+      setCorrectedNote((p) => ({ ...p, [row.pair_id]: err instanceof Error ? `Error: ${err.message}` : "Error" }));
+    }
+  }, [jobId]);
+
+  const handleSaveLddt = useCallback(async (row: PairResult) => {
+    if (!jobId) return;
+    const name = `${row.pdb_id}_ca_lddt.csv`;
+    try {
+      const chosen = await nativeSaveFile(name, ["CSV Table (*.csv)"]);
+      if (chosen === null || chosen === "") return;
+      const text = await fetchPairLddtCsv(jobId, row.pair_id);
+      if (chosen === undefined) triggerBlobDownload(new Blob([text], { type: "text/csv;charset=utf-8" }), name);
+      else await exportChartToPath("data:text/csv;charset=utf-8," + encodeURIComponent(text), chosen);
+      setCorrectedNote((p) => ({ ...p, [row.pair_id]: `Saved ${chosen || name}` }));
     } catch (err) {
       setCorrectedNote((p) => ({ ...p, [row.pair_id]: err instanceof Error ? `Error: ${err.message}` : "Error" }));
     }
@@ -816,6 +837,7 @@ export default function BatchAnalysisPage() {
           note={correctedNote[row.pair_id]}
           setExpandedPairs={setExpandedPairs}
           handleSaveCorrected={handleSaveCorrected}
+          handleSaveLddt={handleSaveLddt}
         />
       ))}
       {/* Category Averages Row */}
@@ -851,7 +873,7 @@ export default function BatchAnalysisPage() {
         <td colSpan={2} />
       </tr>
     </Fragment>
-  )), [groupedResults, jobId, expandedPairs, showPerChain, correctedNote, handleSaveCorrected]);
+  )), [groupedResults, jobId, expandedPairs, showPerChain, correctedNote, handleSaveCorrected, handleSaveLddt]);
 
   const summary = useMemo(() => {
     if (!job) return null;
@@ -1468,7 +1490,7 @@ export default function BatchAnalysisPage() {
                       ["chain_count", "Chains"],
                       ["per_chain_tm_mean", "Per-Chain TM"],
                       ["complex_tm", "Complex TM"],
-                      ["complex_lddt", "Complex lDDT"],
+                      ["complex_lddt", "Complex Cα-lDDT"],
                       ["per_chain_rmsd_mean", "Per-Chain RMSD"],
                       ["complex_rmsd", "Complex RMSD"],
                       ["native_complex_sasa", "Complex SASA"],

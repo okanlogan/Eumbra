@@ -1,7 +1,8 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import Plotly from "plotly.js-dist-min";
 import { Download, FileImage, RefreshCw, X } from "lucide-react";
 import { exportChartToPath } from "../../lib/api";
+import { LDDT_METHOD, lddtCoverage, lddtDetails, lddtIncomplete, lddtUnavailable } from "../../lib/lddt";
 import { nativeSaveFile, triggerDataUrlDownload } from "../../lib/native";
 import { getPymolChainColor } from "../../lib/pymolColors";
 import type { CaDeviationResponse, ResidueKey } from "../../types/api";
@@ -28,6 +29,9 @@ export default function CaDeviationPanel({
   onError,
 }: CaDeviationPanelProps) {
   const plotRef = useRef<HTMLDivElement | null>(null);
+  const [metric, setMetric] = useState<"deviation" | "lddt">("deviation");
+  const showLddt = metric === "lddt";
+  const noLddt = lddtUnavailable(data?.lddt);
 
   useEffect(() => {
     if (!open || !data || !plotRef.current || data.chains.length === 0) return;
@@ -38,7 +42,7 @@ export default function CaDeviationPanel({
       mode: "lines+markers",
       name: `Chain ${ch.native_chain}${ch.model_chain !== ch.native_chain ? ` (${ch.model_chain})` : ""} (RMSD ${ch.rmsd.toFixed(2)} Å)`,
       x: ch.points.map((p) => p.index),
-      y: ch.points.map((p) => p.distance),
+      y: ch.points.map((p) => (showLddt ? p.lddt ?? null : p.distance)),
       customdata: ch.points.map((p) => ({
         chain: ch.native_chain,
         seq: p.seq,
@@ -48,7 +52,7 @@ export default function CaDeviationPanel({
       })),
       text: ch.points.map(
         (p) =>
-          `${ch.native_chain}:${p.resn}${p.seq}${p.icode} (model ${ch.model_chain}:${p.model_resn}${p.model_seq}${p.model_icode})<br>Cα deviation: ${p.distance.toFixed(3)} Å`
+          `${ch.native_chain}:${p.resn}${p.seq}${p.icode} (model ${ch.model_chain}:${p.model_resn}${p.model_seq}${p.model_icode})<br>Cα deviation: ${p.distance.toFixed(3)} Å<br>Cα-lDDT: ${p.lddt != null ? p.lddt.toFixed(3) : "—"}`
       ),
       hoverinfo: "text",
       line: { color: getPymolChainColor(ch.native_chain, 0), width: 1.7 },
@@ -63,8 +67,10 @@ export default function CaDeviationPanel({
         plot_bgcolor: "#0c0908",
         font: { color: "#ece3dc", size: 10 },
         xaxis: { title: "Matched Residue Index", gridcolor: "#29201b", linecolor: "#362b24" },
-        yaxis: { title: "Cα Deviation (Å)", gridcolor: "#29201b", linecolor: "#362b24", rangemode: "tozero" },
-        shapes: [
+        yaxis: showLddt
+          ? { title: "Cα-lDDT", gridcolor: "#29201b", linecolor: "#362b24", range: [0, 1.02] }
+          : { title: "Cα Deviation (Å)", gridcolor: "#29201b", linecolor: "#362b24", rangemode: "tozero" },
+        shapes: showLddt ? [] : [
           {
             type: "line",
             xref: "paper",
@@ -93,7 +99,7 @@ export default function CaDeviationPanel({
     return () => {
       (el as any).removeAllListeners?.("plotly_click");
     };
-  }, [open, data, onFocusResidue]);
+  }, [open, data, showLddt, onFocusResidue]);
 
   const handleExport = async (fmt: "png" | "svg") => {
     if (!plotRef.current) return;
@@ -104,7 +110,7 @@ export default function CaDeviationPanel({
           ? { format: "svg", width: 1200, height: 420 }
           : { format: "png", width: 1200, height: 420, scale: 3 }
       );
-      const fname = `ca_deviation.${fmt}`;
+      const fname = `${showLddt ? "ca_lddt" : "ca_deviation"}.${fmt}`;
       const chosen = await nativeSaveFile(
         fname,
         fmt === "svg" ? ["SVG Vector (*.svg)"] : ["PNG Image (*.png)"]
@@ -126,12 +132,33 @@ export default function CaDeviationPanel({
       <div className="flex h-7 shrink-0 items-center justify-between border-b border-hairline bg-panel px-2.5 text-[11px]">
         <div className="flex items-center gap-2 min-w-0 truncate">
           <span className="text-[10px] font-semibold uppercase tracking-[0.08em] text-ink-2">
-            Per-residue Cα deviation
+            Per-residue {showLddt ? "Cα-lDDT" : "Cα deviation"}
           </span>
+          {data?.lddt && (
+            <button
+              type="button"
+              data-testid="ca-panel-metric"
+              disabled={!showLddt && Boolean(noLddt)}
+              onClick={() => setMetric(showLddt ? "deviation" : "lddt")}
+              title={noLddt ? `Cα-lDDT not available: ${noLddt}` : LDDT_METHOD}
+              className="shrink-0 rounded-[var(--radius-sm)] bg-raised px-1.5 py-0.5 text-[10px] text-ink ring-1 ring-inset ring-hairline hover:bg-lift disabled:opacity-40"
+            >
+              Show {showLddt ? "deviation" : "Cα-lDDT"}
+            </button>
+          )}
           {data && (
             <span className="text-[10px] text-ink-2">
-              {data.native_name} vs {data.model_name} · Mean {data.mean_deviation.toFixed(2)} Å · Max{" "}
-              {data.max_deviation.toFixed(2)} Å · Click any point to focus residue
+              {data.native_name} vs {data.model_name} ·{" "}
+              {showLddt && data.lddt?.complex_lddt != null ? (
+                <span data-testid="ca-panel-lddt" title={lddtDetails(data.lddt)} className={lddtIncomplete(data.lddt) ? "text-warn" : undefined}>
+                  Global {data.lddt.complex_lddt.toFixed(3)} · coverage: {lddtCoverage(data.lddt)}
+                  {data.lddt.missing_residues ? ` · ${data.lddt.missing_residues} residues missing in the model` : ""}
+                </span>
+              ) : (
+                <>
+                  Mean {data.mean_deviation.toFixed(2)} Å · Max {data.max_deviation.toFixed(2)} Å · Click any point to focus residue
+                </>
+              )}
             </span>
           )}
         </div>

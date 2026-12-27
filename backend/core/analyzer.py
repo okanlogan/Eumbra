@@ -63,6 +63,9 @@ def analyze_structure_pair(
     model_loaded = load_structure(pair.model_path)
 
     warnings = list(dict.fromkeys(native_loaded.warnings + model_loaded.warnings))
+    for label, loaded in (("native", native_loaded), ("model", model_loaded)):
+        if not any(a.name == "CA" for ch in loaded.analysis_structure[0] for r in ch for a in r):
+            raise ValueError(f"The {label} structure has no protein C-alpha atoms. RMSD, TM-score and C-alpha lDDT support proteins only.")
 
     # 1. TM-score pipeline (exclusively USalign; optional)
     tm_res = None
@@ -168,9 +171,7 @@ def analyze_structure_pair(
                 native_chain=tm_ch.native_chain,
                 tm_score=round(tm_ch.tm_score, 4) if tm_ch.tm_score is not None else None,
                 rmsd=round(ch_rmsd, 4) if ch_rmsd is not None else None,
-                lddt=round(lddt_by_pair[(tm_ch.model_chain, tm_ch.native_chain)], 4)
-                if lddt_by_pair.get((tm_ch.model_chain, tm_ch.native_chain)) is not None
-                else None,
+                lddt=lddt_by_pair.get((tm_ch.model_chain, tm_ch.native_chain)),
                 aligned_ca=ch_ca,
                 native_sasa=round(nat_sasa, 2) if nat_sasa is not None else None,
                 model_sasa=round(mod_sasa, 2) if mod_sasa is not None else None,
@@ -187,9 +188,7 @@ def analyze_structure_pair(
             model_chain=c.model_chain,
             native_chain=c.native_chain,
             rmsd=round(c.rmsd, 4),
-            lddt=round(lddt_by_pair[(c.model_chain, c.native_chain)], 4)
-            if lddt_by_pair.get((c.model_chain, c.native_chain)) is not None
-            else None,
+            lddt=lddt_by_pair.get((c.model_chain, c.native_chain)),
             pruned_rmsd=round(c.pruned_rmsd, 4),
             pruned_ca=c.pruned_ca,
             aligned_ca=c.aligned_ca,
@@ -226,13 +225,10 @@ def analyze_structure_pair(
         per_chain_rmsd_mean=round(mean(per_chain_rmsds), 4) if per_chain_rmsds else None,
         per_chain_rmsd_list=rmsd_list_str,
         rmsd_engine=rmsd_engine_used,
-        complex_lddt=round(lddt_res.complex_lddt, 4)
-        if lddt_res is not None and lddt_res.complex_lddt is not None
-        else None,
-        per_chain_lddt_mean=round(lddt_res.per_chain_lddt_mean, 4)
-        if lddt_res is not None and lddt_res.per_chain_lddt_mean is not None
-        else None,
+        complex_lddt=lddt_res.complex_lddt if lddt_res is not None else None,
+        per_chain_lddt_mean=lddt_res.per_chain_lddt_mean if lddt_res is not None else None,
         per_chain_lddt_list=lddt_res.per_chain_lddt_list if lddt_res is not None else "",
+        lddt_detail=lddt_res.summary() if lddt_res is not None else None,
         native_complex_sasa=round(sasa_res.native.complex_sasa, 2) if sasa_res else None,
         model_complex_sasa=round(sasa_res.model.complex_sasa, 2) if sasa_res else None,
         native_per_chain_sasa_mean=round(mean(nat_chain_sasas), 2) if nat_chain_sasas else None,

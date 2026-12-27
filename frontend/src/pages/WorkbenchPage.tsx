@@ -143,6 +143,7 @@ import {
   normalizeSequenceMode,
 } from "../lib/chainSelection";
 import { CORRECTION_SCOPE, correctionNotice } from "../lib/correctionNotice";
+import { formatLddtLog } from "../lib/lddt";
 import {
   EMPTY_SUPERPOSE_STATE,
   formatPairLoadLog,
@@ -662,6 +663,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
   const [caDevData, setCaDevData] = useState<CaDeviationResponse | null>(null);
   const [caDevLoading, setCaDevLoading] = useState(false);
   const [caDevError, setCaDevError] = useState("");
+  const lastLddtLogRef = useRef("");
 
   // Resize WebGL viewport cleanly when returning from other sidebar tabs
   useEffect(() => {
@@ -2351,12 +2353,17 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         objective: superposeState.frame === "tm" ? "tm" : "rmsd",
       });
       setCaDevData(res);
+      if (res.lddt) {
+        const line = `${res.model_name} vs ${res.native_name}: ${formatLddtLog(res.lddt)}`;
+        if (line !== lastLddtLogRef.current) appendLog("info", line);
+        lastLddtLogRef.current = line;
+      }
     } catch (err) {
       setCaDevError(err instanceof Error ? err.message : "Failed to compute Cα deviation");
     } finally {
       setCaDevLoading(false);
     }
-  }, [superposeState.active, superposeState.pairSids, superposeState.frame]);
+  }, [appendLog, superposeState.active, superposeState.pairSids, superposeState.frame]);
 
   useEffect(() => {
     if (!caDevOpen) return;
