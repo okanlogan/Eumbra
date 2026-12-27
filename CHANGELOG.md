@@ -7,11 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **All-atom clashes and MolProbity Clashscore (`engines/molprobity.py`, `core/clashes.py`):** `clashes method=all_atom` adds hydrogens with Reduce and finds contacts with Probe, following cctbx. Both programs are optional and are built from pinned source in Tool Manager. Without them, or after an error, no Clashscore is shown and the fallback method is named.
+
 ### Changed
+- **Steric clash method (`core/clashes.py`, `core/interactions.py`):** Radii depend on the chemical environment. Hydrogen bonds, metal coordination, bonded neighbours and contacts hidden behind other atoms are no longer reported as clashes. Against Probe on the 7-structure regression panel, F1 rose from 0.386 to 0.918 (heavy atoms) and from 0.457 to 0.962 (built-in all-atom method). The heavy-atom method skips N/O hydrogen-bond pairs down to 2.4 Å and therefore misses some short contacts.
+- **Command reference PDF (`core/pdf_manual.py`):** Updated for hydrogen bonds, salt bridges, steric clashes, the MolProbity Clashscore and corrected exports.
 - **`*_corrected` exports state what they do (`core/correction.py`, `api/viewer.py`, `api/editor.py`, `lib/correctionNotice.ts`):** Batch Analysis and Fovea 3D now say that correction only renames chain IDs and warn that a quaternary mismatch is not repaired. Files carry the same facts as `REMARK 999 EUMBRA` lines (PDB) or `_eumbra_correction` items (mmCIF). Coordinates are written as before.
 
 ### Fixed
 - **Diverging chain maps mislabelled as a mismatch (`BatchAnalysisPage.tsx`):** Differing TM and RMSD chain maps are no longer called a quaternary mismatch on their own; symmetric assemblies can have several equivalent maps.
+
+### Validation
+- **Clashscore:** Equal to cctbx in all 27 files that cctbx completed, and equal on Windows 11 and Linux in 19 of 19 comparisons (structures up to 60,000 atoms).
+- **Corrected exports:** In 14 native/AlphaFold pairs (Linux), Complex TM did not change and coordinates moved only as one rigid body, if at all.
+- **Not validated:** The 4V6X Clashscore has no independent check, because cctbx did not complete on that structure. Nothing was run on macOS; Reduce and Probe were only cross-compiled for ARM64. 20 tests are skipped because their datasets or `mkdssp` are not available.
 
 ## [0.3.6] - 2026-12-14
 

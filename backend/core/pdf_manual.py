@@ -490,7 +490,7 @@ def generate_command_reference_pdf(output_path: Path) -> Path:
     p3 = _PageCanvas()
     y = p3.draw_header_banner(
         "Eumbra Command Reference",
-        "Tab Autocomplete, Keyboard Shortcuts & Standard Color Dictionary",
+        "Autocomplete, Shortcuts, Interaction Analysis, Corrected Export & Color Dictionary",
         3,
         total_pages,
     )
@@ -513,20 +513,35 @@ def generate_command_reference_pdf(output_path: Path) -> Path:
         col_widths=(135.0, 115.0, 277.28),
     )
 
-    y = p3.draw_section_title(y, "8. Categorized Standard Color Palette Quick Reference (47 Named Colors + black)")
+    y = p3.draw_section_title(y, "8. Interaction Analysis, MolProbity Clashscore & Corrected Export")
+    y = p3.draw_table(
+        y,
+        ("Command / Option", "Meaning", "Example"),
+        [
+            ("hbonds [options]", "explicit H: in the file. calculated H: placed from heavy atoms. candidate: possible, not confirmed, no angle.", "hbonds chain A angle=130 h_distance=2.4"),
+            ("  include_unverified=on", "Also list residues with unknown chemistry. By default only their number is reported.", "hbonds protein, ligand include_unverified=on"),
+            ("saltbridges include_his=on", "Each pair of charged groups once. Centroids within 4 A too: salt bridge, else N-O bridge. Adds HIS of unknown protonation.", "saltbridges chain A, chain B include_his=on"),
+            ("clashes method=heavy", "Default: heavy atoms only, no Clashscore. Overlap = sum of VdW radii - distance.", "clashes chain A, chain B overlap=0.6"),
+            ("clashes method=all_atom", "Reduce adds H, Probe finds clashes (Tool Manager). Clashscore: clashes from 0.4 A per 1000 non-water atoms, whole structure.", "clashes method=all_atom"),
+            ("  hydrogens= nuclear= flips=", "Neutron data: keep the H/D of the file, nuclear radii. flips=on lets Reduce flip Asn/Gln/His.", "clashes method=all_atom hydrogens=keep nuclear=on"),
+            ("match_chains [m, t[, rmsd|tm]]", "Renames chain IDs only, by the RMSD map (default) or TM map. The maps can differ, also in symmetric assemblies.", "match_chains model, native, tm"),
+            ("*_corrected.pdb / .cif", "Chain IDs renamed, no subunit moved or swapped: a quaternary mismatch is not repaired, Complex TM stays the same.", "Notes in file: REMARK 999 EUMBRA (PDB), _eumbra_correction (CIF)"),
+        ],
+        col_widths=(144.0, 251.0, 132.28),
+    )
+
+    y = p3.draw_section_title(y, "9. Categorized Standard Color Palette Quick Reference (47 Named Colors + black)")
     y += 4.0
 
-    col_w = (CONTENT_W - 12.0) / 2.0
-    left_x = MARGIN
-    right_x = MARGIN + col_w + 12.0
-    y_left = y
-    y_right = y
+    gap = 10.0
+    col_w = (CONTENT_W - 2 * gap) / 3.0
+    columns = [[PYMOL_PALETTE_GROUPS[i] for i in picks] for picks in ((0, 1), (2, 3, 5), (4, 6, 7))]  # balanced heights
+    col_y = [y, y, y]
 
-    for idx, (grp_name, items) in enumerate(PYMOL_PALETTE_GROUPS):
-        is_left = idx < 4
-        gx = left_x if is_left else right_x
-        gy = y_left if is_left else y_right
-        box_h = 16.0 + len(items) * 14.5 + 4.0
+    for col, grp_name, items in [(c, *group) for c, groups in enumerate(columns) for group in groups]:
+        gx = MARGIN + col * (col_w + gap)
+        gy = col_y[col]
+        box_h = 16.0 + len(items) * 13.5 + 4.0
         p3.rect(gx, gy, col_w, box_h, fill_hex="#faf7f5", stroke_hex="#d6cbc2", line_w=0.6)
         p3.rect(gx, gy, col_w, 15.0, fill_hex="#201a16", stroke_hex="#201a16", line_w=0.4)
         p3.text(gx + 8.0, gy + 3.0, grp_name.upper(), font="F2", size=8.0, color_hex="#f2eae4")
@@ -537,13 +552,11 @@ def generate_command_reference_pdf(output_path: Path) -> Path:
             p3.rect(gx + 8.0, row_y + 1.5, 14.0, 9.5, fill_hex=chex, stroke_hex="#4a3b31", line_w=0.5)
             p3.text(gx + 28.0, row_y + 2.0, cname, font="F4", size=8.0, color_hex="#161210")
             p3.text(gx + col_w - 52.0, row_y + 2.0, chex, font="F3", size=7.8, color_hex="#5c4d42")
-            row_y += 14.5
+            row_y += 13.5
 
-        if is_left:
-            y_left = gy + box_h + 7.0
-        else:
-            y_right = gy + box_h + 7.0
+        col_y[col] = gy + box_h + 7.0
 
+    assert max(col_y) - 7.0 < PAGE_H - 32, f"Page 3 overflowed: y={max(col_y) - 7.0}"
     p3.draw_footer(3, total_pages)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
