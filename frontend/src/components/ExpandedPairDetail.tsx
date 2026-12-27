@@ -3,6 +3,7 @@ import { Box, Download } from "lucide-react";
 import type { PairResult } from "../types/api";
 import SubunitTopologyDiagram from "./SubunitTopologyDiagram";
 import { Readout } from "./Readout";
+import { CORRECTION_SCOPE, correctionNotice } from "../lib/correctionNotice";
 
 const f3 = (v: number | null | undefined) => (typeof v === "number" && Number.isFinite(v) ? v.toFixed(3) : "—");
 const f2 = (v: number | null | undefined) => (typeof v === "number" && Number.isFinite(v) ? v.toFixed(2) : "—");
@@ -37,6 +38,7 @@ export default function ExpandedPairDetail({
   onSaveCorrected: () => void;
   onOpenCorrected: () => void;
 }) {
+  const notice = correctionNotice(row.topology?.status, diverged);
   const rmsdByModel = new Map((row.rmsd_chains || []).map((rc) => [rc.model_chain, rc]));
   const rows = row.chains.map((ch) => {
     const rc = rmsdByModel.get(ch.model_chain);
@@ -129,7 +131,7 @@ export default function ExpandedPairDetail({
             type="button"
             data-testid={`save-corrected-${row.pair_id}`}
             onClick={onSaveCorrected}
-            title={`Relabel the model's chains to the native IDs using the RMSD-optimal mapping (${rmsdMap || "—"}); swaps handled atomically, coordinates and HETATMs unchanged.`}
+            title={`Relabel the model's chains to the native IDs using the RMSD-optimal mapping (${rmsdMap || "—"}); swaps handled atomically, coordinates and HETATMs unchanged (not superposed). ${CORRECTION_SCOPE}`}
             className="inline-flex h-7 items-center gap-1 rounded-[var(--radius-sm)] bg-raised px-2 font-medium text-ink-2 ring-1 ring-inset ring-hairline hover:bg-lift hover:text-ink"
           >
             <Download className="h-3 w-3" />
@@ -139,12 +141,31 @@ export default function ExpandedPairDetail({
             type="button"
             data-testid={`open-corrected-${row.pair_id}`}
             onClick={onOpenCorrected}
+            title={`Superposes the whole model onto the native as one rigid body, then renames its chain IDs using the RMSD-optimal mapping (${rmsdMap || "—"}). ${CORRECTION_SCOPE}`}
             className="inline-flex h-7 items-center gap-1 rounded-[var(--radius-sm)] bg-copper px-2 font-medium text-canvas hover:bg-copper-hi"
           >
             <Box className="h-3 w-3" />
             Open Corrected in Fovea 3D
           </button>
         </div>
+      </div>
+      <div
+        data-testid={`correction-notice-${row.pair_id}`}
+        className={`mb-2 text-[11px] ${
+          notice
+            ? `rounded-[var(--radius-sm)] border px-2 py-1 ${
+                notice.level === "danger" ? "border-danger/30 bg-danger/10 text-danger" : "border-warn/30 bg-warn/10 text-warn"
+              }`
+            : "text-ink-3"
+        }`}
+      >
+        {notice ? (
+          <>
+            <strong className="font-medium">{notice.title}.</strong> {notice.text}
+          </>
+        ) : (
+          CORRECTION_SCOPE
+        )}
       </div>
       {note && <div className="mb-2 text-[10px] text-ok">{note}</div>}
 

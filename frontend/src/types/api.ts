@@ -193,6 +193,7 @@ export interface SuperposeResponse {
   tm_chain_mapping?: string;
   rmsd_chain_mapping?: string;
   mappings_diverge?: boolean;
+  topology_status?: SubunitTopology["status"] | null;
   chains: Array<{
     model_chain: string;
     native_chain: string;

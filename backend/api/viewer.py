@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from ..config import get_jobs_dir, load_config
 from ..core.chain_relabel import ChainRelabelError, describe_mapping, relabel_chains_atomic
+from ..core.correction import annotate_mmcif, annotate_pdb, build_correction_report
 from ..core.editor import SESSIONS
 from ..core.jobs import JOB_MANAGER, ViewerPairCache
 from ..core.rcsb_formats import check_non_coordinate_payload
@@ -337,6 +338,7 @@ def superpose_pair(req: SuperposeRequest):
                 "tm_chain_mapping": (pair_res.tm_chain_mapping or pair_res.chain_mapping) if pair_res.complex_tm is not None else "",
                 "rmsd_chain_mapping": pair_res.rmsd_chain_mapping or pair_res.chain_mapping,
                 "mappings_diverge": pair_res.mappings_diverge,
+                "topology_status": (pair_res.topology or {}).get("status"),
                 "chains": [
                     {
                         "model_chain": c.model_chain,
@@ -402,8 +404,10 @@ class CorrectedModelRequest(BaseModel):
 def corrected_model(req: CorrectedModelRequest):
     """Relabel the model's chain IDs to the optimal native mapping in one atomic step.
 
-    Coordinates, HETATMs and residue order are unchanged; swaps/cycles (A<->B, A->B->C->A) are
-    handled simultaneously. Returns the corrected text and, with ``output_path``, writes it to disk.
+    Coordinates, HETATMs and residue order are unchanged (not even superposed); swaps/cycles
+    (A<->B, A->B->C->A) of chain IDs are handled simultaneously. A quaternary mismatch is therefore
+    not repaired; ``correction`` and the note written into the file say so. Returns the corrected
+    text and, with ``output_path``, writes it to disk.
     """
     job = JOB_MANAGER.get_job(req.job_id)
     if not job:
@@ -415,8 +419,11 @@ def corrected_model(req: CorrectedModelRequest):
         raise HTTPException(status_code=400, detail="Pair has no chain mapping (analysis failed?)")
     if req.objective == "rmsd" and pair_res.rmsd_chains:
         mapping = {c.model_chain: c.native_chain for c in pair_res.rmsd_chains}
+        used_objective = "rmsd"
     else:
         mapping = {c.model_chain: c.native_chain for c in pair_res.chains}
+        # Without USalign ``chains`` holds the RMSD mapping.
+        used_objective = "tm" if pair_res.complex_tm is not None else "rmsd"
     try:
         loaded = load_structure(Path(pair_res.model_path))
         st = loaded.gemmi_structure.clone()
@@ -434,7 +441,16 @@ def corrected_model(req: CorrectedModelRequest):
     if fmt == "pdb" and not pdb_text_is_lossless(st):
         fmt = "cif"  # chain IDs / atom count / coordinates do not fit PDB columns
     st.setup_entities()
-    text = st.make_pdb_string() if fmt == "pdb" else prepare_mmcif(st, f"{stem}_corrected").as_string()
+    report = build_correction_report(
+        pair_res, coordinate_frame="input_model", mapping={**mapping, **displaced}, objective=used_objective
+    )
+    if fmt == "pdb":
+        annotate_pdb(st, report)
+        text = st.make_pdb_string()
+    else:
+        doc = prepare_mmcif(st, f"{stem}_corrected")
+        annotate_mmcif(doc, report)
+        text = doc.as_string()
     filename = f"{stem}_corrected.{fmt}"
     written = None
     if out_path is not None:
@@ -455,5 +471,6 @@ def corrected_model(req: CorrectedModelRequest):
         "objective": req.objective,
         "description": describe_mapping(mapping) or "already matches native IDs",
         "displaced": displaced,
+        "correction": report,
         "path": written,
     }

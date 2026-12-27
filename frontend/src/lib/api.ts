@@ -504,22 +504,34 @@ export async function editorRedo(sid: string): Promise<EditorSessionSummary> {
   return requestJson(`/api/editor/${encodeURIComponent(sid)}/redo`, { method: "POST" });
 }
 
+/** Batch pair of a `*_corrected` export: the backend notes its mismatch status in the file. */
+export interface CorrectedPairRef {
+  job_id: string;
+  pair_id: string;
+}
+
 export async function editorSave(
   sid: string,
   path: string,
   format?: "pdb" | "cif",
-  residues?: ResidueKey[]
+  residues?: ResidueKey[],
+  correctedPair?: CorrectedPairRef
 ): Promise<{ status: string; path: string; format: string; warnings: string[] }> {
   return requestJson(`/api/editor/${encodeURIComponent(sid)}/save`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ path, format, ...(residues !== undefined ? { residues } : {}) }),
+    body: JSON.stringify({
+      path,
+      format,
+      ...(residues !== undefined ? { residues } : {}),
+      ...(correctedPair ? { corrected_pair: correctedPair } : {}),
+    }),
   });
 }
 
 export async function editorExportSelectionBlob(
   sid: string,
-  payload: { filename?: string; format?: "pdb" | "cif"; residues?: ResidueKey[] }
+  payload: { filename?: string; format?: "pdb" | "cif"; residues?: ResidueKey[]; corrected_pair?: CorrectedPairRef }
 ): Promise<Blob> {
   const resp = await fetch(`/api/editor/${encodeURIComponent(sid)}/export`, {
     method: "POST",

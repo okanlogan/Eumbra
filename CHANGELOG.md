@@ -5,6 +5,14 @@ All notable changes to **Eumbra** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **`*_corrected` exports state what they do (`core/correction.py`, `api/viewer.py`, `api/editor.py`, `lib/correctionNotice.ts`):** Batch Analysis and Fovea 3D now say that correction only renames chain IDs and warn that a quaternary mismatch is not repaired. Files carry the same facts as `REMARK 999 EUMBRA` lines (PDB) or `_eumbra_correction` items (mmCIF). Coordinates are written as before.
+
+### Fixed
+- **Diverging chain maps mislabelled as a mismatch (`BatchAnalysisPage.tsx`):** Differing TM and RMSD chain maps are no longer called a quaternary mismatch on their own; symmetric assemblies can have several equivalent maps.
+
 ## [0.3.6] - 2026-12-14
 
 ### Added

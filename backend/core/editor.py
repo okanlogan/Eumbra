@@ -22,6 +22,7 @@ from .chain_relabel import (
     relabel_chains_atomic,
     reorder_chains,
 )
+from .correction import annotate_mmcif, annotate_pdb
 from .superpose import (
     apply_transform,
     compute_optimal_rmsd,
@@ -1016,6 +1017,7 @@ class EditorSessionStore:
         fmt: Literal["pdb", "cif"] | None = None,
         filename_hint: str = "",
         residues: list[dict[str, Any]] | None = None,
+        correction: dict[str, Any] | None = None,
     ) -> tuple[bytes, str, list[str]]:
         with self._lock:
             sess = self._get(session_id)
@@ -1042,8 +1044,10 @@ class EditorSessionStore:
 
             if resolved_fmt == "cif":
                 doc = prepare_mmcif(target_st, sess.name)
+                if correction:
+                    annotate_mmcif(doc, correction)
                 raw = doc.as_string().encode("utf-8")
-                return (gzip.compress(raw) if is_gz else raw), "cif", []
+                return (gzip.compress(raw) if is_gz else raw), "cif", list(correction["warnings"]) if correction else []
 
             pdb_st, _, _, warnings = _normalize_chains_for_pdb(target_st)
             if not coords_fit_pdb(pdb_st):
@@ -1051,6 +1055,9 @@ class EditorSessionStore:
                     "Coordinates fall outside the PDB format range (-999.999..9999.999 Å) and were written "
                     "with reduced precision; save as mmCIF (.cif) to keep full precision."
                 ]
+            if correction:
+                annotate_pdb(pdb_st, correction)
+                warnings = list(warnings) + correction["warnings"]
             raw = pdb_st.make_pdb_string().encode("utf-8")
             return (gzip.compress(raw) if is_gz else raw), "pdb", warnings
 
@@ -1060,11 +1067,12 @@ class EditorSessionStore:
         output_path: Path,
         fmt: Literal["pdb", "cif"] | None = None,
         residues: list[dict[str, Any]] | None = None,
+        correction: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if output_path.exists() and output_path.is_dir():
             raise EditorError(f"Output path is a directory, not a file: {output_path}")
         raw_bytes, used_fmt, warnings = self.export_bytes(
-            session_id, fmt=fmt, filename_hint=output_path.name, residues=residues
+            session_id, fmt=fmt, filename_hint=output_path.name, residues=residues, correction=correction
         )
         try:
             output_path.parent.mkdir(parents=True, exist_ok=True)

@@ -3,6 +3,8 @@
  * TM-score (USalign) and RMSD (float64 Kabsch, full-length) are always reported together.
  */
 
+import type { SubunitTopology } from "../types/api";
+
 export interface PairChainMetric {
   model_chain: string;
   native_chain: string;
@@ -34,6 +36,7 @@ export interface SuperposeViewState {
   frame: "tm" | "rmsd";
   tmFrameAvailable?: boolean;
   mappingsDiverge: boolean;
+  topologyStatus?: SubunitTopology["status"] | null;
   tmMapping: string;
   rmsdMapping: string;
   chains: PairChainMetric[];

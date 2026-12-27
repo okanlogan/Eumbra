@@ -54,6 +54,7 @@ import {
   editorCrop,
   editorDeleteSession,
   editorDownloadBlob,
+  editorExportSelectionBlob,
   editorExtract,
   editorFromText,
   editorInterface,
@@ -141,6 +142,7 @@ import {
   freeObjectName,
   normalizeSequenceMode,
 } from "../lib/chainSelection";
+import { CORRECTION_SCOPE, correctionNotice } from "../lib/correctionNotice";
 import {
   EMPTY_SUPERPOSE_STATE,
   formatPairLoadLog,
@@ -1212,6 +1214,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           frame: actualFrame,
           tmFrameAvailable: sup.tm_frame_available ?? (sup.complex_tm != null),
           mappingsDiverge: Boolean(sup.mappings_diverge),
+          topologyStatus: sup.topology_status,
           tmMapping: sup.complex_tm == null ? "" : sup.tm_chain_mapping || sup.chain_mapping || "",
           rmsdMapping: sup.rmsd_chain_mapping || sup.chain_mapping || "",
           chains: sup.chains,
@@ -1223,6 +1226,9 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         appendLog("ok", formatPairLoadLog(metrics, actualFrame, effMode, Boolean(sup.mappings_diverge)));
         if (correctedParam) {
           await applyChainMappingRef.current(modSess.session_id, natSess.session_id, "rmsd");
+          const notice = correctionNotice(sup.topology_status, Boolean(sup.mappings_diverge));
+          appendLog("info", `The whole model was superposed as one rigid body. ${CORRECTION_SCOPE}`);
+          if (notice) appendLog("warn", `${notice.title}. ${notice.text}`);
         }
       } catch (err) {
         appendLog("err", err instanceof Error ? err.message : "Superposition load failed");
@@ -1726,23 +1732,27 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       if (!obj) return;
       const base = obj.session.name.replace(/_corrected$/i, "");
       const defaultName = `${base}_corrected.pdb`;
+      const pairRef = jobId && pairId ? { job_id: jobId, pair_id: pairId } : undefined;
+      const scope = "Coordinates and chain IDs are saved as shown; run Apply Chain Mapping first to match the native's IDs.";
       const chosen = await nativeSaveFile(defaultName, ["PDB Structure (*.pdb)", "mmCIF Structure (*.cif)"]);
       try {
         if (chosen === undefined) {
-          const blob = await editorDownloadBlob(sid, "pdb");
+          const blob = await editorExportSelectionBlob(sid, { filename: defaultName, format: "pdb", corrected_pair: pairRef });
           triggerBlobDownload(blob, defaultName);
-          appendLog("ok", `Downloaded ${defaultName}`);
+          appendLog("ok", `Downloaded ${defaultName}. ${scope}`);
+          const notice = correctionNotice(superposeState.topologyStatus, superposeState.mappingsDiverge);
+          if (notice) appendLog("warn", `${notice.title}. ${notice.text}`);
         } else if (chosen) {
           const fmt = /\.(cif|mmcif)$/i.test(chosen) ? "cif" : "pdb";
-          const res = await editorSave(sid, chosen, fmt);
-          appendLog("ok", `Saved corrected model to ${res.path} (${res.format.toUpperCase()})`);
+          const res = await editorSave(sid, chosen, fmt, undefined, pairRef);
+          appendLog("ok", `Saved corrected model to ${res.path} (${res.format.toUpperCase()}). ${scope}`);
           if (res.warnings?.length) appendLog("warn", res.warnings.join(" | "));
         }
       } catch (err) {
         appendLog("err", err instanceof Error ? err.message : "Save failed");
       }
     },
-    [appendLog]
+    [appendLog, jobId, pairId, superposeState.topologyStatus, superposeState.mappingsDiverge]
   );
 
   const handleUndo = useCallback(async () => {

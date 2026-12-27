@@ -2,6 +2,7 @@ import { ChevronDown } from "lucide-react";
 import { fmtRmsd, fmtTm, type SuperposeViewState } from "../../lib/pairMetrics";
 import Dropdown, { type DropdownItem } from "./Dropdown";
 import { Readout } from "../Readout";
+import { CORRECTION_SCOPE, correctionNotice } from "../../lib/correctionNotice";
 
 export type PairCommandKind = "split_chains" | "rms_chains" | "ca_deviation";
 
@@ -105,6 +106,7 @@ export default function PairSummaryCard({
   onPairCommand,
 }: PairSummaryCardProps) {
   const m = state.metrics;
+  const mismatch = state.topologyStatus === "quaternary_mismatch" ? correctionNotice(state.topologyStatus, state.mappingsDiverge) : null;
   const isChain = state.mode === "chain";
   const tmUnavailable = state.tmFrameAvailable === false || m?.complexTm == null;
   const sel = isChain ? state.chains[state.chainIdx] : undefined;
@@ -252,6 +254,16 @@ export default function PairSummaryCard({
           )}
         </div>
       </div>
+
+      {mismatch && (
+        <div
+          data-testid="pair-quaternary-warning"
+          title={`${mismatch.text} ${CORRECTION_SCOPE}`}
+          className="rounded-[var(--radius-sm)] border border-danger/30 bg-danger/10 px-2 py-1 text-[10px] leading-snug text-danger"
+        >
+          {mismatch.title}. Chain mapping only renames chain IDs.
+        </div>
+      )}
 
       {isChain && nChains > 0 && (
         <select

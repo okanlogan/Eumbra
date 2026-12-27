@@ -121,6 +121,7 @@ import {
 } from "./chainRename";
 import { applyNonDestructiveColor } from "./layerStyling";
 import { EMPTY_SUPERPOSE_STATE, formatPairLoadLog, summarizePairMetrics } from "./pairMetrics";
+import { CORRECTION_SCOPE, correctionNotice } from "./correctionNotice";
 import { resolvePymolColor } from "./pymolColors";
 import {
   chainCopyName,
@@ -1112,6 +1113,19 @@ function testPairMetricsAndPasteStorm(): void {
   check(empty.complexTm === null && empty.complexRmsd === null && empty.perChainRmsdMean === null, "missing metrics -> null");
   check(/TM — • RMSD —/.test(formatPairLoadLog(empty, "tm", "complex", false)), "missing metrics render as dashes");
   check(EMPTY_SUPERPOSE_STATE.active === false && EMPTY_SUPERPOSE_STATE.metrics === null, "empty superpose state");
+
+  // "Corrected" models: labels only. A real mismatch and merely differing maps are separate warnings.
+  check(/chain IDs/.test(CORRECTION_SCOPE) && /No subunit is moved or swapped/.test(CORRECTION_SCOPE), "correction scope");
+  check(correctionNotice("topology_match", false) === null, "matching pair needs no correction warning");
+  check(correctionNotice("chain_ids_swapped", false) === null, "pure ID swap is fully fixed by relabelling");
+  const mism = correctionNotice("quaternary_mismatch", false);
+  check(mism?.level === "danger" && /Complex TM/.test(mism.text) && !/maps differ/.test(mism.text), "mismatch warning");
+  check(Boolean(mism?.text.includes("chain conformation")), "the status does not prove that only the arrangement differs");
+  const both = correctionNotice("quaternary_mismatch", true);
+  check(both?.level === "danger" && /RMSD map/.test(both.text), "mismatch + diverging maps names the map in use");
+  const maps = correctionNotice("topology_match", true);
+  check(maps?.level === "warn" && !/quaternary mismatch/i.test(maps.title), "equivalent symmetric maps are not a mismatch");
+  check(correctionNotice(undefined, false) === null, "no topology, no claim");
 
   // Oversized hostile paste: 64 lines, invalid commands mixed in; parse must never throw out of the splitter.
   const lines: string[] = [];

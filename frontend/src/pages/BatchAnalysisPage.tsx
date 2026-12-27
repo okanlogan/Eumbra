@@ -345,7 +345,7 @@ const BatchResultRow = memo(function BatchResultRow({
           ) : diverged ? (
             <div
               className="space-y-0.5 leading-tight"
-              title="Quaternary mismatch: USalign's TM-maximizing chain permutation differs from the RMSD-minimizing permutation."
+              title="USalign's TM-maximizing chain permutation differs from the RMSD-minimizing one. Symmetric assemblies can have several equivalent maps; this alone is not a quaternary mismatch."
             >
               <div className="truncate">
                 <span className="text-emerald-400 font-medium">TM:</span> {tmMap}
@@ -449,10 +449,10 @@ export default function BatchAnalysisPage() {
       if (chosen === undefined) {
         const res = await fetchCorrectedModel({ job_id: jobId, pair_id: row.pair_id, format: "pdb", objective });
         triggerBlobDownload(new Blob([res.data], { type: "chemical/x-pdb" }), res.filename);
-        setCorrectedNote((p) => ({ ...p, [row.pair_id]: `Downloaded ${res.filename} (${res.description})` }));
+        setCorrectedNote((p) => ({ ...p, [row.pair_id]: `Downloaded ${res.filename} (chain IDs: ${res.description}; coordinates unchanged)` }));
       } else {
         const res = await fetchCorrectedModel({ job_id: jobId, pair_id: row.pair_id, output_path: chosen, objective });
-        setCorrectedNote((p) => ({ ...p, [row.pair_id]: `Saved ${res.path} (${res.description})` }));
+        setCorrectedNote((p) => ({ ...p, [row.pair_id]: `Saved ${res.path} (chain IDs: ${res.description}; coordinates unchanged)` }));
       }
     } catch (err) {
       setCorrectedNote((p) => ({ ...p, [row.pair_id]: err instanceof Error ? `Error: ${err.message}` : "Error" }));

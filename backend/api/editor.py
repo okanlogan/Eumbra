@@ -12,7 +12,9 @@ from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel
 
+from ..core.correction import build_correction_report
 from ..core.editor import SESSIONS, EditorError, SessionNotFoundError
+from ..core.jobs import JOB_MANAGER
 from ..core.structure_io import StructureError
 
 router = APIRouter(prefix="/editor", tags=["editor"])
@@ -57,16 +59,34 @@ class CropRequest(BaseModel):
     name: str | None = None
 
 
+class CorrectedPairRef(BaseModel):
+    """Batch pair a `*_corrected` export belongs to; its mismatch status is noted in the file."""
+
+    job_id: str
+    pair_id: str
+
+
+def _correction_report(ref: CorrectedPairRef | None) -> dict[str, Any] | None:
+    if ref is None:
+        return None
+    # An expired job must not block saving: the status is then written as unknown.
+    return build_correction_report(
+        JOB_MANAGER.get_pair(ref.job_id, ref.pair_id), coordinate_frame="workbench_session"
+    )
+
+
 class SaveRequest(BaseModel):
     path: str
     format: Literal["pdb", "cif"] | None = None
     residues: list[dict[str, Any]] | None = None
+    corrected_pair: CorrectedPairRef | None = None
 
 
 class ExportSelectionRequest(BaseModel):
     filename: str = ""
     format: Literal["pdb", "cif"] | None = None
     residues: list[dict[str, Any]] | None = None
+    corrected_pair: CorrectedPairRef | None = None
 
 
 class InterfaceRequest(BaseModel):
@@ -328,7 +348,11 @@ def editor_redo(sid: str):
 def editor_save(sid: str, req: SaveRequest):
     try:
         return SESSIONS.save_to_path(
-            sid, Path(req.path), fmt=req.format, residues=req.residues
+            sid,
+            Path(req.path),
+            fmt=req.format,
+            residues=req.residues,
+            correction=_correction_report(req.corrected_pair),
         )
     except Exception as exc:
         raise _handle_err(exc) from exc
@@ -343,6 +367,7 @@ def editor_export_bytes(sid: str, req: ExportSelectionRequest):
             fmt=req.format,
             filename_hint=req.filename,
             residues=req.residues,
+            correction=_correction_report(req.corrected_pair),
         )
         filename = req.filename or f"{sess['name']}.{fmt}"
         media = "chemical/x-cif" if fmt == "cif" else "chemical/x-pdb"
