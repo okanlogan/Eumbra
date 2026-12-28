@@ -2,10 +2,12 @@
 
     python scripts/native_validation/run.py                      every step
     python scripts/native_validation/run.py tools data science   only these steps
+    python scripts/native_validation/run.py --resume             only steps that failed, were not run, or are out of date
     options: --data FOLDER (official *.cif.gz files that are already here), --only 1UBQ 2HHB, --out FOLDER
 
 Steps: platform, tools, data, science, pytest, frontend, stress, package, report. Results go to .native_validation/results,
-one JSON file per step. `report` fails if any other step failed or was not run, so nothing can be left out unnoticed.
+one JSON file per step. Each file holds a fingerprint of the code, programs and options the step depends on. `report` fails
+if any step failed, was not run, or passed with another fingerprint, so nothing can be left out or mixed unnoticed.
 The GitHub workflow native-validation.yml calls the same steps. Nothing is published, and outside GitHub Actions no
 system setting is changed.
 """
@@ -13,6 +15,7 @@ import argparse
 import contextlib
 import gzip
 import hashlib
+import importlib.metadata
 import io
 import json
 import os
@@ -79,6 +82,42 @@ def call(*args, log=None, env=None, timeout=3600, check=True, cwd=ROOT):
     if check and code:
         raise Failed(f"{Path(str(args[0])).name} {' '.join(map(str, args[1:3]))} ended with exit code {code}", {"output": lines[-15:]})
     return code, "".join(lines)
+
+
+# What each step depends on, besides this folder's run.py and binaries.py. Paths are prefixes in the repository.
+SOURCES = {
+    "platform": (), "tools": ("backend/config.py", "backend/engines/", "scripts/install_dssp.py"), "data": ("scripts/native_validation/panel.json",),
+    "science": ("backend/", "scripts/native_validation/"), "pytest": ("",), "frontend": ("frontend/",), "stress": ("backend/", "scripts/stress_test.py"),
+    "package": ("backend/", "frontend/", "packaging/", "docs/", "eumbra.py", "scripts/native_validation/"),
+}
+NEEDS_PROGRAMS = ("tools", "science", "pytest", "stress", "package")
+
+
+def fingerprint(step, args):
+    """SHA-256 of everything that can change the result of a step."""
+    names = [n for n in output("git", "-C", ROOT, "ls-files", "-co", "--exclude-standard")[1].splitlines()
+             if n.startswith(SOURCES[step]) or n in ("scripts/native_validation/run.py", "scripts/native_validation/binaries.py")]
+    if not names:
+        raise Failed("git does not list the source files, so results cannot be tied to them")
+    packages = sorted(f"{d.metadata['Name']}=={d.version}" for d in importlib.metadata.distributions())
+    parts = [TARGET, platform.platform(), platform.python_version(), packages if step != "platform" else [], sorted(args.only) if step in ("data", "science") else []]
+    parts += [[n, sha(ROOT / n)] for n in sorted(set(names)) if (ROOT / n).is_file()]
+    if step in NEEDS_PROGRAMS:
+        from backend.engines.dssp import resolve_dssp
+
+        programs = [p for p in sorted((ROOT / "bin").iterdir()) if p.is_file()]
+        parts += [[str(p), sha(p)] for p in (*programs, resolve_dssp().executable) if p]
+    if step == "science":
+        parts += [[p.name, sha(p)] for p in (args.out / "science_values.json", args.out / "science_details.json.gz") if p.is_file()]
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+
+def is_current(step, args):
+    path = args.out / f"{step}.json"
+    if not path.is_file():
+        return False
+    record = json.loads(path.read_text(encoding="utf-8"))
+    return record["status"] == "passed" and record.get("fingerprint") == fingerprint(step, args)
 
 
 def output(*args):
@@ -402,6 +441,28 @@ def packaged_engine_run(folder, resources):
     return dict(ok=runs[0] == runs[1] and runs[0][0] == 0 and "2hhb" in runs[0][1], output=runs[1][1].splitlines()[-1:])
 
 
+def loaded_libraries(pid, folder):
+    """The package's own libraries that its running processes have in memory, sorted like the files on disk."""
+    if MAC:
+        return dict(status="not_run", reason="macOS does not show the memory of other processes")
+    import psutil
+
+    import binaries
+
+    names, folder = set(), folder.resolve()
+    for p in [psutil.Process(pid), *psutil.Process(pid).children(recursive=True)]:
+        with contextlib.suppress(psutil.Error):
+            for m in p.memory_maps():
+                with contextlib.suppress(ValueError, OSError):
+                    names.add(Path(m.path).resolve().relative_to(folder).as_posix())
+    want = binaries.NATIVE[TARGET]
+    found = {n: a for n in names if (a := binaries.architectures(folder / n))}
+    kinds = binaries.classify(folder, found, want)
+    # A library for another processor must not be loaded at all, whatever folder it is in.
+    return dict(native=len(kinds["native"]), managed=sorted(kinds["managed"]), wrong={**kinds["wrong"], **kinds["other_variants"]},
+                loaders=sorted(n for n in found if "loader" in n.lower()))
+
+
 def packaged_analyses(args, program):
     """Start the packaged application normally, find its local server, and repeat analyses of the scientific check."""
     import httpx
@@ -459,9 +520,10 @@ def packaged_analyses(args, program):
                 job = ok(client.post("/api/batch", json={"source_type": "files", "paths": [str(pair / "2HHB.cif"), str(pair / "fold_2hhb_model_0.cif")], "run_async": False, "metrics": ["tm", "lddt"]}))["job_id"]
                 result = ok(client.get(f"/api/jobs/{job}"))["results"][0]
                 got.update({"usalign/2HHB/permuted/usalign.tm": result["complex_tm"], "usalign/2HHB/permuted/usalign.map": result["tm_chain_mapping"], "usalign/2HHB/permuted/usalign.rmsd": round(result["complex_rmsd"], 6)})
+        loaded = loaded_libraries(process.pid, program.parents[1] if MAC else program.parent)
         rows = compare.compare({k: reference[k] for k in got}, got)
         own = all(Path(tools[t]).resolve().is_relative_to(program.parents[1].resolve()) for t in ("probe", "reduce"))
-        return dict(ok=compare.summary(rows)["ok"] and own, window_process_alive=process.poll() is None, tools=tools, probe_and_reduce_from_package=own, comparison=[list(r) for r in rows])
+        return dict(ok=compare.summary(rows)["ok"] and own and not loaded.get("wrong"), loaded_libraries=loaded, window_process_alive=process.poll() is None, tools=tools, probe_and_reduce_from_package=own, comparison=[list(r) for r in rows])
     finally:
         with contextlib.suppress(psutil.Error):
             for p in [*psutil.Process(process.pid).children(recursive=True), psutil.Process(process.pid)]:
@@ -569,8 +631,10 @@ def step_package(args):
     folder, program, resources = unpack(archive, WORK / "unpacked")
     native, want = binaries.scan(folder), binaries.NATIVE[TARGET]
     result = dict(archive=dict(name=archive.name, bytes=archive.stat().st_size, sha256=sha(archive)), unpacked_bytes=sum(p.stat().st_size for p in folder.rglob("*") if p.is_file() and not p.is_symlink()))
-    result["architecture"] = dict(ok=bool(native) and all(want in a for a in native.values()), native_files=len(native), wrong={n: a for n, a in native.items() if want not in a}, universal=sum(len(a) > 1 for a in native.values()))
     engines = [resources / "bin" / f"{n}{EXE}" for n in ("USalign", "reduce", "probe")]
+    kinds, programs = binaries.classify(folder, native, want), {p.name: list(binaries.architectures(p)) for p in (program, *engines)}
+    result["architecture"] = dict(ok=bool(kinds["native"]) and not kinds["wrong"] and all(want in a for a in programs.values()), files=len(native), native_files=len(kinds["native"]), programs=programs,
+                                  managed=kinds["managed"], other_variants=kinds["other_variants"], wrong=kinds["wrong"], universal=sum(len(a) > 1 for a in native.values()))
     result["executable_permission"] = dict(ok=all(WIN or p.stat().st_mode & stat.S_IXUSR for p in (program, *engines)), files={p.name: oct(p.stat().st_mode & 0o777) for p in (program, *engines)})
     source = ROOT / "backend" / "data" / "top8000"
     differ = [p.name for p in sorted(source.iterdir()) if p.is_file() and (not (resources / "backend/data/top8000" / p.name).is_file() or sha(p) != sha(resources / "backend/data/top8000" / p.name))]
@@ -618,6 +682,9 @@ def _hashes(node, name=None):
 
 def step_report(args):
     found = {s: json.loads(p.read_text(encoding="utf-8")) if (p := args.out / f"{s}.json").is_file() else dict(status="not_run") for s in STEPS}
+    for name, r in found.items():
+        if r["status"] == "passed" and not is_current(name, args):
+            r.update(status="out_of_date", error="the code, programs or options changed after this step ran")
     lines = [f"### Native validation: {TARGET}", "", "| Step | Result | Seconds | Note |", "|---|---|---|---|"]
     for name, r in found.items():
         lines.append(f"| {name} | {r['status']} | {r.get('seconds', '')} | {str(r.get('error') or '').replace('|', '/')[:300]} |")
@@ -638,6 +705,7 @@ def main():
     ap.add_argument("steps", nargs="*", default=[], choices=[*STEPS, "report", []])
     ap.add_argument("--data", type=Path)
     ap.add_argument("--only", nargs="*", default=[])
+    ap.add_argument("--resume", action="store_true", help="skip steps that passed before with the same code, programs and options")
     ap.add_argument("--keep-package", action="store_true", help="check the package of an earlier run instead of building it again")
     ap.add_argument("--out", type=Path, default=WORK / "results")
     args = ap.parse_args()
@@ -649,6 +717,9 @@ def main():
     for name in args.steps or [*STEPS, "report"]:
         print(f"\n===== {name} =====", flush=True)
         target, begin = args.out / f"{name}.json", time.time()
+        if args.resume and name != "report" and is_current(name, args):
+            print(f"===== {name}: passed before with the same fingerprint, not repeated", flush=True)
+            continue
         target.unlink(missing_ok=True)
         try:
             record = dict(status="passed", details=globals()[f"step_{name}"](args))
@@ -658,6 +729,12 @@ def main():
             traceback.print_exc()
             record = dict(status="failed", error=f"{type(exc).__name__}: {exc}", details={})
         record["seconds"] = round(time.time() - begin, 1)
+        if name != "report":
+            record["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            try:
+                record["fingerprint"] = fingerprint(name, args)
+            except Exception as exc:
+                record.update(status="failed", error=f"{record.get('error') or ''} no fingerprint: {exc}".strip())
         target.write_text(json.dumps(record, indent=1, ensure_ascii=False, default=str) + "\n", encoding="utf-8", newline="\n")
         failed |= record["status"] != "passed"
         print(f"===== {name}: {record['status']} in {record['seconds']} s {record.get('error', '')}", flush=True)

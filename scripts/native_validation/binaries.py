@@ -35,6 +35,54 @@ def architectures(path):
     return ()
 
 
+def clr_flags(path):
+    """Flags of the .NET header (ECMA-335 II.25.3.3.1) of a PE file, or None if it holds no .NET code."""
+    data = Path(path).read_bytes()
+    pe = struct.unpack_from("<I", data, 60)[0]
+    sections, optional_size = struct.unpack_from("<H", data, pe + 6)[0], struct.unpack_from("<H", data, pe + 20)[0]
+    optional = pe + 24
+    directories = optional + (112 if struct.unpack_from("<H", data, optional)[0] == 0x20B else 96)
+    if struct.unpack_from("<I", data, directories - 4)[0] < 15:
+        return None
+    rva = struct.unpack_from("<I", data, directories + 14 * 8)[0]
+    for k in range(sections if rva else 0):
+        size, address, raw_size, raw = struct.unpack_from("<IIII", data, optional + optional_size + 40 * k + 8)
+        if address <= rva < address + max(size, raw_size):
+            return struct.unpack_from("<I", data, raw + rva - address + 16)[0]
+    return None
+
+
+VARIANT_FOLDERS = {"x86": "x86", "win-x86": "x86", "arm64": "arm64", "win-arm64": "arm64"}
+NATIVE_FOLDERS = {"x86": ("amd64", "x64"), "arm64": ("amd64", "x64"), "win-x86": ("win-x64",), "win-arm64": ("win-x64",)}
+
+
+def classify(folder, found, want):
+    """Sort the files of `scan` into native, managed, other_variants and wrong ones.
+
+    managed: .NET code without machine code of its own. Its header says I386 (PE32), but it runs as x64 in an x64 process.
+    other_variants: a library for another processor in a folder named after it, next to the same library for `want`.
+    Everything else that is not built for `want` is wrong.
+    """
+    out = dict(native=[], managed={}, other_variants={}, wrong={})
+    for name, archs in found.items():
+        if want in archs:
+            out["native"].append(name)
+            continue
+        path, parts = Path(folder) / name, name.split("/")
+        with open(path, "rb") as fh:
+            flags = clr_flags(path) if fh.read(2) == b"MZ" else None
+        if flags is not None and flags & 1 and not flags & 2:  # ILONLY and not 32BITREQUIRED
+            out["managed"][name] = flags
+            continue
+        twin = next((other for k, part in enumerate(parts[:-1]) if archs == (VARIANT_FOLDERS.get(part.lower()),)
+                     for n in NATIVE_FOLDERS[part.lower()] if want in found.get(other := "/".join([*parts[:k], n, *parts[k + 1:]]), ())), None)
+        if twin:
+            out["other_variants"][name] = dict(architecture=list(archs), used_instead=twin)
+        else:
+            out["wrong"][name] = list(archs)
+    return out
+
+
 def scan(folder):
     """{relative path: architectures} of all executables and libraries below a folder. Links are not followed."""
     found = {}

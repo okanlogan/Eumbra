@@ -2,8 +2,10 @@
 
 These are 94 of the 143 lDDT cases of P1.6 and 61 of the 104 mapping cases of P1.7. The others need regression copies or
 AlphaFold pairs that are not public. Every step is seeded, and the coordinate arithmetic is plain IEEE double precision
-without BLAS, so that each platform writes the same files. science.py records their SHA-256 to prove it.
+without BLAS, so that each platform writes the same files, byte for byte. science.py records their SHA-256 to prove it.
+gemmi writes nine significant digits, so even the last bit of a rotation can show up in a file.
 """
+import math
 import string
 
 import gemmi
@@ -13,11 +15,21 @@ NAMES = [*string.ascii_uppercase, *string.ascii_lowercase, *(a + b for a in "XYZ
 
 
 def _rotation(rng):
-    q = rng.normal(size=4)
-    w, x, y, z = q / np.linalg.norm(q)
+    q = [float(v) for v in rng.normal(size=4)]
+    norm = math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])  # np.linalg.norm rounds differently per platform
+    w, x, y, z = (v / norm for v in q)
     return [[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
             [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
             [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]]
+
+
+def _translation(rng):
+    return [-60.0 + 120.0 * float(v) for v in rng.random(3)]  # rng.uniform(-60, 60, 3), but never with a fused multiply-add
+
+
+def _write(st, path):
+    path.write_bytes(st.make_mmcif_document().as_string().encode())  # write_file would end lines with CRLF on Windows
+    return path
 
 
 def _move(chain, R, t, rng=None, sigma=0.0):
@@ -42,12 +54,10 @@ def lddt_cases(code, full, folder):
     seed = int.from_bytes(code.encode(), "big") % 10**6
 
     def write(s, name):
-        path = folder / f"{code}.{name}.cif"
-        s.make_mmcif_document().write_file(str(path))
-        return path
+        return _write(s, folder / f"{code}.{name}.cif")
 
     def transformed(rng, sigma):
-        new, R, t = st.clone(), _rotation(rng), rng.uniform(-60, 60, 3)
+        new, R, t = st.clone(), _rotation(rng), _translation(rng)
         for ch in new[0]:
             _move(ch, R, t, rng, sigma)
         return new
@@ -110,15 +120,13 @@ def mapping_cases(code, native_path, foreign, folder):
     def write(s, name):
         s.setup_entities()
         s.assign_label_seq_id()
-        path = folder / f"{code}.{name}.cif"
-        s.make_mmcif_document().write_file(str(path))
-        return path
+        return _write(s, folder / f"{code}.{name}.cif")
 
     def centre(chain):
         return np.mean([a.pos.tolist() for r in chain for a in r], axis=0)
 
     def build(kept, labels, rng, displaced=None):
-        new, R, t = st.clone(), _rotation(rng), rng.uniform(-60, 60, 3)
+        new, R, t = st.clone(), _rotation(rng), _translation(rng)
         for name in names:
             new[0].remove_chain(name)
         for name in rng.permutation(kept):
