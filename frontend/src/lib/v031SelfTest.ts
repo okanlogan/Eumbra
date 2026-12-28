@@ -122,6 +122,7 @@ import {
 import { applyNonDestructiveColor } from "./layerStyling";
 import { EMPTY_SUPERPOSE_STATE, formatPairLoadLog, summarizePairMetrics } from "./pairMetrics";
 import { CORRECTION_SCOPE, correctionNotice } from "./correctionNotice";
+import { mapCertainty, mapDetails, mapsEquivalent, pairMap } from "./chainMap";
 import { formatLddtLog, lddtCoverage, lddtDetails, lddtIncomplete, lddtUnavailable } from "./lddt";
 import { resolvePymolColor } from "./pymolColors";
 import {
@@ -1127,6 +1128,29 @@ function testPairMetricsAndPasteStorm(): void {
   const maps = correctionNotice("topology_match", true);
   check(maps?.level === "warn" && !/quaternary mismatch/i.test(maps.title), "equivalent symmetric maps are not a mismatch");
   check(correctionNotice(undefined, false) === null, "no topology, no claim");
+
+  // Chain maps: method and certainty are stated, and symmetric twins are not called an error.
+  const rm = {
+    objective: "rmsd" as const, method: "branch_and_bound" as const, optimal: true, residue_correspondence: "BLOSUM62 global alignment",
+    unmapped_model_chains: ["E"], unmapped_native_chains: [], equivalent_count: 3, equivalent_rmsd_limit: 0.1,
+  };
+  const tmMapOf = (same: boolean | null) => ({
+    objective: "tm" as const, method: "usalign" as const, optimal: false as const, engine: "USalign -mm 1 -ter 1", residue_correspondence: "USalign structural alignment",
+    completed_pairs: "A->A;D->D", completed_by: ["position"], sequence_mismatch: "", rmsd_with_this_map: 33.709, equivalent_to_rmsd_map: same,
+  });
+  check(/proven$/.test(mapCertainty(rm)) && /not proven/.test(mapCertainty({ ...rm, method: "heuristic", optimal: false })), "optimum or heuristic is stated");
+  check(/not USalign/.test(mapCertainty({ ...rm, objective: "tm_like", method: "heuristic", optimal: false })), "TM-like map is not called USalign's");
+  const about = mapDetails({ rmsd: rm, tm: tmMapOf(false) });
+  check(/3 more maps within 0\.1 Å/.test(about) && /without a partner: E/.test(about) && /A->A;D->D added by Eumbra by position/.test(about) && /33\.71 Å/.test(about), about);
+  check(/numbers corrected the alignment: A->A/.test(mapDetails({ rmsd: { ...rm, renumbered_pairs: "A->A" }, tm: null })), "corrected residue pairs are named");
+  check(mapDetails(null) === "" && mapsEquivalent({ rmsd: rm, tm: null }) === null, "no TM map, no claim");
+  check(correctionNotice("topology_match", true, true) === null, "symmetry-equivalent maps need no warning");
+  check(/different arrangements/.test(correctionNotice("topology_match", true, false)?.text || ""), "different maps are explained");
+  check(!/maps also differ/.test(correctionNotice("quaternary_mismatch", true, true)?.text || ""), "mismatch with equivalent maps");
+  check(/follow the TM map/.test(correctionNotice("quaternary_mismatch", true, false, "TM")?.text || ""), "source of the chain IDs");
+  check(/symmetry-equivalent/.test(formatPairLoadLog(m, "tm", "complex", true, true)), "load log names equivalent maps");
+  const both2 = { chains: [{ model_chain: "A", native_chain: "A", tm_score: 1, rmsd: 1 }], rmsd_chains: [{ model_chain: "A", native_chain: "B", rmsd: 1, aligned_ca: 9 }] };
+  check(pairMap(both2, "tm").A === "A" && pairMap(both2, "rmsd").A === "B" && pairMap({ chains: both2.chains }, "rmsd").A === "A", "map per frame");
 
   // C-alpha lDDT: coverage is always next to the score, and an undefined score is never shown as a number.
   const ld = {

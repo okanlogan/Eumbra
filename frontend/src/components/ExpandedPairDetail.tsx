@@ -4,6 +4,7 @@ import type { PairResult } from "../types/api";
 import SubunitTopologyDiagram from "./SubunitTopologyDiagram";
 import { Readout } from "./Readout";
 import { LDDT_METHOD, lddtCoverage, lddtDetails, lddtIncomplete, lddtUnavailable } from "../lib/lddt";
+import { mapCertainty, mapDetails, mapsEquivalent } from "../lib/chainMap";
 import { CORRECTION_SCOPE, correctionNotice } from "../lib/correctionNotice";
 
 const f3 = (v: number | null | undefined) => (typeof v === "number" && Number.isFinite(v) ? v.toFixed(3) : "—");
@@ -41,7 +42,8 @@ export default function ExpandedPairDetail({
   onOpenCorrected: () => void;
   onSaveLddt: () => void;
 }) {
-  const notice = correctionNotice(row.topology?.status, diverged);
+  const equivalent = mapsEquivalent(row.mapping_detail);
+  const notice = correctionNotice(row.topology?.status, diverged, equivalent);
   const rmsdByModel = new Map((row.rmsd_chains || []).map((rc) => [rc.model_chain, rc]));
   const rows = row.chains.map((ch) => {
     const rc = rmsdByModel.get(ch.model_chain);
@@ -50,6 +52,7 @@ export default function ExpandedPairDetail({
       tmNative: ch.native_chain,
       tm: ch.tm_score,
       auto: ch.auto_paired,
+      by: ch.completed_by,
       coreLen: ch.tm_aligned_len,
       coreRmsd: ch.tm_core_rmsd,
       rmsdNative: rc?.native_chain ?? ch.native_chain,
@@ -126,13 +129,15 @@ export default function ExpandedPairDetail({
           />
           {diverged ? (
             <span
-              className="rounded-full bg-warn/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-warn ring-1 ring-inset ring-warn/30"
-              title="USalign's TM-maximising chain permutation differs from the RMSD-minimising one."
+              className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-medium ring-1 ring-inset ${
+                equivalent ? "bg-well text-ink-2 ring-hairline" : "bg-warn/10 text-warn ring-warn/30"
+              }`}
+              title={mapDetails(row.mapping_detail) || "USalign's chain map differs from the one with the lowest RMSD."}
             >
-              TM {tmMap} ≠ RMSD {rmsdMap}
+              TM {tmMap} {equivalent ? "≙" : "≠"} RMSD {rmsdMap}{equivalent ? " (symmetry)" : ""}
             </span>
           ) : (
-            <span className="font-mono text-[10px] text-ink-3" title={tmMap ? "Chain mapping (TM and RMSD agree)" : "RMSD mapping only"}>
+            <span className="font-mono text-[10px] text-ink-3" title={[tmMap ? "TM and RMSD chain maps agree" : "RMSD map only", mapDetails(row.mapping_detail)].filter(Boolean).join("\n")}>
               {tmMap || (rmsdMap ? `RMSD: ${rmsdMap}` : "—")}
             </span>
           )}
@@ -154,7 +159,7 @@ export default function ExpandedPairDetail({
             type="button"
             data-testid={`save-corrected-${row.pair_id}`}
             onClick={onSaveCorrected}
-            title={`Relabel the model's chains to the native IDs using the RMSD-optimal mapping (${rmsdMap || "—"}); swaps handled atomically, coordinates and HETATMs unchanged (not superposed). ${CORRECTION_SCOPE}`}
+            title={`Relabel the model's chains to the native IDs using the RMSD map (${rmsdMap || "—"}; ${mapCertainty(row.mapping_detail?.rmsd) || "lowest RMSD"}); swaps handled atomically, coordinates and HETATMs unchanged (not superposed). ${CORRECTION_SCOPE}`}
             className="inline-flex h-7 items-center gap-1 rounded-[var(--radius-sm)] bg-raised px-2 font-medium text-ink-2 ring-1 ring-inset ring-hairline hover:bg-lift hover:text-ink"
           >
             <Download className="h-3 w-3" />
@@ -164,7 +169,7 @@ export default function ExpandedPairDetail({
             type="button"
             data-testid={`open-corrected-${row.pair_id}`}
             onClick={onOpenCorrected}
-            title={`Superposes the whole model onto the native as one rigid body, then renames its chain IDs using the RMSD-optimal mapping (${rmsdMap || "—"}). ${CORRECTION_SCOPE}`}
+            title={`Superposes the whole model onto the native by the RMSD fit as one rigid body, then renames its chain IDs using the same RMSD map (${rmsdMap || "—"}). ${CORRECTION_SCOPE}`}
             className="inline-flex h-7 items-center gap-1 rounded-[var(--radius-sm)] bg-copper px-2 font-medium text-canvas hover:bg-copper-hi"
           >
             <Box className="h-3 w-3" />
@@ -213,7 +218,14 @@ export default function ExpandedPairDetail({
                   <td className="px-2 py-1 font-mono font-medium">{r.model}</td>
                   <td className="px-2 py-1 font-mono">
                     → {r.tmNative}
-                    {r.auto && <span className="ml-1 rounded bg-warn/10 px-1 text-[10px] text-warn">auto</span>}
+                    {r.auto && (
+                      <span
+                        className="ml-1 rounded bg-warn/10 px-1 text-[10px] text-warn"
+                        title={`Not in USalign's complex alignment. Added by Eumbra ${r.by === "position" ? "by position after USalign's superposition" : "by single-chain TM-score"}.`}
+                      >
+                        added
+                      </span>
+                    )}
                   </td>
                   <td className="px-2 py-1 font-medium text-emerald-400">{f3(r.tm)}</td>
                   <td className="px-2 py-1 text-ink-3">{r.coreLen ? `${r.coreLen} res @ ${f2(r.coreRmsd)} Å` : "—"}</td>

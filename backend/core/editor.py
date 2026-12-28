@@ -28,6 +28,7 @@ from .superpose import (
     compute_optimal_rmsd,
     iterative_pruned_fit,
     kabsch,
+    ChainMapping,
     optimal_chain_mapping,
     rmsd,
 )
@@ -1202,13 +1203,13 @@ class EditorSessionStore:
         objective: Literal["rmsd", "tm"] = "rmsd",
         label_a: str = "A",
         label_b: str = "B",
-    ) -> tuple[list[Any], list[Any], list[tuple[str, str]], tuple[np.ndarray, np.ndarray]]:
+    ) -> tuple[list[Any], list[Any], ChainMapping, tuple[np.ndarray, np.ndarray]]:
         """Prepare protein-only copies, find the optimal chain mapping, and return paired CA atoms.
 
-        Returns ``(atoms_a, atoms_b, pairs, (shift_a, shift_b))``: atom coordinates of A are translated
+        Returns ``(atoms_a, atoms_b, mapping, (shift_a, shift_b))``: atom coordinates of A are translated
         by ``-shift_a`` and of B by ``-shift_b`` (identical shifts when ``fit=False``).
 
-        Chains are paired by globally optimal assignment (``core.superpose.optimal_chain_mapping``),
+        Chains are paired by sequence and geometry (``core.superpose.optimal_chain_mapping``),
         not by chain ID, so relabelled/permuted subunits of homo- and hetero-oligomers superpose onto
         their true partners. ``fit=False`` maps chains in place (for ``rms_cur``).
         """
@@ -1260,7 +1261,7 @@ class EditorSessionStore:
         all_ca_b = mapping.target_atoms()
         if len(all_ca_a) < 3:
             raise EditorError(f"Insufficient aligned C-alpha atoms ({len(all_ca_a)}) for {error_verb}")
-        return all_ca_a, all_ca_b, mapping.pairs, (shift_a, shift_b)
+        return all_ca_a, all_ca_b, mapping, (shift_a, shift_b)
 
     def compute_rmsd(
         self,
@@ -1276,7 +1277,7 @@ class EditorSessionStore:
             sb = self._get(sid_b)
             st_a_full = self._require_editable(sa)
             st_b_full = self._require_editable(sb)
-            all_ca_a, all_ca_b, pairs, _shift = self._pair_aligned_cas(
+            all_ca_a, all_ca_b, found, _shift = self._pair_aligned_cas(
                 st_a_full,
                 st_b_full,
                 "RMSD",
@@ -1294,8 +1295,9 @@ class EditorSessionStore:
                 # Full-length: every sequence-equivalent CA pair, one optimal rigid fit (PyMOL cycles=0)
                 "rmsd": round(rmsd(apply_transform(P, R, t), Q), 4),
                 "aligned_ca": len(all_ca_a),
-                "chain_pairs": [f"{a}->{b}" for a, b in pairs],
+                "chain_pairs": [f"{a}->{b}" for a, b in found.pairs],
                 "objective": objective,
+                "mapping_detail": found.detail,
                 **_pruned_info(pruned),
             }
 
@@ -1314,7 +1316,7 @@ class EditorSessionStore:
             sb = self._get(sid_b)
             st_a_full = self._require_editable(sa)
             st_b_full = self._require_editable(sb)
-            all_ca_a, all_ca_b, pairs, _shift = self._pair_aligned_cas(
+            all_ca_a, all_ca_b, found, _shift = self._pair_aligned_cas(
                 st_a_full,
                 st_b_full,
                 "current RMSD",
@@ -1332,8 +1334,9 @@ class EditorSessionStore:
             return {
                 "rmsd": round(rmsd_val, 4),
                 "aligned_ca": len(all_ca_a),
-                "chain_pairs": [f"{a}->{b}" for a, b in pairs],
+                "chain_pairs": [f"{a}->{b}" for a, b in found.pairs],
                 "objective": objective,
+                "mapping_detail": found.detail,
             }
 
     def compute_rmsd_chains(
@@ -1357,6 +1360,7 @@ class EditorSessionStore:
             mean_pruned = float(np.mean([c.pruned_rmsd for c in rep.per_chain])) if rep.per_chain else 0.0
             return {
                 "objective": objective,
+                "mapping_detail": rep.mapping,
                 "complex_rmsd": round(rep.complex_rmsd, 4),
                 "complex_aligned_ca": rep.aligned_ca,
                 "complex_pruned_rmsd": round(rep.pruned_rmsd, 4),
@@ -1395,7 +1399,7 @@ class EditorSessionStore:
             st_mob_full = self._require_editable(mob)
             st_tgt_full = self._require_editable(tgt)
 
-            all_ca_mob, all_ca_tgt, pairs, (s_mob, s_tgt) = self._pair_aligned_cas(
+            all_ca_mob, all_ca_tgt, found, (s_mob, s_tgt) = self._pair_aligned_cas(
                 st_mob_full, st_tgt_full, "alignment", objective=objective
             )
             P = _ca_xyz(all_ca_mob)
@@ -1423,8 +1427,9 @@ class EditorSessionStore:
                 "rmsd": rmsd_val,
                 **_pruned_info(pruned),
                 "aligned_ca_count": len(all_ca_mob),
-                "chain_pairs": [f"{m}->{t}" for m, t in pairs],
+                "chain_pairs": [f"{m}->{n}" for m, n in found.pairs],
                 "objective": objective,
+                "mapping_detail": found.detail,
             }
 
     def apply_chain_mapping(
@@ -1433,9 +1438,11 @@ class EditorSessionStore:
         target_sid: str,
         *,
         objective: Literal["rmsd", "tm"] = "rmsd",
+        mapping: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Relabel the mobile's chain IDs to its optimal partners in the target (undoable, atomic).
+        """Relabel the mobile's chain IDs to its partners in the target (undoable, atomic).
 
+        ``mapping`` applies a known map, such as the one of a batch result; otherwise the map is computed here.
         Coordinates are unchanged; only chain IDs move, so a naive chain-ID-by-chain-ID comparison
         afterwards pairs the right subunits.
         """
@@ -1446,29 +1453,36 @@ class EditorSessionStore:
             tgt = self._get(target_sid)
             st_mob = self._require_editable(mob)
             st_tgt = self._require_editable(tgt)
-            _a, _b, pairs, _shift = self._pair_aligned_cas(
-                st_mob, st_tgt, "chain mapping", objective=objective
-            )
-            mapping = {m: n for m, n in pairs}
+            detail: dict[str, Any] | None = None
+            if mapping is None:
+                _a, _b, found, _shift = self._pair_aligned_cas(
+                    st_mob, st_tgt, "chain mapping", objective=objective
+                )
+                mapping, detail = dict(found.pairs), found.detail
+            else:
+                for st, ids, name in ((st_mob, list(mapping), mob.name), (st_tgt, list(mapping.values()), tgt.name)):
+                    missing = sorted(set(ids) - {ch.name for ch in st[0]})
+                    if missing or len(set(ids)) != len(ids):
+                        raise EditorError(
+                            f"Chain map does not fit '{name}': " + (f"no chain {', '.join(missing)}" if missing else "a chain is used twice")
+                        )
+        source = {"mapping": mapping, "objective": objective, "mapping_detail": detail}
         if all(m == n for m, n in mapping.items()):
-            summary = self.get_summary(mobile_sid)
             return {
-                "mobile": summary,
-                "mapping": mapping,
+                "mobile": self.get_summary(mobile_sid),
                 "changed": False,
                 "description": "already matches",
                 "displaced": {},
-                "objective": objective,
+                **source,
             }
         res = self.apply_op(mobile_sid, "relabel_chains", mapping=mapping)
         info = res.pop("op_info", {})
         return {
             "mobile": res,
-            "mapping": mapping,
             "changed": True,
             "description": info.get("description", ""),
             "displaced": info.get("displaced", {}),
-            "objective": objective,
+            **source,
         }
 
     def rename_chains(self, session_id: str, mapping: dict[str, str]) -> dict[str, Any]:

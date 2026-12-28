@@ -2,6 +2,7 @@ import { ChevronDown } from "lucide-react";
 import { fmtRmsd, fmtTm, type SuperposeViewState } from "../../lib/pairMetrics";
 import Dropdown, { type DropdownItem } from "./Dropdown";
 import { Readout } from "../Readout";
+import { mapDetails, mapsEquivalent } from "../../lib/chainMap";
 import { CORRECTION_SCOPE, correctionNotice } from "../../lib/correctionNotice";
 
 export type PairCommandKind = "split_chains" | "rms_chains" | "ca_deviation";
@@ -116,7 +117,7 @@ export default function PairSummaryCard({
     { header: "Chain IDs" },
     {
       id: "pair-action-match-chains",
-      label: "Apply Chain Mapping",
+      label: "Apply Chain Mapping (RMSD map)",
       shortcut: state.rmsdMapping ? undefined : "auto",
       disabled: !onMatchChains,
       onClick: onMatchChains,
@@ -155,7 +156,8 @@ export default function PairSummaryCard({
     },
   ];
 
-  const mapTitle = `TM map (USalign): ${state.tmMapping || "—"}\nRMSD map (Kabsch): ${state.rmsdMapping || "—"}`;
+  const mapTitle = `TM map (USalign): ${state.tmMapping || "—"}\nRMSD map (Kabsch): ${state.rmsdMapping || "—"}${state.mapDetail ? `\n${mapDetails(state.mapDetail)}` : ""}`;
+  const equivalent = mapsEquivalent(state.mapDetail);
 
   return (
     <div
@@ -246,10 +248,12 @@ export default function PairSummaryCard({
           {state.mappingsDiverge && (
             <span
               data-testid="pair-maps-diverge"
-              title={`TM and RMSD chain mappings differ — the two frames place chains differently.\n${mapTitle}`}
-              className="rounded-full bg-warn/10 px-1.5 text-[10px] font-medium text-warn ring-1 ring-inset ring-warn/30"
+              title={`${equivalent ? "The TM and RMSD chain maps differ only by the symmetry of the complex." : "TM and RMSD chain maps differ: the two frames place chains differently."}\n${mapTitle}`}
+              className={`rounded-full px-1.5 text-[10px] font-medium ring-1 ring-inset ${
+                equivalent ? "bg-well text-ink-2 ring-hairline" : "bg-warn/10 text-warn ring-warn/30"
+              }`}
             >
-              maps ≠
+              {equivalent ? "maps ≙" : "maps ≠"}
             </span>
           )}
         </div>

@@ -33,6 +33,8 @@ export default function SubunitTopologyDiagram({
   // Circles of diameter <= closest centroid separation never overlap; clamp to a readable size.
   const diameter = Math.max(18, Math.min(46, minSep * (radiusPx - 23) * 0.9));
   const reach = radiusPx - diameter / 2;
+  // Symmetric complex whose own IDs fit as well as the map: colour by its own IDs, nothing is swapped.
+  const ownIds = Boolean(topology.symmetry_equivalent);
   const toPx = (v: number) => PANEL / 2 + v * reach;
 
   const handleExportTopology = async (fmt: "svg" | "png") => {
@@ -94,8 +96,8 @@ export default function SubunitTopologyDiagram({
         className="rounded border border-line bg-canvas"
       >
         {rows.map((r) => {
-          const colorKey = isModel ? r.mapped_to || r.chain : r.chain;
-          const swapped = isModel && r.mapped_to && r.mapped_to !== r.chain;
+          const colorKey = isModel && !ownIds ? r.mapped_to || r.chain : r.chain;
+          const swapped = isModel && !ownIds && r.mapped_to && r.mapped_to !== r.chain;
           const cx = toPx(r.x);
           const cy = toPx(-r.y); // screen y grows downward
           return (
@@ -173,7 +175,7 @@ export default function SubunitTopologyDiagram({
         {panel("Model (superposed)", topology.model_topology, true)}
       </div>
       <div className="mt-1.5 text-center text-[10px] text-ink-3">
-        Chain centroids projected on the native&apos;s principal plane. Model subunits take the colour of the native chain they map to; an amber ring marks a swapped ID.
+        {ownIds && "Symmetric complex: the chain IDs fit as well as the RMSD map. "}Chain centroids projected on the native&apos;s principal plane. Model subunits take the colour of the native chain they map to; an amber ring marks a swapped ID.
       </div>
     </div>
   );

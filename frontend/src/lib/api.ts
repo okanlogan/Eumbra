@@ -5,6 +5,7 @@ import type {
   BatchJob,
   BatchPreview,
   BenchmarkMetric,
+  ChainMapDetail,
   ContactMapResponse,
   ConvertBatchResponse,
   ConvertTargetFormat,
@@ -136,13 +137,15 @@ export function fetchJob(jobId: string, since?: number): Promise<BatchJob | Batc
   return requestJson(`/api/jobs/${encodeURIComponent(jobId)}${query}`);
 }
 
-/** Relabel the mobile's chain IDs to its optimal partners in the target (undoable on the backend). */
+/** Relabel the mobile's chain IDs to its partners in the target (undoable on the backend). `mapping` applies a known map. */
 export async function editorApplyChainMapping(
   mobile_sid: string,
   target_sid: string,
-  objective: "rmsd" | "tm" = "rmsd"
+  objective: "rmsd" | "tm" = "rmsd",
+  mapping?: Record<string, string>
 ): Promise<{
   mobile: EditorSessionSummary;
+  mapping_detail?: ChainMapDetail | null;
   mapping: Record<string, string>;
   changed: boolean;
   description: string;
@@ -152,7 +155,7 @@ export async function editorApplyChainMapping(
   return requestJson("/api/editor/apply-chain-mapping", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ mobile_sid, target_sid, objective }),
+    body: JSON.stringify({ mobile_sid, target_sid, objective, mapping }),
   });
 }
 
@@ -628,6 +631,7 @@ export async function editorRmsdChains(
   objective: "rmsd" | "tm" = "rmsd"
 ): Promise<{
   objective: "rmsd" | "tm";
+  mapping_detail?: ChainMapDetail;
   complex_rmsd: number;
   complex_aligned_ca: number;
   complex_pruned_rmsd: number;

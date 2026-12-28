@@ -27,7 +27,7 @@ import gemmi
 import numpy as np
 from scipy.spatial import cKDTree
 
-from .rmsd import _ALIGNER, _resname_to_aa1
+from .rmsd import _resname_to_aa1, match_residues
 
 DEFAULT_INCLUSION_RADIUS = 15.0
 DEFAULT_THRESHOLDS: tuple[float, ...] = (0.5, 1.0, 2.0, 4.0)
@@ -235,36 +235,14 @@ def _protein_chains(st: gemmi.Structure, label: str) -> tuple[dict[str, list[_Re
     return chains, duplicates
 
 
-def match_residues(model: list[_Residue], native: list[_Residue]) -> tuple[list[tuple[int, int]], str]:
-    """Index pairs (model, native) of corresponding residues, and what they rest on.
-
-    The BLOSUM62 alignment used for RMSD finds the register. If the residue numbers, up to one constant offset, match
-    at least as many identical residues, they decide instead: an alignment cannot tell where a gap in a repeat lies.
-    """
-    m_ca = [i for i, r in enumerate(model) if r.xyz]
-    n_ca = [i for i, r in enumerate(native) if r.xyz]
-    if not m_ca or not n_ca:
-        return [], "alignment"
-    m_seq = "".join(_resname_to_aa1(model[i].resn) for i in m_ca)
-    n_seq = "".join(_resname_to_aa1(native[i].resn) for i in n_ca)
-    aligned = [
-        (m_ca[ms + k], n_ca[ns + k])
-        for (ms, me), (ns, _ne) in zip(*_ALIGNER.align(m_seq, n_seq)[0].aligned)
-        for k in range(me - ms)
-    ]
-
-    def identical(pairs):
-        return sum(_resname_to_aa1(model[i].resn) == _resname_to_aa1(native[j].resn) for i, j in pairs)
-
-    m_keys, n_keys = {model[i].key: i for i in m_ca}, {native[j].key: j for j in n_ca}
-    if not aligned or len(m_keys) != len(m_ca) or len(n_keys) != len(n_ca):
-        return aligned, "alignment"
-    common = Counter(model[i].seq - native[j].seq for i, j in aligned).most_common(1)[0][0]
-    best = max(
-        ([(i, n_keys[(seq - k, icode)]) for (seq, icode), i in m_keys.items() if (seq - k, icode) in n_keys] for k in dict.fromkeys((0, common))),
-        key=identical,
+def _match(model: list[_Residue], native: list[_Residue]) -> tuple[list[tuple[int, int]], str]:
+    """Index pairs (model, native) of corresponding residues with a C-alpha, by the same rule as the RMSD."""
+    m_ca, n_ca = ([i for i, r in enumerate(rows) if r.xyz] for rows in (model, native))
+    pairs, basis = match_residues(
+        "".join(_resname_to_aa1(model[i].resn) for i in m_ca), [model[i].key for i in m_ca],
+        "".join(_resname_to_aa1(native[j].resn) for j in n_ca), [native[j].key for j in n_ca],
     )
-    return (sorted(best, key=lambda p: p[1]), "numbering") if identical(best) >= identical(aligned) else (aligned, "alignment")
+    return [(m_ca[i], n_ca[j]) for i, j in pairs], basis
 
 
 def residues_csv(result: ComplexLDDTResult) -> str:
@@ -323,7 +301,7 @@ def compute_ca_lddt(
             matched_in[(m_id, n_id)] = (0, "")
             continue
         m_rows, n_rows = m_chains[m_id], n_chains[n_id]
-        matches, basis = match_residues(m_rows, n_rows)
+        matches, basis = _match(m_rows, n_rows)
         for i, j in matches:
             k, r = index[(n_id, j)], m_rows[i]
             mod_xyz[k] = r.xyz

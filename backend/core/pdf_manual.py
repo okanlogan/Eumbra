@@ -525,7 +525,7 @@ def generate_command_reference_pdf(output_path: Path) -> Path:
             ("clashes method=all_atom", "Reduce adds H, Probe finds clashes (Tool Manager). Clashscore: clashes from 0.4 A per 1000 non-water atoms, whole structure.", "clashes method=all_atom"),
             ("  hydrogens= nuclear= flips=", "Neutron data: keep the H/D of the file, nuclear radii. flips=on lets Reduce flip Asn/Gln/His.", "clashes method=all_atom hydrogens=keep nuclear=on"),
             ("CA-lDDT (Batch, CA Dev)", "Share of native CA distances below 15 A kept within 0.5/1/2/4 A. Parts missing in the model lower it. Not pLDDT.", "Batch: lDDT coverage, CA-lDDT CSV | Fovea: CA Dev > Show CA-lDDT"),
-            ("match_chains [m, t[, rmsd|tm]]", "Renames chain IDs only, by the RMSD map (default) or TM map. The maps can differ, also in symmetric assemblies.", "match_chains model, native, tm"),
+            ("match_chains [m, t[, rmsd|tm]]", "Renames chain IDs only, by the lowest-RMSD map of matching sequences. tm: Eumbra's TM-like map, not USalign's.", "match_chains model, native, tm"),
             ("*_corrected.pdb / .cif", "Chain IDs renamed, no subunit moved or swapped: a quaternary mismatch is not repaired, Complex TM stays the same.", "Notes in file: REMARK 999 EUMBRA (PDB), _eumbra_correction (CIF)"),
         ],
         col_widths=(144.0, 251.0, 132.28),

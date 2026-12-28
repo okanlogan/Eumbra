@@ -1,9 +1,11 @@
-"""Built-in RMSD engine (BLOSUM62 global alignment + Kabsch superposition); no external binaries."""
+"""Built-in RMSD engine (sequence and residue number matching + Kabsch superposition); no external binaries."""
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Sequence
 
 from Bio.Align import PairwiseAligner, substitution_matrices
 from Bio.Data.PDBData import protein_letters_3to1_extended
@@ -51,6 +53,42 @@ def _resname_to_aa1(resname: str) -> str:
     return aa
 
 
+def match_residues(
+    model_seq: str, model_numbers: Sequence[tuple[int, str]], native_seq: str, native_numbers: Sequence[tuple[int, str]],
+    aligned: list[tuple[int, int]] | None = None,
+) -> tuple[list[tuple[int, int]], str]:
+    """Index pairs (model, native) of corresponding residues, and what they rest on. Used for RMSD and lDDT alike.
+
+    The BLOSUM62 alignment finds the register. If the residue numbers (number, insertion code), up to one constant
+    offset, match at least as many identical residues, they decide instead: an alignment cannot tell where a gap in a
+    repeat lies, nor which of two equal residues ends the chain.
+    """
+    if aligned is None:
+        aligned = [
+            (ms + k, ns + k)
+            for (ms, me), (ns, _ne) in zip(*_ALIGNER.align(model_seq, native_seq)[0].aligned)
+            for k in range(me - ms)
+        ] if model_seq and native_seq else []
+
+    def identical(pairs: list[tuple[int, int]]) -> int:
+        return sum(model_seq[i] == native_seq[j] for i, j in pairs)
+
+    m_at, n_at = {key: i for i, key in enumerate(model_numbers)}, {key: j for j, key in enumerate(native_numbers)}
+    if not aligned or len(m_at) != len(model_seq) or len(n_at) != len(native_seq):
+        return aligned, "alignment"
+    common = Counter(model_numbers[i][0] - native_numbers[j][0] for i, j in aligned).most_common(1)[0][0]
+    best = max(
+        ([(i, n_at[(num - k, icode)]) for (num, icode), i in m_at.items() if (num - k, icode) in n_at] for k in dict.fromkeys((0, common))),
+        key=identical,
+    )
+    return (sorted(best, key=lambda p: p[1]), "numbering") if identical(best) >= identical(aligned) else (aligned, "alignment")
+
+
+def residue_number(res) -> tuple[int, str]:
+    """(number, insertion code) of a Biopython residue."""
+    return int(res.id[1]), str(res.id[2]).strip()
+
+
 def _extract_ca_seq(chain: BioChain) -> tuple[str, list[BioAtom]]:
     letters: list[str] = []
     atoms: list[BioAtom] = []
@@ -71,16 +109,9 @@ def _aligned_ca_pairs(
     if not seq_m or not seq_n:
         return [], []
 
-    aln = _ALIGNER.align(seq_m, seq_n)[0]
-    blocks_m, blocks_n = aln.aligned
-    aligned_m: list[BioAtom] = []
-    aligned_n: list[BioAtom] = []
-    for (ms, me), (ns, ne) in zip(blocks_m, blocks_n):
-        span = min(me - ms, ne - ns)
-        for offset in range(span):
-            aligned_m.append(cas_m[ms + offset])
-            aligned_n.append(cas_n[ns + offset])
-    return aligned_m, aligned_n
+    numbers_m, numbers_n = ([residue_number(a.get_parent()) for a in cas] for cas in (cas_m, cas_n))
+    pairs, _ = match_residues(seq_m, numbers_m, seq_n, numbers_n)
+    return [cas_m[i] for i, _ in pairs], [cas_n[j] for _, j in pairs]
 
 
 def compute_rmsd(

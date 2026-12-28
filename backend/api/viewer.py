@@ -338,6 +338,7 @@ def superpose_pair(req: SuperposeRequest):
                 "tm_chain_mapping": (pair_res.tm_chain_mapping or pair_res.chain_mapping) if pair_res.complex_tm is not None else "",
                 "rmsd_chain_mapping": pair_res.rmsd_chain_mapping or pair_res.chain_mapping,
                 "mappings_diverge": pair_res.mappings_diverge,
+                "mapping_detail": pair_res.mapping_detail,
                 "topology_status": (pair_res.topology or {}).get("status"),
                 "chains": [
                     {

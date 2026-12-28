@@ -27,7 +27,9 @@ export interface ChainResult {
   aligned_ca: number;
   native_sasa: number | null;
   model_sasa: number | null;
+  /** Added by Eumbra: USalign left this pair out of the complex alignment. */
   auto_paired: boolean;
+  completed_by?: "" | "position" | "monomer_tm";
   /** Residues USalign aligned structurally for this chain pair, and their RMSD (Å). */
   tm_aligned_len?: number;
   tm_core_rmsd?: number | null;
@@ -69,6 +71,44 @@ export interface LddtDetail {
   missing?: Array<{ chain: string; seq: number; icode: string; resn: string; status: "missing" | "no_model_ca" }>;
 }
 
+/** Where a chain map comes from. */
+export interface ChainMapDetail {
+  /** What the map optimises. The scores are not interchangeable. */
+  objective: "rmsd" | "tm" | "tm_like";
+  method: "only_assignment" | "branch_and_bound" | "heuristic" | "usalign";
+  /** Proven global optimum of the objective. */
+  optimal: boolean;
+  engine?: string;
+  residue_correspondence: string;
+  chain_groups?: Array<{ native: string[]; model: string[] }>;
+  unmapped_model_chains: string[];
+  unmapped_native_chains: string[];
+  substituted_pairs?: string;
+  /** Pairs in which the residue numbers corrected the sequence alignment. */
+  renumbered_pairs?: string;
+  equivalent_count?: number;
+  equivalent_rmsd_limit?: number;
+  equivalent?: Array<{ mapping: string; rmsd: number }>;
+}
+
+export interface TmMapDetail {
+  objective: "tm";
+  method: "usalign";
+  optimal: false;
+  engine: string;
+  residue_correspondence: string;
+  completed_pairs: string;
+  completed_by: string[];
+  sequence_mismatch: string;
+  rmsd_with_this_map: number | null;
+  equivalent_to_rmsd_map: boolean | null;
+}
+
+export interface PairMapDetail {
+  rmsd: ChainMapDetail;
+  tm: TmMapDetail | null;
+}
+
 export interface PairResult {
   pair_id: string;
   category: string;
@@ -105,6 +145,7 @@ export interface PairResult {
   tm_chain_mapping?: string;
   rmsd_chain_mapping?: string;
   mappings_diverge?: boolean;
+  mapping_detail?: PairMapDetail | null;
   chains: ChainResult[];
   rmsd_chains?: ChainRMSDResult[];
   elapsed_sec: number;
@@ -116,6 +157,8 @@ export interface SubunitTopology {
   status: "topology_match" | "chain_ids_swapped" | "quaternary_mismatch";
   label: string;
   swaps: string;
+  /** The model's own chain IDs fit as well as the map (symmetric complex). */
+  symmetry_equivalent?: boolean;
   threshold: number;
   max_offset: number | null;
   complex_rmsd?: number;
@@ -218,6 +261,7 @@ export interface SuperposeResponse {
   tm_chain_mapping?: string;
   rmsd_chain_mapping?: string;
   mappings_diverge?: boolean;
+  mapping_detail?: PairMapDetail | null;
   topology_status?: SubunitTopology["status"] | null;
   chains: Array<{
     model_chain: string;

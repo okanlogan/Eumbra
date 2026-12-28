@@ -3,7 +3,7 @@
  * TM-score (USalign) and RMSD (float64 Kabsch, full-length) are always reported together.
  */
 
-import type { SubunitTopology } from "../types/api";
+import type { PairMapDetail, SubunitTopology } from "../types/api";
 
 export interface PairChainMetric {
   model_chain: string;
@@ -36,6 +36,7 @@ export interface SuperposeViewState {
   frame: "tm" | "rmsd";
   tmFrameAvailable?: boolean;
   mappingsDiverge: boolean;
+  mapDetail?: PairMapDetail | null;
   topologyStatus?: SubunitTopology["status"] | null;
   tmMapping: string;
   rmsdMapping: string;
@@ -95,7 +96,7 @@ export const fmtTm = (v: number | null | undefined) => (finite(v) ? v.toFixed(3)
 export const fmtRmsd = (v: number | null | undefined) => (finite(v) ? `${v.toFixed(2)} Å` : "—");
 
 /** One console line: never TM without RMSD. */
-export function formatPairLoadLog(m: PairMetrics, frame: "tm" | "rmsd", mode: "complex" | "chain", diverge: boolean): string {
+export function formatPairLoadLog(m: PairMetrics, frame: "tm" | "rmsd", mode: "complex" | "chain", diverge: boolean, equivalent: boolean | null = null): string {
   const parts = [
     `Superposed ${m.pdbId || "pair"}`,
     `TM ${fmtTm(m.complexTm)}`,
@@ -103,6 +104,6 @@ export function formatPairLoadLog(m: PairMetrics, frame: "tm" | "rmsd", mode: "c
     `per-chain RMSD ${fmtRmsd(m.perChainRmsdMean)}`,
     mode === "chain" ? "frame: single chain" : `frame: ${frame === "rmsd" ? "RMSD (Kabsch)" : "TM (USalign)"}`,
   ];
-  if (diverge) parts.push("TM/RMSD chain maps differ");
+  if (diverge) parts.push(equivalent ? "TM/RMSD chain maps are symmetry-equivalent" : "TM/RMSD chain maps differ");
   return parts.join(" • ");
 }

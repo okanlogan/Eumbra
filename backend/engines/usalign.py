@@ -46,7 +46,8 @@ class ChainTMInfo:
     model_chain: str
     native_chain: str
     tm_score: float
-    auto_paired: bool = False
+    auto_paired: bool = False  # not part of USalign's complex alignment, see completed_by
+    completed_by: str = ""  # "position" (after USalign's superposition) or "monomer_tm"
     aligned_len: int = 0  # residues USalign structurally aligned for this chain pair
     core_rmsd: float | None = None  # USalign RMSD over those aligned residues (not all residues)
 
@@ -171,6 +172,56 @@ def recentered_for_pdb(loaded: LoadedStructure) -> tuple[LoadedStructure, np.nda
 def correct_matrix_for_shifts(t: np.ndarray, U: np.ndarray, s_model: np.ndarray, s_native: np.ndarray) -> np.ndarray:
     """USalign fitted (x_m - s_m) -> (x_n - s_n) as U x + t; return t' so that x_n = U x_m + t'."""
     return t - U @ s_model + s_native
+
+
+def complete_chain_map(
+    model_st: gemmi.Structure,
+    native_st: gemmi.Structure,
+    left_model: list[str],
+    left_native: list[str],
+    transform: tuple[np.ndarray, np.ndarray] | None,
+    monomer_tm: Callable[[str, str], float],
+) -> list[tuple[str, str, str]]:
+    """Partners for the chains USalign did not align: [(model chain, native chain, how)].
+
+    Protein chains are paired by their distance after USalign's superposition of the complex, and only if the sequences
+    match. Without a superposition, and for other polymers, the single-chain TM-score decides.
+    """
+    from ..core.chain_mapping import chain_compatibility, trace
+    from ..core.structure_io import to_biopython
+
+    bio_m, bio_n = to_biopython(model_st, "m")[0], to_biopython(native_st, "n")[0]
+    traces_m = {c: trace(bio_m[c]) for c in left_model if c in bio_m}
+    traces_n = {c: trace(bio_n[c]) for c in left_native if c in bio_n}
+    prot_m = [c for c in left_model if c in traces_m and traces_m[c].letters]
+    prot_n = [c for c in left_native if c in traces_n and traces_n[c].letters]
+    out: list[tuple[str, str, str]] = []
+
+    def assign(rows: list[str], cols: list[str], cost: np.ndarray, how: str) -> None:
+        possible = np.isfinite(cost)
+        if not possible.any():
+            return
+        limit = (np.abs(cost[possible]).max() + 1.0) * (len(rows) + 1)
+        for i, j in zip(*linear_sum_assignment(np.where(possible, cost, limit))):
+            if possible[i, j]:
+                out.append((rows[i], cols[j], how))
+
+    if prot_m and prot_n:
+        compat = chain_compatibility([traces_m[c] for c in prot_m], [traces_n[c] for c in prot_n])
+        cost = np.full(compat.allowed.shape, np.inf)
+        for (i, j), match in compat.matches.items():
+            if transform is not None:
+                t, U = transform
+                moved = traces_m[prot_m[i]].xyz[match.model_index] @ U.T + t
+                cost[i, j] = np.mean(np.sum((moved - traces_n[prot_n[j]].xyz[match.native_index]) ** 2, axis=1))
+            else:
+                cost[i, j] = -monomer_tm(prot_m[i], prot_n[j])
+        assign(prot_m, prot_n, cost, "position" if transform is not None else "monomer_tm")
+    other_m = [c for c in left_model if c not in prot_m]
+    other_n = [c for c in left_native if c not in prot_n]
+    if other_m and other_n:
+        assign(other_m, other_n, np.array([[-monomer_tm(m, n) for n in other_n] for m in other_m]), "monomer_tm")
+    return out
 
 
 class USalignEngine(Engine):
@@ -336,7 +387,7 @@ class USalignEngine(Engine):
         work_dir: Path,
         cfg: AppConfig | None = None,
     ) -> USalignResult:
-        """Compute Complex TM (-mm 1 -ter 1), chain mapping, Hungarian fallback, and Per-Chain TMs."""
+        """Compute Complex TM (-mm 1 -ter 1), its chain map (completed if partial), and Per-Chain TMs."""
         cfg = cfg or load_config()
         exe, _ = self.find_executable(cfg)
         if exe is None:
@@ -455,7 +506,7 @@ class USalignEngine(Engine):
                 )
             )
 
-        # Automatically pair any unmapped chains via Hungarian assignment on monomer TM matrix
+        # Chains that USalign left out of the complex alignment
         unmapped_m = [
             m_bridge.chain_map_to_orig[c]
             for c in m_bridge.chain_map_to_orig
@@ -466,45 +517,49 @@ class USalignEngine(Engine):
             for c in n_bridge.chain_map_to_orig
             if c not in used_n_pdb
         ]
+        paired: list[tuple[str, str, str]] = []
         if unmapped_m and unmapped_n:
-            tm_matrix = np.zeros((len(unmapped_m), len(unmapped_n)), dtype=float)
-            details: dict[tuple[int, int], tuple[int, float | None]] = {}
-            unmapped_mats: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
-            for i, m_orig in enumerate(unmapped_m):
-                for j, n_orig in enumerate(unmapped_n):
-                    mat_path = chains_dir / f"umat_{i}_{j}.txt"
-                    tm_v, aln_len, core = self.run_monomer_detail(
-                        exe, get_m_chain_file(m_orig), get_n_chain_file(n_orig), matrix_path=mat_path
-                    )
-                    tm_matrix[i, j] = tm_v
-                    details[(i, j)] = (aln_len, core)
-                    if mat_path.is_file():
-                        try:
-                            t_u, U_u = parse_rotation_matrix(mat_path)
-                            unmapped_mats[(i, j)] = (
-                                correct_matrix_for_shifts(t_u, U_u, s_model, s_native),
-                                U_u,
-                            )
-                        except Exception:
-                            pass
-            row_ind, col_ind = linear_sum_assignment(-tm_matrix)
-            for r, c in zip(row_ind, col_ind):
-                pair_key = (unmapped_m[r], unmapped_n[c])
-                if (r, c) in unmapped_mats:
-                    chain_transforms[pair_key] = unmapped_mats[(r, c)]
-                chain_infos.append(
-                    ChainTMInfo(
-                        model_chain=unmapped_m[r],
-                        native_chain=unmapped_n[c],
-                        tm_score=float(tm_matrix[r, c]),
-                        auto_paired=True,
-                        aligned_len=details[(r, c)][0],
-                        core_rmsd=details[(r, c)][1],
-                    )
-                )
-            warnings.append(
-                f"Auto-paired {len(row_ind)} unmapped chain(s) via monomer TM Hungarian assignment."
+            paired = complete_chain_map(
+                model_loaded.analysis_structure,
+                native_loaded.analysis_structure,
+                unmapped_m,
+                unmapped_n,
+                (t_c, U_c) if complex_transform is not None else None,
+                lambda m, n: self.run_monomer_tm(exe, get_m_chain_file(m), get_n_chain_file(n)),
             )
+        for idx, (m_orig, n_orig, how) in enumerate(paired):
+            mat_path = chains_dir / f"umat_{idx}.txt"
+            tm_v, aln_len, core = self.run_monomer_detail(
+                exe, get_m_chain_file(m_orig), get_n_chain_file(n_orig), matrix_path=mat_path
+            )
+            if mat_path.is_file():
+                try:
+                    t_u, U_u = parse_rotation_matrix(mat_path)
+                    chain_transforms[(m_orig, n_orig)] = (correct_matrix_for_shifts(t_u, U_u, s_model, s_native), U_u)
+                except Exception:
+                    pass
+            chain_infos.append(
+                ChainTMInfo(
+                    model_chain=m_orig,
+                    native_chain=n_orig,
+                    tm_score=tm_v,
+                    auto_paired=True,
+                    completed_by=how,
+                    aligned_len=aln_len,
+                    core_rmsd=core,
+                )
+            )
+        for how, text in (
+            ("position", "by position after its superposition, among chains of matching sequence"),
+            ("monomer_tm", "by single-chain TM-score"),
+        ):
+            names = ", ".join(f"{m}->{n}" for m, n, h in paired if h == how)
+            if names:
+                warnings.append(f"USalign left chains out of the complex alignment. Eumbra paired {names} {text}. Complex TM is unchanged.")
+        left_m = [m for m in unmapped_m if m not in {p[0] for p in paired}]
+        left_n = [n for n in unmapped_n if n not in {p[1] for p in paired}]
+        if left_m and left_n:
+            warnings.append(f"No partner of matching sequence in the TM map: model {', '.join(left_m)}; native {', '.join(left_n)}.")
 
         if len(unmapped_m) != len(unmapped_n):
             warnings.append(

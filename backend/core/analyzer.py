@@ -5,16 +5,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import mean
+from typing import Any
 
 from ..config import AppConfig
 from ..engines.lddt import compute_ca_lddt
 from ..engines.rmsd import _aligned_ca_pairs
 from ..engines.sasa import compute_sasa
-from ..engines.usalign import USALIGN_ENGINE
+from ..engines.usalign import COMPLEX_ARGS, USALIGN_ENGINE
+from .chain_mapping import EQUIVALENT_RMSD
 from .jobs import ChainRMSDResult, ChainResult, PairResult, ViewerPairCache
 from .matcher import StructurePair
 from .structure_io import load_structure, to_biopython
-from .superpose import apply_transform, compute_optimal_rmsd, iterative_pruned_fit, kabsch, rmsd
+from .superpose import apply_transform, compute_optimal_rmsd, iterative_pruned_fit, kabsch, rmsd, rmsd_of_map
 from .topology import compute_subunit_topology
 
 
@@ -26,6 +28,7 @@ class _NoTMChain:
     native_chain: str
     tm_score: float | None = None
     auto_paired: bool = False
+    completed_by: str = ""
     aligned_len: int = 0
     core_rmsd: float | None = None
 
@@ -45,6 +48,34 @@ class AnalysisOptions:
             return cls()
         m = {x.strip().lower() for x in metrics}
         return cls(tm="tm" in m, lddt="lddt" in m, sasa="sasa" in m)
+
+
+def _tm_map_detail(tm_res: Any, rmsd_rep: Any) -> dict[str, Any]:
+    """Provenance of USalign's chain map, and how it compares with the RMSD map."""
+    pairs = [(c.model_chain, c.native_chain) for c in tm_res.chain_pairs]
+    proteins = {
+        side: {c for g in rmsd_rep.mapping["chain_groups"] for c in g[side]} | set(rmsd_rep.mapping[f"unmapped_{side}_chains"])
+        for side in ("model", "native")
+    }
+    value = rmsd_of_map(rmsd_rep.pair_data, pairs)
+    same_size = len(pairs) == len(rmsd_rep.pairs)
+    t_u = tm_res.complex_transform
+    return {
+        "objective": "tm",
+        "engine": "USalign " + " ".join(COMPLEX_ARGS),
+        "method": "usalign",
+        "optimal": False,
+        "completed_pairs": ";".join(f"{c.model_chain}->{c.native_chain}" for c in tm_res.chain_pairs if c.auto_paired),
+        "completed_by": sorted({c.completed_by for c in tm_res.chain_pairs if c.auto_paired}),
+        "sequence_mismatch": ";".join(
+            f"{m}->{n}" for m, n in pairs if (m, n) not in rmsd_rep.pair_data and m in proteins["model"] and n in proteins["native"]
+        ),
+        "residue_correspondence": "USalign structural alignment",
+        # Complex RMSD if the RMSD fit used this map. Close to the optimum: both maps describe the same arrangement.
+        "rmsd_with_this_map": None if value is None else round(value, 4),
+        "equivalent_to_rmsd_map": None if value is None else bool(same_size and value <= rmsd_rep.complex_rmsd + EQUIVALENT_RMSD),
+        "transform": None if t_u is None else {"rotation": t_u[1].tolist(), "translation": t_u[0].tolist()},
+    }
 
 
 def analyze_structure_pair(
@@ -95,11 +126,30 @@ def analyze_structure_pair(
     rmsd_by_pair = {(c.model_chain, c.native_chain): c for c in rmsd_per_chain}
     tm_pairs = [(c.model_chain, c.native_chain) for c in tm_res.chain_pairs] if tm_res else []
     mappings_diverge = tm_res is not None and set(tm_pairs) != set(rmsd_pairs)
+    mapping_detail = {
+        "rmsd": {
+            **rmsd_rep.mapping,
+            "engine": "Eumbra",
+            "transform": {"rotation": rmsd_rep.R.tolist(), "translation": rmsd_rep.t.tolist()},
+        },
+        "tm": _tm_map_detail(tm_res, rmsd_rep) if tm_res is not None else None,
+    }
+    tm_detail = mapping_detail["tm"]
+    if tm_detail and tm_detail["sequence_mismatch"]:
+        warnings.append(
+            f"USalign compares structure only and paired chains whose sequences do not match: {tm_detail['sequence_mismatch']}."
+        )
+    if not rmsd_rep.mapping["optimal"]:
+        warnings.append("The RMSD chain map is the best one found, but was not proven to be optimal (heuristic).")
 
     try:
         topology = compute_subunit_topology(
             model_loaded.analysis_structure, native_loaded.analysis_structure, rmsd_pairs
         )
+        same_ids = rmsd_of_map(rmsd_rep.pair_data, [(m, m) for m, _ in rmsd_pairs])
+        if topology["status"] == "chain_ids_swapped" and same_ids is not None and same_ids <= complex_rmsd_val + EQUIVALENT_RMSD:
+            # The IDs already describe the arrangement; the map is one of several equivalent ones.
+            topology.update(status="topology_match", label="Topology Match", symmetry_equivalent=True)
     except Exception as exc:  # never fail a pair because of the schematic
         topology = None
         warnings.append(f"Subunit topology unavailable: {exc}")
@@ -176,6 +226,7 @@ def analyze_structure_pair(
                 native_sasa=round(nat_sasa, 2) if nat_sasa is not None else None,
                 model_sasa=round(mod_sasa, 2) if mod_sasa is not None else None,
                 auto_paired=tm_ch.auto_paired,
+                completed_by=tm_ch.completed_by,
                 tm_aligned_len=tm_ch.aligned_len,
                 tm_core_rmsd=round(tm_ch.core_rmsd, 3) if tm_ch.core_rmsd is not None else None,
                 pruned_rmsd=round(ch_pruned, 4) if ch_pruned is not None else None,
@@ -241,6 +292,7 @@ def analyze_structure_pair(
         tm_chain_mapping=tm_chain_mapping,
         rmsd_chain_mapping=rmsd_chain_mapping,
         mappings_diverge=mappings_diverge,
+        mapping_detail=mapping_detail,
         chains=chain_results,
         rmsd_chains=rmsd_chain_results,
         topology=topology,

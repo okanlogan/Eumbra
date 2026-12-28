@@ -144,6 +144,7 @@ import {
 } from "../lib/chainSelection";
 import { CORRECTION_SCOPE, correctionNotice } from "../lib/correctionNotice";
 import { formatLddtLog } from "../lib/lddt";
+import { mapCertainty, mapsEquivalent, pairMap } from "../lib/chainMap";
 import {
   EMPTY_SUPERPOSE_STATE,
   formatPairLoadLog,
@@ -485,7 +486,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
   // ?corrected=1 (from Batch Analysis): relabel the model's chain IDs to the optimal native mapping
   const correctedParam = searchParams.get("corrected") === "1";
   const applyChainMappingRef = useRef<
-    (mobileSid: string, targetSid: string, objective?: "rmsd" | "tm") => Promise<unknown>
+    (mobileSid: string, targetSid: string, objective?: "rmsd" | "tm", known?: Record<string, string>) => Promise<unknown>
   >(async () => undefined);
   const lastLoadedPairKeyRef = useRef<string>("");
   const appliedFallbackRef = useRef<string | null>(null);
@@ -1107,7 +1108,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
   useEffect(() => {
     if (!jobId || !pairId) return;
     let cancelled = false;
-    const pairKey = `${jobId}:${pairId}`;
+    const pairKey = `${jobId}:${pairId}${correctedParam ? ":corrected" : ""}`;
     // Reflecting a server-side fallback in state must not reopen the same pair.
     const appliedFallback = appliedFallbackRef.current;
     appliedFallbackRef.current = null;
@@ -1115,7 +1116,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
     const isNewPair = lastLoadedPairKeyRef.current !== pairKey;
     lastLoadedPairKeyRef.current = pairKey;
     const effMode: "complex" | "chain" = isNewPair ? "complex" : superposeState.mode;
-    const effFrame: "tm" | "rmsd" = isNewPair ? "tm" : superposeState.frame;
+    const effFrame: "tm" | "rmsd" = isNewPair ? (correctedParam ? "rmsd" : "tm") : superposeState.frame;
     const effIdx = isNewPair ? 0 : superposeState.chainIdx;
 
     const loadPair = async () => {
@@ -1216,6 +1217,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           frame: actualFrame,
           tmFrameAvailable: sup.tm_frame_available ?? (sup.complex_tm != null),
           mappingsDiverge: Boolean(sup.mappings_diverge),
+          mapDetail: sup.mapping_detail,
           topologyStatus: sup.topology_status,
           tmMapping: sup.complex_tm == null ? "" : sup.tm_chain_mapping || sup.chain_mapping || "",
           rmsdMapping: sup.rmsd_chain_mapping || sup.chain_mapping || "",
@@ -1225,11 +1227,23 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           pairSids: [natSess.session_id, modSess.session_id],
           metrics,
         });
-        appendLog("ok", formatPairLoadLog(metrics, actualFrame, effMode, Boolean(sup.mappings_diverge)));
+        // Here and not only in `finally`: a frame change in the state above cancels this effect run.
+        setLoadingPairLabel(null);
+        appendLog("ok", formatPairLoadLog(metrics, actualFrame, effMode, Boolean(sup.mappings_diverge), mapsEquivalent(sup.mapping_detail)));
         if (correctedParam) {
-          await applyChainMappingRef.current(modSess.session_id, natSess.session_id, "rmsd");
-          const notice = correctionNotice(sup.topology_status, Boolean(sup.mappings_diverge));
-          appendLog("info", `The whole model was superposed as one rigid body. ${CORRECTION_SCOPE}`);
+          // Coordinates and chain IDs come from the same method: the map of the frame that is shown.
+          const source = effMode === "complex" && actualFrame === "tm" ? "tm" : "rmsd";
+          await applyChainMappingRef.current(modSess.session_id, natSess.session_id, source, pairMap(sup, source));
+          const notice = correctionNotice(
+            sup.topology_status,
+            Boolean(sup.mappings_diverge),
+            mapsEquivalent(sup.mapping_detail),
+            source === "tm" ? "TM" : "RMSD"
+          );
+          appendLog(
+            "info",
+            `The whole model was superposed as one rigid body (${source === "tm" ? "TM frame, USalign" : "RMSD frame, Kabsch"}); chain IDs follow the ${source.toUpperCase()} map. ${CORRECTION_SCOPE}`
+          );
           if (notice) appendLog("warn", `${notice.title}. ${notice.text}`);
         }
       } catch (err) {
@@ -1244,7 +1258,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [jobId, pairId, superposeState.mode, superposeState.frame, superposeState.chainIdx]);
+  }, [jobId, pairId, correctedParam, superposeState.mode, superposeState.frame, superposeState.chainIdx]);
 
   const buildSessionPayload = useCallback((): EumbraSessionPayload => {
     return {
@@ -1685,17 +1699,19 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
 
   /** Relabel `mobileSid`'s chain IDs to its optimal partners in `targetSid` (one atomic, undoable step). */
   const handleApplyChainMapping = useCallback(
-    async (mobileSid: string, targetSid: string, objective: "rmsd" | "tm" = "rmsd") => {
+    async (mobileSid: string, targetSid: string, objective: "rmsd" | "tm" = "rmsd", known?: Record<string, string>) => {
       const mob = objectsRef.current.find((o) => o.session.session_id === mobileSid);
       const tgt = objectsRef.current.find((o) => o.session.session_id === targetSid);
       if (!mob || !tgt) {
         appendLog("err", "match_chains: both objects must be loaded");
         return null;
       }
-      const objLabel = objective === "tm" ? "TM-optimal" : "RMSD-optimal";
       try {
         const beforeSnap = captureCurrentSnapshot();
-        const res = await editorApplyChainMapping(mobileSid, targetSid, objective);
+        const res = await editorApplyChainMapping(mobileSid, targetSid, objective, known);
+        const objLabel = known
+          ? `${objective.toUpperCase()} map of the batch result`
+          : `${objective === "tm" ? "TM-like" : "RMSD"} map: ${mapCertainty(res.mapping_detail)}`;
         if (!res.changed) {
           appendLog(
             "info",
@@ -1742,7 +1758,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
           const blob = await editorExportSelectionBlob(sid, { filename: defaultName, format: "pdb", corrected_pair: pairRef });
           triggerBlobDownload(blob, defaultName);
           appendLog("ok", `Downloaded ${defaultName}. ${scope}`);
-          const notice = correctionNotice(superposeState.topologyStatus, superposeState.mappingsDiverge);
+          const notice = correctionNotice(superposeState.topologyStatus, superposeState.mappingsDiverge, mapsEquivalent(superposeState.mapDetail));
           if (notice) appendLog("warn", `${notice.title}. ${notice.text}`);
         } else if (chosen) {
           const fmt = /\.(cif|mmcif)$/i.test(chosen) ? "cif" : "pdb";
@@ -1754,7 +1770,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
         appendLog("err", err instanceof Error ? err.message : "Save failed");
       }
     },
-    [appendLog, jobId, pairId, superposeState.topologyStatus, superposeState.mappingsDiverge]
+    [appendLog, jobId, pairId, superposeState.topologyStatus, superposeState.mappingsDiverge, superposeState.mapDetail]
   );
 
   const handleUndo = useCallback(async () => {
@@ -2934,7 +2950,7 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
             const objMode = parsed.objective || "rmsd";
             const res = await editorRmsdChains(mob.session.session_id, tgt.session.session_id, objMode);
             const lines = [
-              `Per-chain Cα RMSD (${mob.session.name} -> ${tgt.session.name}, ${objMode.toUpperCase()}-optimal map: ${res.chain_pairs.join("; ")}):`,
+              `Per-chain Cα RMSD (${mob.session.name} -> ${tgt.session.name}, ${objMode === "tm" ? "TM-like" : "RMSD"} map: ${res.chain_pairs.join("; ")}; ${mapCertainty(res.mapping_detail)}):`,
               ...res.chains.map((c) => {
                 const pct = c.aligned_ca > 0 ? Math.round((100 * c.pruned_ca) / c.aligned_ca) : 0;
                 return `  ${c.model_chain} -> ${c.native_chain}: Full = ${c.rmsd.toFixed(3)} Å (${c.aligned_ca} Cα) | Pruned = ${c.pruned_rmsd.toFixed(3)} Å (${c.pruned_ca}/${c.aligned_ca}, ${pct}%)`;
@@ -5339,7 +5355,11 @@ export default function WorkbenchPage({ isActive = true }: WorkbenchPageProps) {
             superposeState={superposeState}
             onMatchChains={stable("objects.matchChains", () => {
               const [natSid, modSid] = superposeState.pairSids;
-              if (natSid && modSid) void handleApplyChainMapping(modSid, natSid, "rmsd");
+              if (!natSid || !modSid) return;
+              void handleApplyChainMapping(modSid, natSid, "rmsd");
+              if (superposeState.mode === "complex" && superposeState.frame === "tm" && superposeState.mappingsDiverge && !mapsEquivalent(superposeState.mapDetail)) {
+                appendLog("warn", "Shown in the TM frame, but the chain IDs follow the RMSD map. Switch to the RMSD frame to see both from one method.");
+              }
             })}
             onSaveCorrected={stable("objects.saveCorrected", () => {
               const modSid = superposeState.pairSids[1];

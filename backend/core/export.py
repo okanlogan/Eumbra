@@ -28,6 +28,20 @@ LDDT_COLUMNS = {
     "lDDT_Status": "status",
 }
 
+# Provenance of the chain maps (PairResult.mapping_detail): column -> (map, key)
+MAP_COLUMNS = {
+    "RMSD_Map_Method": ("rmsd", "method"),
+    "RMSD_Map_Proven_Optimal": ("rmsd", "optimal"),
+    "RMSD_Map_Equivalents": ("rmsd", "equivalent_count"),
+    "Unmapped_Model_Chains": ("rmsd", "unmapped_model_chains"),
+    "Unmapped_Native_Chains": ("rmsd", "unmapped_native_chains"),
+    "TM_Map_Completed_Pairs": ("tm", "completed_pairs"),
+    "TM_Map_Completed_By": ("tm", "completed_by"),
+    "TM_Map_Sequence_Mismatch": ("tm", "sequence_mismatch"),
+    "RMSD_With_TM_Map": ("tm", "rmsd_with_this_map"),
+    "Maps_Equivalent": ("tm", "equivalent_to_rmsd_map"),
+}
+
 ALL_DATA_COLUMNS = [
     "Category",
     "PDB_ID",
@@ -51,6 +65,7 @@ ALL_DATA_COLUMNS = [
     "Complex_lDDT",
     "Per_Chain_lDDT",
     *LDDT_COLUMNS,
+    *MAP_COLUMNS,
 ]
 
 NUMERIC_METRIC_COLUMNS = [
@@ -109,6 +124,11 @@ def _lddt_cells(detail: dict[str, Any] | None) -> dict[str, Any]:
     return cells
 
 
+def _map_cells(detail: dict[str, Any] | None) -> dict[str, Any]:
+    cells = {col: ((detail or {}).get(kind) or {}).get(key) for col, (kind, key) in MAP_COLUMNS.items()}
+    return {k: ";".join(v) if isinstance(v, list) else v for k, v in cells.items()}
+
+
 def build_export_dataframes(job: BatchJob) -> dict[str, pd.DataFrame]:
     """Build strictly machine-readable DataFrames for All_Data, Per_Chain, Category_Summary, and categories."""
     all_rows: list[dict[str, Any]] = []
@@ -141,6 +161,7 @@ def build_export_dataframes(job: BatchJob) -> dict[str, pd.DataFrame]:
                 "Complex_lDDT": r.complex_lddt,
                 "Per_Chain_lDDT": r.per_chain_lddt_mean,
                 **_lddt_cells(r.lddt_detail),
+                **_map_cells(r.mapping_detail),
             }
         )
         for ch in r.chains:

@@ -5,15 +5,13 @@ Conventions used everywhere in Eumbra:
 * ``kabsch(mobile, target)`` returns ``(R, t)`` such that ``mobile @ R.T + t`` is the least-squares
   superposition of ``mobile`` onto ``target`` (``x' = R x + t`` for a column vector). ``R`` is always a
   proper rotation (``det(R) == +1``); a reflection is never returned.
-* Residue correspondence inside a chain pair comes from a BLOSUM62 global alignment with exact 1:1
-  C-alpha pairing (``backend.engines.rmsd._aligned_ca_pairs``), so terminal tails present in only one
+* Residue correspondence inside a chain pair comes from a BLOSUM62 global alignment, corrected by the residue
+  numbers where they fit at least as well (``backend.engines.rmsd.match_residues``, also used for lDDT), so terminal tails present in only one
   structure (typical for AlphaFold models) are left unpaired instead of shifting the register.
-* Chain mapping for oligomers supports both direct Complex C-alpha RMSD minimization
-  (``objective="rmsd"``, default) and TM-like similarity maximization (``objective="tm"``). Small
-  assemblies (<= 720 possible assignments, i.e. up to 6 chains) are solved exactly by scoring every
-  max-cardinality compatible assignment; larger ones anchor on each compatible chain pair,
-  transform the whole mobile complex, Hungarian-assign all chains and refit. This recovers
-  permuted / relabelled subunits of homomers and heteromers.
+* Chain mapping: ``backend.core.chain_mapping`` finds the assignment with the lowest complex C-alpha RMSD
+  (``objective="rmsd"``, default) among chains of matching sequence and proves it optimal where it can.
+  ``objective="tm"`` maximises a TM-like sum at the least-squares fit. That is not USalign's TM-score and not
+  a proven optimum.
 """
 
 from __future__ import annotations
@@ -27,14 +25,21 @@ import gemmi
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
-from ..engines.rmsd import _aligned_ca_pairs
+from .chain_mapping import (
+    MIN_PAIR_ATOMS,
+    MIN_PAIR_IDENTITY,
+    EQUIVALENT_RMSD,
+    ChainTrace,
+    Compatibility,
+    PairSums,
+    chain_compatibility,
+    chain_groups,
+    search,
+    trace,
+)
 from .structure_io import to_biopython
 
-# Pairs whose sequence identity over the aligned C-alpha pairs is below this are never mapped
-# (stops unrelated heteromer chains being paired).
-MIN_PAIR_IDENTITY = 0.3
-MIN_PAIR_ATOMS = 3
-# Score every chain assignment exactly when there are at most this many (e.g. 6 chains -> 720).
+# TM-like objective: score every chain assignment when there are at most this many (e.g. 6 chains -> 720).
 EXHAUSTIVE_LIMIT = 720
 # Cap on anchor pairs for very large assemblies (anchors are tried largest-first).
 MAX_ANCHORS = 400
@@ -110,7 +115,10 @@ class ChainMapping:
     rmsd: float
     aligned_ca: int
     score: float
+    # Only pairs of chains that may correspond by sequence.
     pair_data: dict[tuple[str, str], ChainPairData] = field(default_factory=dict)
+    # How the map was found: see _mapping_detail().
+    detail: dict[str, Any] = field(default_factory=dict)
 
     def mobile_atoms(self) -> list[Any]:
         return [a for p in self.pairs for a in self.pair_data[p].mobile_atoms]
@@ -119,26 +127,26 @@ class ChainMapping:
         return [a for p in self.pairs for a in self.pair_data[p].target_atoms]
 
 
-def _pair_data(mobile_chain: Any, target_chain: Any, m_id: str, t_id: str) -> ChainPairData:
-    cas_m, cas_t = _aligned_ca_pairs(mobile_chain, target_chain)
-    if cas_m:
-        same = sum(
-            1 for a, b in zip(cas_m, cas_t) if a.get_parent().get_resname() == b.get_parent().get_resname()
+def _chain_pairs(
+    mobile: Mapping[str, ChainTrace], target: Mapping[str, ChainTrace]
+) -> tuple[dict[tuple[str, str], ChainPairData], Compatibility]:
+    """Matched C-alpha atoms of every pair of chains that may correspond by sequence."""
+    m_ids, t_ids = list(mobile), list(target)
+    compat = chain_compatibility([mobile[m] for m in m_ids], [target[t] for t in t_ids])
+    data: dict[tuple[str, str], ChainPairData] = {}
+    for (i, j), match in compat.matches.items():
+        a, b = mobile[m_ids[i]], target[t_ids[j]]
+        data[(m_ids[i], t_ids[j])] = ChainPairData(
+            mobile_chain=m_ids[i],
+            target_chain=t_ids[j],
+            mobile_xyz=a.xyz[match.model_index],
+            target_xyz=b.xyz[match.native_index],
+            mobile_atoms=[a.atoms[k] for k in match.model_index],
+            target_atoms=[b.atoms[k] for k in match.native_index],
+            identity=match.identity,
+            target_length=len(b.letters),
         )
-        identity = same / len(cas_m)
-    else:
-        identity = 0.0
-    target_len = sum(1 for r in target_chain if "CA" in r)
-    return ChainPairData(
-        mobile_chain=m_id,
-        target_chain=t_id,
-        mobile_xyz=np.array([a.get_coord() for a in cas_m], dtype=np.float64).reshape(-1, 3),
-        target_xyz=np.array([a.get_coord() for a in cas_t], dtype=np.float64).reshape(-1, 3),
-        mobile_atoms=list(cas_m),
-        target_atoms=list(cas_t),
-        identity=identity,
-        target_length=max(target_len, len(cas_t)),
-    )
+    return data, compat
 
 
 def _assign(
@@ -163,52 +171,30 @@ def optimal_chain_mapping(
 
     ``objective="rmsd"`` (default) minimizes Complex C-alpha RMSD directly in float64 while
     preserving maximum compatible chain cardinality; ``objective="tm"`` maximizes ``tm_like_sum``.
+    ``ChainMapping.detail`` says how the map was found and whether it is a proven optimum.
     """
-    m_ids = list(mobile_chains)
-    t_ids = list(target_chains)
+    m_ids = [c for c, chain in mobile_chains.items() if any("CA" in r for r in chain)]
+    t_ids = [c for c, chain in target_chains.items() if any("CA" in r for r in chain)]
     if not m_ids or not t_ids:
-        raise ValueError("Both structures need at least one polymer chain")
+        raise ValueError("Both structures need at least one protein chain with C-alpha atoms")
 
-    data: dict[tuple[str, str], ChainPairData] = {}
-    for m in m_ids:
-        for t in t_ids:
-            data[(m, t)] = _pair_data(mobile_chains[m], target_chains[t], m, t)
-    compatible = [k for k, v in data.items() if v.compatible]
-    if not compatible:
+    data, compat = _chain_pairs({m: trace(mobile_chains[m]) for m in m_ids}, {t: trace(target_chains[t]) for t in t_ids})
+    if not data:
         raise ValueError("No sequence-compatible chain pairs (identity >= 30%) between the structures")
-
-    compat_mat = np.array(
-        [[1.0 if data[(m, tc)].compatible else 0.0 for tc in t_ids] for m in m_ids],
-        dtype=np.float64,
-    )
-    cr, cc = linear_sum_assignment(-compat_mat)
-    max_card = max(1, int(sum(1 for r, c in zip(cr, cc) if compat_mat[r, c] > 0.0)))
+    if objective == "rmsd":
+        return _rmsd_mapping(data, compat, m_ids, t_ids, fit)
+    compatible = list(data)
 
     def score_matrix(R: np.ndarray, t: np.ndarray) -> np.ndarray:
         S = np.zeros((len(m_ids), len(t_ids)), dtype=np.float64)
         for i, m in enumerate(m_ids):
             for j, tc in enumerate(t_ids):
-                pd = data[(m, tc)]
-                if not pd.compatible:
+                pd = data.get((m, tc))
+                if pd is None:
                     continue
                 d = np.linalg.norm(apply_transform(pd.mobile_xyz, R, t) - pd.target_xyz, axis=1)
                 S[i, j] = tm_like_sum(d, pd.target_length)
         return S
-
-    def mse_cost_matrix(R: np.ndarray, t: np.ndarray) -> np.ndarray:
-        C = np.full((len(m_ids), len(t_ids)), 1e12, dtype=np.float64)
-        for i, m in enumerate(m_ids):
-            for j, tc in enumerate(t_ids):
-                pd = data[(m, tc)]
-                if not pd.compatible:
-                    continue
-                diff = apply_transform(pd.mobile_xyz, R, t) - pd.target_xyz
-                C[i, j] = float(np.mean(np.sum(diff * diff, axis=1)))
-        return C
-
-    def assign_rmsd(R: np.ndarray, t: np.ndarray) -> list[tuple[str, str]]:
-        rows, cols = linear_sum_assignment(mse_cost_matrix(R, t))
-        return [(m_ids[r], t_ids[c]) for r, c in zip(rows, cols) if data[(m_ids[r], t_ids[c])].compatible]
 
     def fit_pairs(pairs: list[tuple[str, str]]) -> tuple[np.ndarray, np.ndarray]:
         P = np.vstack([data[p].mobile_xyz for p in pairs])
@@ -224,72 +210,19 @@ def optimal_chain_mapping(
             for p in pairs
         )
 
-    def rmsd_key(pairs: list[tuple[str, str]], R: np.ndarray, t: np.ndarray) -> tuple[int, float, int, int]:
-        P = np.vstack([apply_transform(data[p].mobile_xyz, R, t) for p in pairs])
-        Q = np.vstack([data[p].target_xyz for p in pairs])
-        val = rmsd(P, Q)
-        same_id = sum(1 for m, tc in pairs if m == tc)
-        return (-len(pairs), round(val, 7), -len(P), -same_id)
-
     identity_R = np.eye(3)
     zero_t = np.zeros(3)
     if not fit:
-        if objective == "rmsd":
-            pairs = assign_rmsd(identity_R, zero_t)
-        else:
-            pairs = _assign(score_matrix(identity_R, zero_t), m_ids, t_ids)
+        pairs = _assign(score_matrix(identity_R, zero_t), m_ids, t_ids)
         if not pairs:
             pairs = [max(compatible, key=lambda k: len(data[k].mobile_xyz))]
         best_R, best_t, best_pairs = identity_R, zero_t, pairs
-    elif objective == "rmsd":
-        best_key: tuple[int, float, int, int] | None = None
-        best_pairs: list[tuple[str, str]] = []
-        best_R, best_t = identity_R, zero_t
-
-        k = min(len(m_ids), len(t_ids))
-        n_assignments = math.perm(max(len(m_ids), len(t_ids)), k)
-        if n_assignments <= EXHAUSTIVE_LIMIT:
-            for perm in (
-                itertools.permutations(m_ids, k) if len(m_ids) >= len(t_ids) else [tuple(m_ids)]
-            ):
-                targets = (
-                    [tuple(t_ids)] if len(m_ids) >= len(t_ids) else itertools.permutations(t_ids, k)
-                )
-                for tperm in targets:
-                    pairs = [(m, tc) for m, tc in zip(perm, tperm) if data[(m, tc)].compatible]
-                    if len(pairs) < max_card or sum(len(data[p].mobile_xyz) for p in pairs) < MIN_PAIR_ATOMS:
-                        continue
-                    R, t = fit_pairs(pairs)
-                    cand_key = rmsd_key(pairs, R, t)
-                    if best_key is None or cand_key < best_key:
-                        best_key, best_pairs, best_R, best_t = cand_key, pairs, R, t
-
-        anchors = compatible if len(compatible) <= MAX_ANCHORS else sorted(
-            compatible, key=lambda kk: -len(data[kk].mobile_xyz)
-        )[:MAX_ANCHORS]
-        rounds = max(2, refine_rounds)
-        for anchor in anchors:
-            R, t = kabsch(data[anchor].mobile_xyz, data[anchor].target_xyz)
-            pairs = [anchor]
-            for _ in range(rounds):
-                new_pairs = assign_rmsd(R, t) or pairs
-                if sum(len(data[p].mobile_xyz) for p in new_pairs) < MIN_PAIR_ATOMS:
-                    break
-                R, t = fit_pairs(new_pairs)
-                if set(new_pairs) == set(pairs):
-                    pairs = new_pairs
-                    break
-                pairs = new_pairs
-            if sum(len(data[p].mobile_xyz) for p in pairs) >= MIN_PAIR_ATOMS:
-                cand_key = rmsd_key(pairs, R, t)
-                if best_key is None or cand_key < best_key:
-                    best_key, best_pairs, best_R, best_t = cand_key, pairs, R, t
     else:
         best_score = -1.0
         best_pairs = []
         best_R, best_t = identity_R, zero_t
 
-        # Small oligomers: score every injective chain assignment exactly (global optimum guaranteed).
+        # Small oligomers: score every injective chain assignment exactly (at its least-squares fit).
         k = min(len(m_ids), len(t_ids))
         n_assignments = math.perm(max(len(m_ids), len(t_ids)), k)
         if n_assignments <= EXHAUSTIVE_LIMIT:
@@ -300,7 +233,7 @@ def optimal_chain_mapping(
                     [tuple(t_ids)] if len(m_ids) >= len(t_ids) else itertools.permutations(t_ids, k)
                 )
                 for tperm in targets:
-                    pairs = [(m, tc) for m, tc in zip(perm, tperm) if data[(m, tc)].compatible]
+                    pairs = [(m, tc) for m, tc in zip(perm, tperm) if (m, tc) in data]
                     if not pairs or sum(len(data[p].mobile_xyz) for p in pairs) < MIN_PAIR_ATOMS:
                         continue
                     R, t = fit_pairs(pairs)
@@ -332,7 +265,7 @@ def optimal_chain_mapping(
     P = np.vstack([apply_transform(data[p].mobile_xyz, best_R, best_t) for p in best_pairs])
     Q = np.vstack([data[p].target_xyz for p in best_pairs])
     comp_rmsd = rmsd(P, Q)
-    score_val = -comp_rmsd if objective == "rmsd" else total(best_pairs, best_R, best_t)
+    score_val = total(best_pairs, best_R, best_t)
     return ChainMapping(
         pairs=best_pairs,
         R=best_R,
@@ -341,7 +274,67 @@ def optimal_chain_mapping(
         aligned_ca=len(P),
         score=score_val,
         pair_data=data,
+        detail=_mapping_detail("tm_like", "heuristic", False, best_pairs, compat, m_ids, t_ids),
     )
+
+
+def _mapping_detail(
+    objective: str,
+    method: str,
+    optimal: bool,
+    pairs: list[tuple[str, str]],
+    compat: Compatibility,
+    m_ids: list[str],
+    t_ids: list[str],
+) -> dict[str, Any]:
+    """Where a chain map comes from. JSON-ready."""
+    return {
+        "objective": objective,
+        "method": method,
+        "optimal": optimal,
+        "chain_groups": chain_groups(compat.allowed, m_ids, t_ids),
+        "unmapped_model_chains": [m for m in m_ids if m not in {p[0] for p in pairs}],
+        "unmapped_native_chains": [t for t in t_ids if t not in {p[1] for p in pairs}],
+        "substituted_pairs": format_map((m, t) for m, t in pairs if compat.matches[(m_ids.index(m), t_ids.index(t))].substitutions),
+        "residue_correspondence": "BLOSUM62 global alignment, residue numbers where they fit at least as well",
+        # Pairs in which the residue numbers changed what the alignment paired.
+        "renumbered_pairs": format_map((m, t) for m, t in pairs if compat.matches[(m_ids.index(m), t_ids.index(t))].renumbered),
+    }
+
+
+def format_map(pairs: Any) -> str:
+    return ";".join(f"{m}->{n}" for m, n in pairs)
+
+
+def _rmsd_mapping(
+    data: dict[tuple[str, str], ChainPairData], compat: Compatibility, m_ids: list[str], t_ids: list[str], fit: bool
+) -> ChainMapping:
+    sums = PairSums.build(
+        compat.allowed.shape, {(i, j): (data[(m_ids[i], t_ids[j])].mobile_xyz, data[(m_ids[i], t_ids[j])].target_xyz) for i, j in compat.matches}
+    )
+    found = search(sums, compat, fit=fit, model_ids=m_ids, native_ids=t_ids)
+    pairs = [(m_ids[i], t_ids[j]) for i, j in found.pairs]
+    P = np.vstack([data[p].mobile_xyz for p in pairs])
+    Q = np.vstack([data[p].target_xyz for p in pairs])
+    R, t = kabsch(P, Q) if fit else (np.eye(3), np.zeros(3))
+    value = rmsd(apply_transform(P, R, t), Q)
+    detail = _mapping_detail("rmsd", found.method, found.optimal, pairs, compat, m_ids, t_ids)
+    detail["evaluated"] = found.evaluated
+    detail["equivalent_rmsd_limit"] = EQUIVALENT_RMSD
+    detail["equivalent_count"] = found.equivalent_count
+    detail["equivalent"] = [
+        {"mapping": format_map((m_ids[i], t_ids[j]) for i, j in p), "rmsd": round(v, 4)} for v, p in found.equivalent
+    ]
+    return ChainMapping(pairs=pairs, R=R, t=t, rmsd=value, aligned_ca=len(P), score=-value, pair_data=data, detail=detail)
+
+
+def rmsd_of_map(data: Mapping[tuple[str, str], ChainPairData], pairs: list[tuple[str, str]]) -> float | None:
+    """Complex RMSD after the best rigid fit for a given chain map; None if a pair does not match by sequence."""
+    if not pairs or any(p not in data for p in pairs):
+        return None
+    P = np.vstack([data[p].mobile_xyz for p in pairs])
+    Q = np.vstack([data[p].target_xyz for p in pairs])
+    return rmsd(apply_transform(P, *kabsch(P, Q)), Q)
 
 
 def per_chain_independent_rmsd(mapping: ChainMapping) -> dict[tuple[str, str], float]:
@@ -423,6 +416,8 @@ class ComplexRMSDReport:
     R: np.ndarray
     t: np.ndarray
     objective: str = "rmsd"
+    mapping: dict[str, Any] = field(default_factory=dict)  # ChainMapping.detail
+    pair_data: dict[tuple[str, str], ChainPairData] = field(default_factory=dict, repr=False)
 
 
 def compute_optimal_rmsd(
@@ -538,4 +533,6 @@ def compute_optimal_rmsd(
         R=R_orig,
         t=t_orig,
         objective=objective,
+        mapping=mapping.detail,
+        pair_data=mapping.pair_data,
     )

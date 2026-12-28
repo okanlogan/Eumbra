@@ -252,13 +252,15 @@ class ApplyMappingRequest(BaseModel):
     mobile_sid: str
     target_sid: str
     objective: Literal["rmsd", "tm"] = "rmsd"
+    # Model chain -> native chain, e.g. the map of a batch result. Without it Eumbra computes one.
+    mapping: dict[str, str] | None = None
 
 
 @router.post("/apply-chain-mapping")
 def editor_apply_chain_mapping(req: ApplyMappingRequest):
     """Relabel the mobile's chain IDs to its optimal partners in the target (undoable)."""
     try:
-        return SESSIONS.apply_chain_mapping(req.mobile_sid, req.target_sid, objective=req.objective)
+        return SESSIONS.apply_chain_mapping(req.mobile_sid, req.target_sid, objective=req.objective, mapping=req.mapping)
     except Exception as exc:
         raise _handle_err(exc) from exc
 

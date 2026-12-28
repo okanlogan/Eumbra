@@ -29,6 +29,9 @@ _FILE_KEYS = (
     "tm_chain_mapping",
     "tm_map_auto_paired",
     "rmsd_chain_mapping",
+    "rmsd_map_method",
+    "rmsd_map_equivalents",
+    "maps_equivalent",
 )
 
 
@@ -45,6 +48,10 @@ def build_correction_report(
     diverge = pair.mappings_diverge if pair else None
     # Chain pairs that USalign left out of the complex alignment and Eumbra completed (engines/usalign.py).
     auto = ";".join(f"{c.model_chain}->{c.native_chain}" for c in pair.chains if c.auto_paired) if pair else None
+    detail = (pair.mapping_detail or {}) if pair else {}
+    rmsd_map, tm_map = detail.get("rmsd") or {}, detail.get("tm") or {}
+    equivalent = tm_map.get("equivalent_to_rmsd_map")
+    by_position = tm_map.get("completed_by") == ["position"]
     warnings = []
     if mismatch:
         warnings.append(
@@ -54,13 +61,23 @@ def build_correction_report(
         )
     if diverge:
         warnings.append(
-            "TM and RMSD chain maps differ, so the chain IDs depend on which map is used. Symmetric "
-            "assemblies can have several equivalent maps."
+            "TM and RMSD chain maps differ, so the chain IDs depend on which map is used. "
+            + (
+                "Both describe the same arrangement: the complex is symmetric and the RMSD is the same within 0.1 A."
+                if equivalent
+                else "Symmetric assemblies can have several equivalent maps."
+                if equivalent is None
+                else "They are not equivalent: USalign superposes a part of the complex, the RMSD fit all of it."
+            )
         )
     if auto:
         warnings.append(
-            f"USalign aligned only part of the complex. Pairs {auto} of the TM map come from single-chain "
-            "TM-scores, not from the complex alignment."
+            f"USalign aligned only part of the complex. Pairs {auto} of the TM map are not from its complex alignment: "
+            + (
+                "Eumbra added them by position after USalign's superposition, among chains of matching sequence."
+                if by_position
+                else "Eumbra added them from single-chain TM-scores."
+            )
         )
     return {
         "operation": "chain_id_relabel",
@@ -74,12 +91,15 @@ def build_correction_report(
         "tm_chain_mapping": (pair.tm_chain_mapping or None) if pair else None,
         "tm_map_auto_paired": None if auto is None else auto or "none",
         "rmsd_chain_mapping": (pair.rmsd_chain_mapping or None) if pair else None,
+        "rmsd_map_method": f"{rmsd_map['method']}, {'optimal' if rmsd_map['optimal'] else 'not proven optimal'}" if rmsd_map else None,
+        "rmsd_map_equivalents": rmsd_map.get("equivalent_count"),
+        "maps_equivalent": equivalent,
         "warnings": warnings,
     }
 
 
 def _text(value: Any) -> str:
-    return {None: "unknown", True: "yes", False: "no"}.get(value) or str(value)
+    return "unknown" if value is None else ("yes" if value else "no") if isinstance(value, bool) else str(value)
 
 
 def annotate_pdb(st: gemmi.Structure, report: dict[str, Any]) -> None:

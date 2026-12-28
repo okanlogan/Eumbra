@@ -246,7 +246,7 @@ export const COMMAND_TOPIC_HELP: Record<string, string[]> = {
   rms_chains: [
     "Usage: rms_chains [<mobile>, <target>[, rmsd|tm]]   (alias: per_chain_rms)",
     "  Prints every matched chain pair's independent Full-Length and PyMOL-style pruned CA RMSD plus the mean and complex summary",
-    "  in one block without needing split_chains. Uses RMSD-optimal chain mapping by default (pass 'tm' for TM-like mapping).",
+    "  in one block without needing split_chains. Uses the chain map with the lowest RMSD (pass 'tm' for Eumbra's TM-like map, which is not USalign's).",
   ],
   per_chain_rms: [
     "Usage: per_chain_rms [<mobile>, <target>[, rmsd|tm]]   (alias for 'rms_chains')",
@@ -260,7 +260,8 @@ export const COMMAND_TOPIC_HELP: Record<string, string[]> = {
   match_chains: [
     "Usage: match_chains [<mobile>, <target>[, rmsd|tm]]   (aliases: fix_chains, remap_chains)",
     "  Relabel the mobile's chain IDs to its optimal partners in the target in ONE atomic, undoable step:",
-    "  swaps (A<->B) and cycles need no temporary IDs. Defaults to RMSD-optimal mapping (consistent with Batch).",
+    "  swaps (A<->B) and cycles need no temporary IDs. Default: the map with the lowest complex RMSD, as in Batch.",
+    "  Only chains of matching sequence are paired. 'tm' uses Eumbra's TM-like score, not USalign. Coordinates stay unchanged.",
   ],
   rms_cur: ["Usage: rms_cur [<obj1>, <obj2>]", "  Computes current (in-place, unaligned) CA RMSD between two objects."],
   orient: [
