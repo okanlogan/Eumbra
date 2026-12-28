@@ -59,11 +59,14 @@ jobs:
       - name: Platform and architecture
         run: python scripts/native_validation/run.py platform
 
+      # PyInstaller copies the libraries that Qt's window plugin (libqxcb.so) needs from this machine into the package.
+      # Without icccm, keysyms and shape the packaged application cannot open a window. PyInstaller also warns about libva
+      # and libpulse: only QtMultimedia needs them, which Eumbra does not use.
       - name: Linux desktop libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++ xvfb libgl1 libegl1 libxkbcommon-x11-0 libxcb-cursor0 libgtk-3-0
+          sudo apt-get install -y g++ xvfb libgl1 libegl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libgtk-3-0
 
       - name: Python packages
         run: |

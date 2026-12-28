@@ -646,6 +646,8 @@ def step_package(args):
     result["libraries"] = dict(ok=not any(m for _, m in libraries.values()), engines={n: v[0] for n, v in libraries.items()}, missing={n: v[1] for n, v in libraries.items() if v[1]})
     if LINUX:
         result["libraries"]["needs_glibc"] = binaries.oldest_glibc([folder / n for n in native])
+        missing = binaries.missing_window_libraries(resources)
+        result["window_libraries"] = dict(ok=not missing, missing=missing, **({"error": "missing: " + ", ".join(sorted({n for v in missing.values() for n in v}))} if missing else {}))
     if not MAC:  # PyInstaller signs its Mach-O copies again, so their hashes change there
         molprobity.verify_distribution(resources / "bin")
     result["packaged_usalign"] = attempt(packaged_engine_run, folder, resources)
@@ -657,7 +659,10 @@ def step_package(args):
     result["gui_smoke"] = attempt(gui_smoke, args, program)
     bad = [k for k, v in result.items() if k != "gui_smoke" and isinstance(v, dict) and (v.get("ok") is False or v.get("status") == "failed" or (CI and v.get("status") == "not_run"))]
     if bad:
-        raise Failed("package: " + ", ".join(bad), result)
+        for name in bad:
+            print(f"--- {name}\n{json.dumps(result[name], indent=1, ensure_ascii=False, default=str)[-4000:]}", flush=True)
+        reasons = [name + (f" ({result[name]['error']})" if result[name].get("error") else "") for name in bad]
+        raise Failed("package: " + ", ".join(reasons), result)
     return result
 
 

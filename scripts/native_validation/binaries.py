@@ -113,6 +113,24 @@ def dependencies(path):
     return sorted(e.dll.decode().lower() for e in getattr(pe, "DIRECTORY_ENTRY_IMPORT", [])), []
 
 
+def missing_window_libraries(resources):
+    """{plugin or engine: libraries that neither the package nor this computer has} for Qt's window on Linux.
+
+    PyInstaller only warns about them while it builds, and the program then ends before its window opens.
+    """
+    env = {**os.environ, "LD_LIBRARY_PATH": str(resources)}  # as the PyInstaller start program sets it
+    found = {}
+    for pattern in ("PyQt6/Qt6/plugins/platforms/libqxcb.so", "PyQt6/Qt6/lib/libQt6WebEngineCore.so.6"):
+        path = Path(resources) / pattern
+        if not path.is_file():
+            found[pattern] = ["the file itself"]
+            continue
+        lines = run("ldd", path, env=env).stdout.splitlines()
+        if missing := sorted({line.split()[0] for line in lines if "not found" in line}):
+            found[pattern] = missing
+    return found
+
+
 def oldest_glibc(paths):
     """The newest GLIBC symbol version that any of the files needs: the oldest distribution they can run on."""
     newest = (0, 0)

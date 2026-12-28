@@ -237,3 +237,28 @@ def test_fingerprint_changes_with_the_code_a_step_uses():
     assert run.fingerprint("frontend", args) == run.fingerprint("frontend", args) != run.fingerprint("data", args)
     assert run.fingerprint("data", args) != run.fingerprint("data", Namespace(out=args.out, only=["1UBQ"]))
     assert set(run.SOURCES) == set(run.STEPS)
+
+
+# -- First GitHub run: the Linux package could not open its window ----------------------------------------
+
+
+def test_workflow_installs_the_libraries_of_the_qt_window_plugin():
+    text = (ROOT / ".github" / "workflows" / "native-validation.yml").read_text(encoding="utf-8")
+    installed = set(re.search(r"apt-get install -y (.+)", text).group(1).split())
+    assert {"libxcb-cursor0", "libxcb-icccm4", "libxcb-keysyms1", "libxcb-shape0", "libxkbcommon-x11-0"} <= installed
+
+
+def test_missing_window_libraries_are_named(tmp_path, monkeypatch):
+    plugin, engine = tmp_path / "PyQt6/Qt6/plugins/platforms/libqxcb.so", tmp_path / "PyQt6/Qt6/lib/libQt6WebEngineCore.so.6"
+    assert set(binaries.missing_window_libraries(tmp_path)) == {"PyQt6/Qt6/plugins/platforms/libqxcb.so", "PyQt6/Qt6/lib/libQt6WebEngineCore.so.6"}
+    for path in (plugin, engine):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"")
+
+    def ldd(_program, path, env):
+        assert env["LD_LIBRARY_PATH"] == str(tmp_path)
+        lost = "\tlibxcb-shape.so.0 => not found\n\tlibxcb-icccm.so.4 => not found\n" if Path(path) == plugin else ""
+        return Namespace(stdout="\tlibc.so.6 => /lib/libc.so.6 (0x0)\n" + lost)
+
+    monkeypatch.setattr(binaries, "run", ldd)
+    assert binaries.missing_window_libraries(tmp_path) == {"PyQt6/Qt6/plugins/platforms/libqxcb.so": ["libxcb-icccm.so.4", "libxcb-shape.so.0"]}
