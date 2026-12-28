@@ -1,0 +1,23 @@
+{
+ "4L0P": {"url": "https://files.rcsb.org/download/4L0P.cif.gz", "sha256": "2512ca0359b3d077e56ab7e88aef1b3b9f66755b93e987763bdad4bfc9dd5b5c", "bytes": 560962, "revision": "2.2 2024-11-06", "atoms": 2737},
+ "3KBP": {"url": "https://files.rcsb.org/download/3KBP.cif.gz", "sha256": "94afb345d50a7ef652912b8a2c567b02649d71dabcd5f2ed0bb99ddf081e76e2", "bytes": 1496927, "revision": "2.0 2026-08-12", "atoms": 14284},
+ "8WQR": {"url": "https://files.rcsb.org/download/8WQR.cif.gz", "sha256": "82df870f230050a28a8c0581810535d326f15e37b00384df3c2f398ea8db3748", "bytes": 1094397, "revision": "1.1 2025-07-02", "atoms": 9681},
+ "5JJI": {"url": "https://files.rcsb.org/download/5JJI.cif.gz", "sha256": "7c54549591f743d353653b1a698e4bab6fadd7e72b5c7e97c62ba8a69b865d6d", "bytes": 4012800, "revision": "1.6 2026-08-12", "atoms": 19757},
+ "7VH5": {"url": "https://files.rcsb.org/download/7VH5.cif.gz", "sha256": "358d35edc0222e113c68ae5dbd8ada86c69d2fba78dd1e7a48ffc6ec8dbfa223", "bytes": 4116689, "revision": "1.1 2025-07-02", "atoms": 39615},
+ "1K32": {"url": "https://files.rcsb.org/download/1K32.cif.gz", "sha256": "88d6d135473fa4b91ded4428187ee1d0eec44b6d2320dac6c79cb9a7b962639d", "bytes": 5202582, "revision": "1.3 2024-02-07", "atoms": 51456},
+ "8TKG": {"url": "https://files.rcsb.org/download/8TKG.cif.gz", "sha256": "3dbc678016368239a6ed50b27c0a74330b4e5b2c356acbbf428a9607dba8386b", "bytes": 17112592, "revision": "1.1 2024-10-16", "atoms": 146960},
+ "1UBQ": {"url": "https://files.rcsb.org/download/1UBQ.cif.gz", "sha256": "056f98710cb2b36f633c45e41902a02eb446e82871da21ff2dd44f74a56ca0f6", "bytes": 103220, "revision": "1.3 2024-02-14", "atoms": 660},
+ "1CRN": {"url": "https://files.rcsb.org/download/1CRN.cif.gz", "sha256": "23787562c427d7c1abe5420e86d5f1d0a6c7007dec1e8ce85645a6d69c32e8ba", "bytes": 69506, "revision": "1.5 2024-10-30", "atoms": 327},
+ "2HHB": {"url": "https://files.rcsb.org/download/2HHB.cif.gz", "sha256": "d41ec279c2fb8e9b53e6ab4c1e6ecca52e20346a3f3808a6d31d9e8307dd3810", "bytes": 534538, "revision": "2.3 2026-08-12", "atoms": 4779},
+ "1BNA": {"url": "https://files.rcsb.org/download/1BNA.cif.gz", "sha256": "76d550f32963de46f4f3c63caacb530f91a24f333fbc4312766d240b14e8cf30", "bytes": 100712, "revision": "1.3 2024-02-07", "atoms": 566},
+ "1AON": {"url": "https://files.rcsb.org/download/1AON.cif.gz", "sha256": "6b202f340ffb9a1924d5315ce9e837e02cee1dbd745df675be76f6d4e1b8e66f", "bytes": 6293816, "revision": "1.4 2024-05-22", "atoms": 58870},
+ "6VXX": {"url": "https://files.rcsb.org/download/6VXX.cif.gz", "sha256": "74ceac62dc45e34818f7c6f32fc12690f250ad803b999c1d7399a362ecd86984", "bytes": 2560152, "revision": "2.2 2024-11-06", "atoms": 23694},
+ "1IGT": {"url": "https://files.rcsb.org/download/1IGT.cif.gz", "sha256": "d7b1a560ed993c7be669a15530b64f37e2af8e978c321a5779d20ab75746b63f", "bytes": 1352044, "revision": "2.2 2024-11-20", "atoms": 12956},
+ "4V6X": {"url": "https://files.rcsb.org/download/4V6X.cif.gz", "sha256": "9a580dd7f709d06240cf412ba73add8f6d724808d3d71cd92dee5a1d100482e5", "bytes": 28840575, "revision": "1.6 2024-11-06", "atoms": 237685},
+ "7K00": {"url": "https://files.rcsb.org/download/7K00.cif.gz", "sha256": "147e624572f8fc2efaea6617ab99fb86843818bd8bfa08fbb9121fbd185e3897", "bytes": 18216760, "revision": "1.3 2026-09-23", "atoms": 149338},
+ "1EJG": {"url": "https://files.rcsb.org/download/1EJG.cif.gz", "sha256": "c59b29d7f079064d73667d3b510fdd9d39eb74e04cbd485022bcc9fc2383978d", "bytes": 151270, "revision": "1.5 2024-10-30", "atoms": 843},
+ "8RLH": {"url": "https://files.rcsb.org/download/8RLH.cif.gz", "sha256": "f70673c50c333ab7e9fee32faa92beef45641a1e5f60ab9d18ec50b4c773326b", "bytes": 422148, "revision": "1.1 2025-01-29", "atoms": 2510},
+ "1D3Z": {"url": "https://files.rcsb.org/download/1D3Z.cif.gz", "sha256": "7242859f3508ff1711e5b38a78b14c960f137c096f36302406223c93b909c407", "bytes": 1116383, "revision": "1.4 2024-05-22", "atoms": 1231},
+ "1A8O": {"url": "https://files.rcsb.org/download/1A8O.cif.gz", "sha256": "25aff6acb9fc8f4afd493e72f847735101b3603eb90aa0210782e4ea776c3fb4", "bytes": 115491, "revision": "1.3 2024-10-30", "atoms": 644},
+ "1EN2": {"url": "https://files.rcsb.org/download/1EN2.cif.gz", "sha256": "7930310926d99fe39eec1f77811718b01ba2ad33cf4378f7743c82f820a8351a", "bytes": 147479, "revision": "3.2 2024-10-09", "atoms": 819}
+}

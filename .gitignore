@@ -57,3 +57,6 @@ claude_review_report.md
 # Local audit and benchmark outputs
 /benchmarks/
 /tools/dssp/
+
+# Native validation: tools, structures and results
+/.native_validation/

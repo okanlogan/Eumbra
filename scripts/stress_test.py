@@ -342,9 +342,24 @@ def main() -> int:
                 for r in ch.get("residues", [])
             ), "5-state secondary structure assignment missing from serialized chain residues"
 
+            # A B-factor column alone is no pLDDT: only a file that says it is a prediction gets one.
             r_plddt = client.get(f"/api/analysis/{nat_sess['session_id']}/plddt")
             assert r_plddt.status_code == 200, r_plddt.text
-            assert r_plddt.json()["residue_count"] == 8 * 260
+            assert r_plddt.json()["available"] is False and r_plddt.json()["residue_count"] == 0, r_plddt.text
+            r_af = client.post(
+                "/api/editor/from-text",
+                json={
+                    "name": "labelled_prediction",
+                    "data": "TITLE     ALPHAFOLD MONOMER V2.0 PREDICTION FOR STRESS FIXTURE\n"
+                    + fixtures["large_nat_pdb"].read_text(encoding="utf-8"),
+                    "format": "pdb",
+                },
+            )
+            assert r_af.status_code == 200, r_af.text
+            created_sids.append(r_af.json()["session_id"])
+            r_plddt = client.get(f"/api/analysis/{r_af.json()['session_id']}/plddt")
+            assert r_plddt.status_code == 200, r_plddt.text
+            assert r_plddt.json()["available"] is True and r_plddt.json()["residue_count"] == 8 * 260, r_plddt.text
 
             r_dev = client.post(
                 "/api/analysis/ca-deviation",

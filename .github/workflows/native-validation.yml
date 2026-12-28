@@ -1,0 +1,147 @@
+# Scientific, package and platform validation on real Windows x64, Linux x64 and macOS ARM64 machines.
+# Separate from ci.yml and release.yml. It publishes nothing and needs no credentials.
+#
+# Start it from any commit, without merging to main:   git push origin <branch>:ci/native-validation
+# ("Run workflow" in the Actions tab works only after this file is on the default branch.)
+name: Native validation
+
+on:
+  push:
+    branches: ["ci/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include: # standard hosted runners only: free for public repositories
+          - { target: win-x64, runner: windows-latest }
+          - { target: linux-x64, runner: ubuntu-24.04 }
+          - { target: macos-arm64, runner: macos-15 }
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+      PYTHONUNBUFFERED: "1"
+      EUMBRA_DATA_DIR: ${{ github.workspace }}/.native_validation/data
+      NATIVE_RUNNER_LABEL: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            scripts/native_validation/constraints.txt
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Platform and architecture
+        run: python scripts/native_validation/run.py platform
+
+      - name: Linux desktop libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ xvfb libgl1 libegl1 libxkbcommon-x11-0 libxcb-cursor0 libgtk-3-0
+
+      - name: Python packages
+        run: |
+          extra=(psutil)
+          if [[ "$RUNNER_OS" == "Linux" ]]; then extra+=(qtpy PyQt6 PyQt6-WebEngine); fi
+          python -m pip install -r requirements.txt "${extra[@]}" -c scripts/native_validation/constraints.txt
+
+      - name: USalign, Reduce, Probe, mkdssp
+        id: tools
+        timeout-minutes: 30
+        run: python scripts/native_validation/run.py tools
+
+      # From here on every step runs even if an earlier one failed, so that one run shows all problems.
+      - name: Official wwPDB panel
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: python scripts/native_validation/run.py data
+
+      - name: Scientific regression
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        timeout-minutes: 60
+        run: python scripts/native_validation/run.py science
+
+      - name: Frontend tests, TypeScript, Vite
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: python scripts/native_validation/run.py frontend
+
+      - name: Backend tests
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        timeout-minutes: 30
+        run: python scripts/native_validation/run.py pytest
+
+      - name: Stress test
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        timeout-minutes: 15
+        run: python scripts/native_validation/run.py stress
+
+      - name: Package and packaged application
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        timeout-minutes: 40
+        run: python scripts/native_validation/run.py package
+
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: python scripts/native_validation/run.py report
+
+      - name: Upload results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: native-${{ matrix.target }}
+          path: .native_validation/results
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+
+  compare:
+    name: Compare platforms
+    needs: validate
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: native-*
+          path: results
+      - name: Windows and Linux against macOS
+        run: python scripts/native_validation/collect.py results comparison
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: native-comparison
+          path: comparison
+          if-no-files-found: error
+          retention-days: 30
