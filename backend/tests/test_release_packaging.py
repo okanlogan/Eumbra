@@ -372,19 +372,28 @@ def test_other_distributions_are_tested_but_do_not_hold_up_a_release():
     assert "continue-on-error" not in text and "other-linux" not in text[text.index("  publish:"):]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no such permissions")
-def test_portable_archive_never_contains_files_that_everyone_can_change(build, tmp_path):
+def test_portable_archive_never_contains_files_that_everyone_can_change(build, tmp_path, monkeypatch):
     """The permissions and the owner must not depend on the machine that built the package."""
     import tarfile
 
-    folder = tmp_path / "Eumbra"
+    folder, modes = tmp_path / "Eumbra", {"Eumbra": 0o777, "Eumbra/_internal": 0o777, "Eumbra/Eumbra": 0o777, "Eumbra/_internal/data.txt": 0o666, "Eumbra/_internal/private.txt": 0o600}
     (folder / "_internal").mkdir(parents=True)
-    for name, mode in (("Eumbra", 0o777), ("_internal/data.txt", 0o666), ("_internal/private.txt", 0o600)):
+    for name in ("Eumbra", "_internal/data.txt", "_internal/private.txt"):
         (folder / name).write_bytes(b"x")
-        (folder / name).chmod(mode)
-    (folder / "_internal").chmod(0o777)
+    for name, mode in modes.items():
+        (tmp_path / name).chmod(mode)
+    read = tarfile.TarFile.gettarinfo
+
+    def as_on_a_build_machine(self, *args, **kwargs):
+        member = read(self, *args, **kwargs)
+        if sys.platform != "win32":  # Windows stores no such permissions. Elsewhere they are really read from the file
+            assert member.mode & 0o777 == modes[member.name]
+        member.mode, member.uid, member.gid, member.uname, member.gname = modes[member.name], 1001, 1001, "runner", "runner"
+        return member
+
+    monkeypatch.setattr(tarfile.TarFile, "gettarinfo", as_on_a_build_machine)
     build._create_archive(folder, tmp_path / "a.tar.gz")
     with tarfile.open(tmp_path / "a.tar.gz") as tf:
-        found = {m.name: (oct(m.mode), m.uid, m.gid, m.uname) for m in tf.getmembers()}
-    program, data = ("0o755", 0, 0, "root"), ("0o644", 0, 0, "root")
+        found = {m.name: (oct(m.mode), m.uid, m.gid, m.uname, m.gname) for m in tf.getmembers()}
+    program, data = ("0o755", 0, 0, "root", "root"), ("0o644", 0, 0, "root", "root")
     assert found == {"Eumbra": program, "Eumbra/Eumbra": program, "Eumbra/_internal": program, "Eumbra/_internal/data.txt": data, "Eumbra/_internal/private.txt": data}
