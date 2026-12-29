@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -178,3 +180,106 @@ def test_unreadable_settings_are_kept_when_new_ones_are_saved(monkeypatch, tmp_p
     assert config.load_config().worker_count == 5
     kept = [p for p in tmp_path.iterdir() if p.name != "config.json"]
     assert [p.read_text(encoding="utf-8") for p in kept] == [content]
+
+
+# --------------------------------------------------------------------------- several Eumbra processes at once
+
+SAVED = {"worker_count": 2, "recent_sessions": ["/data/a.eumbra"]}
+
+
+@pytest.fixture
+def data(monkeypatch, tmp_path):
+    """A data folder with settings in it, which child processes use too."""
+    folder = tmp_path / "data"
+    folder.mkdir()
+    (folder / "config.json").write_text(json.dumps(SAVED), encoding="utf-8")
+    monkeypatch.setenv("EUMBRA_DATA_DIR", str(folder))
+    return folder
+
+
+def other_process(code: str) -> subprocess.Popen:
+    return subprocess.Popen([sys.executable, "-c", f"from backend import config\n{code}"], cwd=ROOT)
+
+
+def names(folder: Path) -> list[str]:
+    return sorted(p.name for p in folder.iterdir())
+
+
+def test_another_process_saving_meanwhile_does_not_take_the_temporary_file(data, monkeypatch):
+    write_text = Path.write_text
+
+    def write_then_other_process_saves(path, *args, **kwargs):
+        written = write_text(path, *args, **kwargs)
+        monkeypatch.setattr(Path, "write_text", write_text)
+        assert other_process("config.update_config(worker_count=3)").wait(60) == 0
+        return written
+
+    monkeypatch.setattr(Path, "write_text", write_then_other_process_saves)
+    config.update_config(worker_count=4)
+    assert config.load_config().worker_count == 4
+    assert names(data) == ["config.json"]
+
+
+def test_processes_saving_together_never_publish_half_a_file(data):
+    code = "for i in range(60): config.update_console_window_prefs(x=i)\nassert config.load_config().worker_count == 2"
+    children = [other_process(code) for _ in range(3)]
+    while any(child.poll() is None for child in children):
+        cfg = config.load_config()
+        assert not cfg.unreadable
+        assert (cfg.worker_count, cfg.recent_sessions) == (2, ["/data/a.eumbra"])
+        time.sleep(0.005)
+    assert [child.returncode for child in children] == [0, 0, 0]
+    assert names(data) == ["config.json"]
+
+
+@pytest.mark.parametrize("content", [json.dumps(SAVED), '{"worker'])
+@pytest.mark.parametrize("step", ["write", "replace"])
+def test_failed_save_leaves_the_settings_as_they_were(data, monkeypatch, step, content):
+    (data / "config.json").write_text(content, encoding="utf-8")
+    write_text = Path.write_text
+
+    def full_disk(path, text, **kwargs):
+        write_text(path, text[:10], **kwargs)
+        raise OSError("No space left on device")
+
+    def refuse(*args):
+        raise OSError("refused")
+
+    with monkeypatch.context() as patch:
+        if step == "write":
+            patch.setattr(Path, "write_text", full_disk)
+        else:
+            patch.setattr(Path, "replace", refuse)
+            patch.setattr(os, "replace", refuse)
+        with pytest.raises(OSError):
+            config.update_config(worker_count=9)
+    assert (data / "config.json").read_text(encoding="utf-8") == content
+    assert not [n for n in names(data) if n.endswith(".tmp")]
+
+
+def test_temporary_files_of_a_killed_process_are_removed(data):
+    abandoned = data / "config.json.1.dead.tmp"
+    in_use = data / "config.json.2.live.tmp"
+    for path in (abandoned, in_use):
+        path.write_text("{", encoding="utf-8")
+    os.utime(abandoned, (time.time() - 7200,) * 2)
+    config.update_config(worker_count=5)
+    assert names(data) == ["config.json", in_use.name]
+
+
+@pytest.mark.parametrize("call", ["read_text", "replace"])
+def test_file_in_use_for_a_moment_is_tried_again(data, monkeypatch, call):
+    """Windows refuses to open a file that another process is replacing, and to replace one that is being read."""
+    real, refused = getattr(Path, call), []
+
+    def busy_twice(path, *args, **kwargs):
+        if len(refused) < 2:
+            refused.append(path)
+            raise PermissionError("sharing violation")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, call, busy_twice)
+    config.update_config(worker_count=6)
+    cfg = config.load_config()
+    assert (cfg.worker_count, cfg.recent_sessions) == (6, ["/data/a.eumbra"])
+    assert names(data) == ["config.json"]

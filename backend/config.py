@@ -8,9 +8,11 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
+import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, Callable, ClassVar
 
 APP_VERSION = "0.3.6"
 
@@ -241,6 +243,19 @@ class AppConfig:
         return asdict(self)
 
 
+def _while_in_use(action: Callable[[], Any]) -> Any:
+    """Run `action`, again for up to 0.2 s if refused.
+
+    Windows does not open a file that another process is replacing, nor replace one that is being read.
+    """
+    for _ in range(10):
+        try:
+            return action()
+        except PermissionError:
+            time.sleep(0.02)
+    return action()
+
+
 def _settings_file() -> Path:
     """The config.json to read: the current one or, while it could not be copied, that of the earlier release."""
     path = get_config_path()
@@ -260,7 +275,7 @@ def load_config() -> AppConfig:
         if not path.exists():
             return AppConfig(tool_paths=default_paths)
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw = json.loads(_while_in_use(lambda: path.read_text(encoding="utf-8")))
             if not isinstance(raw, dict):
                 raise ValueError("config.json is not an object")
         except (OSError, ValueError):
@@ -304,27 +319,51 @@ def load_config() -> AppConfig:
 
 
 def _set_aside(path: Path) -> None:
-    """Keep a config.json that could not be read, under a name that is still free."""
+    """Keep a config.json that could not be read, under a name that is still free. It also stays where it is."""
     n = 1
-    while (backup := path.with_name(f"config.unreadable-{n}.json")).exists():
-        n += 1
-    path.rename(backup)
+    while True:
+        backup = path.with_name(f"config.unreadable-{n}.json")
+        try:
+            os.link(path, backup)
+            return
+        except FileExistsError:
+            n += 1
+        except OSError:  # a file system without hard links
+            if not backup.exists():
+                shutil.copy2(path, backup)
+                return
+            n += 1
+
+
+def _remove_abandoned(path: Path) -> None:
+    """Delete temporary files that a killed process left an hour ago or earlier."""
+    for tmp in path.parent.glob(f"{path.name}.*.tmp"):
+        try:
+            if time.time() - tmp.stat().st_mtime > 3600:
+                tmp.unlink()
+        except OSError:
+            pass
 
 
 def save_config(cfg: AppConfig) -> AppConfig:
-    """Persist AppConfig atomically to config.json."""
+    """Persist AppConfig atomically to config.json. If this fails, the file there is unchanged."""
     with _CONFIG_LOCK:
         path = get_config_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = path.with_suffix(".json.tmp")
-        tmp_path.write_text(
-            json.dumps(cfg.to_dict(), indent=2, sort_keys=False) + "\n",
-            encoding="utf-8",
-        )
-        if cfg.unreadable and path.exists():
-            _set_aside(path)
-            cfg.unreadable = False
-        tmp_path.replace(path)
+        # A name of its own: another Eumbra process may be saving at the same time.
+        tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp_path.write_text(
+                json.dumps(cfg.to_dict(), indent=2, sort_keys=False) + "\n",
+                encoding="utf-8",
+            )
+            if cfg.unreadable and path.exists():
+                _set_aside(path)
+            _while_in_use(lambda: tmp_path.replace(path))
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        cfg.unreadable = False
+        _remove_abandoned(path)
         return cfg
 
 
