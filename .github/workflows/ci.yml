@@ -53,11 +53,14 @@ jobs:
           python-version: "3.12"
           cache: "pip"
 
+      # PyInstaller copies the libraries of Qt's window plugin (libqxcb.so) from this machine into the package. Without
+      # icccm, keysyms and shape the packaged application cannot open a window. PyInstaller also warns about libva and
+      # libpulse: only QtMultimedia needs them, which Eumbra does not use.
       - name: Install Linux desktop runtime dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++ xvfb libgl1 libegl1 libxkbcommon-x11-0 libxcb-cursor0 libgtk-3-0
+          sudo apt-get install -y g++ xvfb libgl1 libegl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libgtk-3-0
 
       - name: Install Python dependencies
         shell: bash
@@ -68,35 +71,10 @@ jobs:
             pip install qtpy PyQt6 PyQt6-WebEngine
           fi
 
-      - name: Compile native USalign binary
+      # The package must work without a compiler on the user's computer, so all programs are built here from pinned source.
+      - name: Compile USalign, Reduce and Probe
         shell: bash
-        run: |
-          python - <<'PY'
-          import os, shutil, sys
-          from pathlib import Path
-          from backend.config import get_bundled_bin_dir
-          from backend.engines.usalign import USALIGN_ENGINE
-
-          from backend.engines.usalign_distribution import LICENSE_NAME, MANIFEST_NAME, verify_distribution
-          status = USALIGN_ENGINE.install(print)
-          assert status.found and status.path, f"USalign install failed: {status}"
-          src = Path(status.path).resolve()
-          bundled_dir = get_bundled_bin_dir()
-          bundled_dir.mkdir(parents=True, exist_ok=True)
-          dst = (bundled_dir / src.name).resolve()
-          if src != dst:
-              shutil.copy2(src, dst)
-              for name in (LICENSE_NAME, MANIFEST_NAME):
-                  shutil.copy2(src.with_name(name), dst.with_name(name))
-              if sys.platform != "win32":
-                  dst.chmod(0o755)
-          verify_distribution(dst)
-          gh_path = os.environ.get("GITHUB_PATH")
-          if gh_path:
-              with open(gh_path, "a", encoding="utf-8") as fh:
-                  fh.write(f"{src.parent}\n")
-          print(f"USalign ready: {src} (bundled copy: {dst})")
-          PY
+        run: python scripts/bundle_engines.py
 
       - name: Build React frontend
         run: |
@@ -111,26 +89,15 @@ jobs:
         run: python eumbra.py --smoke-test
 
       - name: Build PyInstaller bundle
-        run: python packaging/build.py --skip-frontend --tag v0.0.0-ci
+        run: python packaging/build.py --release --skip-frontend --tag v0.0.0-ci
 
-      - name: Headless smoke test (frozen binary)
+      # Starts the package without a compiler and without the data folder of this build: Clashscore must come from its own
+      # Reduce and Probe, and the window must open. The headless smoke test alone does not notice a missing window library.
+      - name: Packaged application (Clashscore, window)
         shell: bash
-        env:
-          EUMBRA_SMOKE_REPORT: ${{ github.workspace }}/smoke_test_frozen.json
         run: |
-          exe="${{ matrix.frozen_exe }}"
-          test -x "$exe" || { echo "Missing frozen binary: $exe"; exit 1; }
-          set +e
-          if [[ "${RUNNER_OS}" == "Linux" ]]; then
-            xvfb-run -a "$exe" --smoke-test
-          else
-            "$exe" --smoke-test
-          fi
-          code=$?
-          set -e
-          # console=False Windows builds have no stdout; the report file is the source of truth.
-          cat "$EUMBRA_SMOKE_REPORT" || true
-          exit $code
+          start=(); if [[ "$RUNNER_OS" == "Linux" ]]; then start=(xvfb-run -a); fi
+          "${start[@]}" python scripts/check_package.py "${{ matrix.frozen_exe }}" --window --report smoke_test_frozen.json
 
       - name: Upload smoke report
         if: always()

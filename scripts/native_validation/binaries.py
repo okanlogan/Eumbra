@@ -17,7 +17,7 @@ def architectures(path):
     try:
         with open(path, "rb") as fh:
             head = fh.read(4096)
-            if head[:4] == b"\x7fELF":
+            if head[:4] == b"\x7fELF" and len(head) >= 20:
                 return (ELF.get(struct.unpack_from("<H", head, 18)[0], "unknown"),)
             if head[:2] == b"MZ" and len(head) >= 64:
                 offset = struct.unpack_from("<I", head, 60)[0]

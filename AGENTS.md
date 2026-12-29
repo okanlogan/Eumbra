@@ -42,7 +42,8 @@ Standalone structural bioinformatics desktop workbench. `APP_VERSION` is `0.3.6`
   - Payload: `/opt/eumbra/{Eumbra,_internal}`, plus `/usr/bin/eumbra` (a `sh` launcher, `exec /opt/eumbra/Eumbra "$@"`).
   - Desktop integration: `/usr/share/applications/eumbra.desktop` (`Exec=/usr/bin/eumbra %f`, `MimeType=application/x-eumbra;`), `/usr/share/mime/packages/eumbra.xml`, and hicolor 256/512 icons.
   - Modes are 0755 for dirs/executables (original exec bits such as `QtWebEngineProcess` / `USalign` are preserved) and 0644 for everything else.
-  - `Depends` is limited to the Qt WebEngine runtime libraries CI installs.
+  - `Depends` (`DEB_DEPENDS`) holds what the bundled Qt WebEngine takes from the system, plus `libc6 (>= …)`, measured from the packaged files. README.md names the same packages for the `.tar.gz`. `scripts/check_clean_linux.py` proves the list in a plain Ubuntu image.
+  - Qt's window plugin libraries (`libxcb-icccm4`, `libxcb-keysyms1`, `libxcb-shape0`, …) must be installed on the build machine; PyInstaller then copies them. Never add libva or libpulse: only QtMultimedia needs them, which Eumbra does not use.
   - There are no maintainer scripts: dpkg triggers in `desktop-file-utils`, `shared-mime-info` and `hicolor-icon-theme` refresh the caches.
   - `Maintainer` can be overridden with `EUMBRA_DEB_MAINTAINER`.
 - **Windows installer:** `packaging/eumbra.iss` → `release/Eumbra-v<ver>-win64-setup.exe`, shipped next to the portable `Eumbra-v<ver>-win64.zip`. `build.py` passes `/DMyAppVersion=<APP_VERSION>` and finds `ISCC.exe` via `$ISCC`, `PATH`, `%LOCALAPPDATA%\Programs\Inno Setup 6`, or `Program Files` (missing → logged and skipped; `--skip-installer`).
@@ -61,11 +62,11 @@ Standalone structural bioinformatics desktop workbench. `APP_VERSION` is `0.3.6`
   - `eumbra._prepare_frozen_cwd()` moves an unsuitable cwd to `~/Documents`, or `~` when Documents is missing or not writable. Unsuitable means inside `_frozen_install_root()` (the `.app` bundle on macOS, symlinks resolved on Linux) or not writable (e.g. Finder's `/`). Relative `save` paths therefore never target the install dir; a writable cwd outside it is kept.
   - `Eumbra.exe <file>.eumbra` hands the path to the Workbench through `POST /api/sessions/launch-file`, which returns it once.
   - `backend/tests/test_frozen_paths.py` covers these rules.
-- CI: `.github/workflows/ci.yml` (push/PR to `main`) and `release.yml` (tags) run pytest, the source `--smoke-test`, build the PyInstaller bundle, and run the frozen binary with `--smoke-test` on Windows, Linux (`xvfb-run`) and macOS arm64. On `win64`, `release.yml` also:
+- CI: `.github/workflows/ci.yml` (push/PR to `main`) and `release.yml` (tags) build USalign, Reduce and Probe (`scripts/bundle_engines.py`), run pytest and the source `--smoke-test`, build with `packaging/build.py --release`, and run `scripts/check_package.py --window` on the frozen binary on Windows, Linux (`xvfb-run`) and macOS arm64. That script hides compilers and the build's data folder, requires a Clashscore from the packaged Reduce and Probe, and opens the real window (`--smoke`); `--smoke-test` alone does not notice a missing window library. On `win64`, `release.yml` also:
   - locates `ISCC.exe`, or installs Inno Setup with `choco`;
   - builds the installer;
   - runs a silent per-user install to a Unicode path with spaces;
-  - runs `--smoke-test` on the installed exe and asserts the install directory is unchanged afterwards;
+  - runs `check_package.py --window` on the installed exe and asserts the install directory is unchanged afterwards;
   - silently uninstalls and asserts the directory is removed;
   - publishes both `-win64-setup.exe` and `-win64.zip`.
 
@@ -73,15 +74,16 @@ Standalone structural bioinformatics desktop workbench. `APP_VERSION` is `0.3.6`
   - checks the `dpkg-deb` contents, then runs `apt-get install ./…deb`;
   - validates the `.desktop` file and checks modes;
   - asserts that `/opt/eumbra` is not writable for the non-root runner user;
-  - runs `xvfb-run /usr/bin/eumbra --smoke-test` from `/tmp`, then diffs `/opt/eumbra` before and after;
+  - runs `check_package.py /usr/bin/eumbra --window`, then diffs `/opt/eumbra` before and after;
   - checks that `~/.local/share/eumbra` exists;
-  - runs `dpkg -r eumbra` and asserts every installed path is gone.
+  - runs `dpkg -r eumbra` and asserts every installed path is gone;
+  - installs the `.deb`, and unpacks the `.tar.gz`, in a plain Ubuntu 24.04 container and runs both checks there (`scripts/check_clean_linux.py`).
 
   On `macos-arm64` (`.dmg`), `release.yml`:
   - runs `hdiutil verify`, then attaches with `-nobrowse -readonly`;
   - checks `Eumbra.app`, the `Applications` symlink and the read-only mount;
   - checks the `Info.plist` document type with `PlistBuddy`;
-  - runs the app binary's `--smoke-test` from `/tmp` and checks `~/Library/Application Support/Eumbra`;
+  - runs `check_package.py --window` on the app binary and checks `~/Library/Application Support/Eumbra`;
   - detaches with `hdiutil detach`.
 
   All six assets are published.

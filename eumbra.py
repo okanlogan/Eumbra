@@ -820,6 +820,8 @@ def _build_smoke_structures(out_dir: Path) -> tuple[Path, Path, int]:
 
 def _smoke_molprobity(base: str) -> dict:
     """Run Reduce and Probe through the API as the workbench does. They are optional, so their absence is not an error."""
+    import gemmi
+
     from backend.core.editor import SESSIONS
 
     with httpx.Client(base_url=base, timeout=180.0, trust_env=False) as client:
@@ -828,7 +830,13 @@ def _smoke_molprobity(base: str) -> dict:
         if len(found) < 2:
             return {"tools": found, "clashscore": None}
         with tempfile.TemporaryDirectory() as td:
-            text = _build_smoke_structures(Path(td))[0].read_text(encoding="utf-8")
+            structure = gemmi.read_structure(str(_build_smoke_structures(Path(td))[0]))
+        # Chain B moves 3.5 A next to A: without clashes, a Probe that finds nothing would give the same score of 0.
+        # Closer than that, Probe takes atoms of the two chains for bonded and reports no clash.
+        first, second = (next(iter(structure[0][name][0])).pos for name in ("A", "B"))
+        for atom in (a for residue in structure[0]["B"] for a in residue):
+            atom.pos += first - second + gemmi.Position(3.5, 0.0, 0.0)
+        text = structure.make_pdb_string()
         sid = SESSIONS.open_text("smoke", text, "pdb")["session_id"]
         try:
             reply = client.post(f"/api/analysis/{sid}/clashes", json={"method": "all_atom"})
@@ -837,7 +845,7 @@ def _smoke_molprobity(base: str) -> dict:
             SESSIONS.delete_session(sid)
     keys = ("clashscore", "clashscore_clashes", "clashscore_atoms", "fallback_message", "hydrogens")
     return {"tools": found, **{key: summary.get(key) for key in keys},
-            "ok": summary.get("engine") == "probe" and summary.get("clashscore") is not None}
+            "ok": summary.get("engine") == "probe" and (summary.get("clashscore") or 0) > 0}
 
 
 def run_smoke_test(timeout: float = 20.0) -> int:

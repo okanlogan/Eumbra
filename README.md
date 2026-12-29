@@ -75,8 +75,9 @@ Repository: **https://github.com/okanlogan/Eumbra**
    - **macOS (Apple Silicon), recommended — disk image:** `Eumbra-v0.3.6-macos-arm64.dmg` → open it and drag **`Eumbra.app`** onto the **Applications** shortcut. `.eumbra` files open in Eumbra on double-click.
    - **macOS (Apple Silicon), portable:** `Eumbra-v0.3.6-macos-arm64.zip` → extract and open **`Eumbra.app`**
    - **Linux (x64, Debian/Ubuntu), recommended — package:** `Eumbra-v0.3.6-linux-x64.deb` → `sudo apt install ./Eumbra-v0.3.6-linux-x64.deb`. Installs to `/opt/eumbra` with an `eumbra` command (`eumbra session.eumbra`), an application-menu entry and the `.eumbra` MIME type; remove with `sudo apt remove eumbra` (your data is kept).
-   - **Linux (x64), portable:** `Eumbra-v0.3.6-linux-x64.tar.gz` → extract and run **`./Eumbra/Eumbra`**
+   - **Linux (x64), portable:** `Eumbra-v0.3.6-linux-x64.tar.gz` → extract and run **`./Eumbra/Eumbra`**. The archive cannot install the system libraries it needs. On Debian and Ubuntu: `sudo apt install libgl1 libegl1 libdrm2 libxcb1 libxcb-dri3-0 libxcb-cursor0 libxkbcommon-x11-0 fontconfig-config`
 2. Runtime notes:
+   - The Linux packages are built and tested on Ubuntu 24.04 and need glibc 2.38 or newer. They do not start on systems with an older glibc, such as Ubuntu 22.04 and Debian 12.
    - Windows 10/11 uses Microsoft Edge **WebView2 Runtime** (pre-installed on modern Windows).
    - User configuration, installed tools (`bin/`), and temporary workspaces are stored per user, never in the install folder: `%LOCALAPPDATA%\Eumbra` (Windows; an older `%APPDATA%\Eumbra` config is migrated once), `$XDG_DATA_HOME/eumbra`, by default `~/.local/share/eumbra` (Linux; an older `~/.local/share/Eumbra` is migrated once), or `~/Library/Application Support/Eumbra` (macOS). Relative save paths resolve against `~/Documents` (or `~`) when Eumbra is started from a shortcut, the Dock or a file association.
 
@@ -101,17 +102,19 @@ python eumbra.py
 ```
 
 ### Build Standalone Binary & Release Archive
-Build USalign for the host OS with g++ (MinGW-w64 on Windows, Apple Clang's g++ on macOS). The installer verifies the pinned source archive and executable version, then writes the binary, SHA-256 manifest and upstream license to `bin/`. Keep these three files together for offline packaging.
+Build USalign, Reduce and Probe for the host OS with gcc and g++ (MinGW-w64 on Windows, Apple Clang on macOS). The script verifies the pinned source archives and the program versions, then writes the programs, their licenses, SHA-256 manifests and the 66 MB hydrogen dictionary to `bin/`. Keep these files together. Users of the package need no compiler.
 ```powershell
-python -c "from backend.engines.usalign import USALIGN_ENGINE; USALIGN_ENGINE.install(print)"
-```
-Reduce and Probe are optional. With them the package can compute all-atom clashes and the MolProbity Clashscore. The command builds both from pinned source (Apache License 2.0) and adds their licenses, a SHA-256 manifest and the 66 MB hydrogen dictionary:
-```powershell
-python -c "from backend.engines.molprobity import build; build(print)"
+python scripts/bundle_engines.py
 ```
 Then build:
 ```powershell
-python packaging/build.py
+python packaging/build.py --release
+```
+`--release` stops if the package would lack Reduce, Probe (all-atom clashes, MolProbity Clashscore) or, on Linux, a library its window needs. Without the option the build only says so. On Linux, install the libraries listed in `.github/workflows/release.yml` first.
+
+Check the result. The script starts the package without access to a compiler, requires a Clashscore from its own Reduce and Probe, and opens the window:
+```powershell
+python scripts/check_package.py dist/Eumbra/Eumbra.exe --window
 ```
 This regenerates `docs/Eumbra_Command_Reference.pdf`, builds `frontend/dist`, runs PyInstaller (`packaging/eumbra.spec`), outputs `dist/Eumbra/`, and packages the OS release archive under `release/` (`Eumbra-v0.3.6-win64.zip`, `Eumbra-v0.3.6-linux-x64.tar.gz`, or `Eumbra-v0.3.6-macos-arm64.zip`). It then builds the native installer for the host OS (skip with `--skip-installer`; a missing tool is logged and skipped):
 

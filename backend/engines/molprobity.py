@@ -181,6 +181,25 @@ def verify_distribution(folder: Path) -> bool:
     return True
 
 
+def verify_packaged(source: Path, packaged: Path) -> None:
+    """The package must hold the same programs, dictionary and licences as the verified build it was made from."""
+    if not verify_distribution(source):
+        raise RuntimeError(f"Reduce and Probe are missing: {source}")
+    if sys.platform != "darwin":
+        if not verify_distribution(packaged):
+            raise RuntimeError(f"Reduce and Probe are not in the package: {packaged}")
+        return
+    # PyInstaller signs its copies of Mach-O programs again, so there only the other files keep their hash.
+    engines = {"probe": PROBE_ENGINE, "reduce": REDUCE_ENGINE}
+    for name in (MANIFEST, HET_DICT, *LICENSES["probe"].values(), *LICENSES["reduce"].values()):
+        if not (packaged / name).is_file() or (packaged / name).read_bytes() != (source / name).read_bytes():
+            raise RuntimeError(f"Packaged {name} is missing or differs from the verified build")
+    for name, engine in engines.items():
+        subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(packaged / name)], check=True)
+        if engine.probe_version(packaged / name) != engine.pinned:
+            raise RuntimeError(f"Packaged {name} does not report {engine.pinned}")
+
+
 # -- Input ------------------------------------------------------------------------------------------------
 
 

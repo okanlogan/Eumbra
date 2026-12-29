@@ -21,7 +21,6 @@ import json
 import os
 import platform
 import shutil
-import signal
 import socket
 import stat
 import subprocess
@@ -86,9 +85,9 @@ def call(*args, log=None, env=None, timeout=3600, check=True, cwd=ROOT):
 
 # What each step depends on, besides this folder's run.py and binaries.py. Paths are prefixes in the repository.
 SOURCES = {
-    "platform": (), "tools": ("backend/config.py", "backend/engines/", "scripts/install_dssp.py"), "data": ("scripts/native_validation/panel.json",),
+    "platform": (), "tools": ("backend/config.py", "backend/engines/", "scripts/bundle_engines.py", "scripts/install_dssp.py"), "data": ("scripts/native_validation/panel.json",),
     "science": ("backend/", "scripts/native_validation/"), "pytest": ("",), "frontend": ("frontend/",), "stress": ("backend/", "scripts/stress_test.py"),
-    "package": ("backend/", "frontend/", "packaging/", "docs/", "eumbra.py", "scripts/native_validation/"),
+    "package": ("backend/", "frontend/", "packaging/", "docs/", "eumbra.py", "scripts/check_package.py", "scripts/native_validation/"),
 }
 NEEDS_PROGRAMS = ("tools", "science", "pytest", "stress", "package")
 
@@ -187,33 +186,13 @@ def micromamba():
 
 def step_tools(args):
     import binaries
-    from backend.config import get_bin_dir, get_bundled_bin_dir
     from backend.engines import molprobity, usalign_distribution as us
     from backend.engines.dssp import DSSP_VERSION, resolve_dssp
-    from backend.engines.usalign import USALIGN_ENGINE
+    from scripts.bundle_engines import bundle
     from scripts.install_dssp import PACKAGES
 
-    bundled = get_bundled_bin_dir()
-    bundled.mkdir(exist_ok=True)
+    bundled = bundle(print)
     usalign = bundled / f"USalign{EXE}"
-
-    def valid(check, *a):
-        try:
-            return check(*a) is not False
-        except (RuntimeError, OSError):
-            return False
-
-    if not valid(us.verify_distribution, usalign):
-        USALIGN_ENGINE.install(print)
-        for name in (usalign.name, us.LICENSE_NAME, us.MANIFEST_NAME):
-            shutil.copy2(get_bin_dir() / name, bundled / name)
-    if not valid(molprobity.verify_distribution, bundled):
-        if not valid(molprobity.verify_distribution, get_bin_dir()):
-            molprobity.build(print)
-        for name in (molprobity.MANIFEST, *(line.split("  ", 1)[1] for line in (get_bin_dir() / molprobity.MANIFEST).read_text().splitlines() if not line.startswith("#"))):
-            shutil.copy2(get_bin_dir() / name, bundled / name)
-    us.verify_distribution(usalign)
-    molprobity.verify_distribution(bundled)
     if resolve_dssp().executable is None:
         call(sys.executable, ROOT / "scripts" / "install_dssp.py", "--manager", micromamba())
     else:
@@ -532,23 +511,13 @@ def packaged_analyses(args, program):
         log.close()
 
 
-def gui_smoke(args, program):
-    """The application's own window check. Hosted runners have no GPU, so its result is reported, not required."""
-    env, target = frozen_env(args, "gui"), args.out / "gui_smoke.json"
+def release_check(args, program):
+    """The check of ci.yml and release.yml: no compiler, Clashscore from the package, and a window that works."""
+    target = args.out / "release_check.json"
     target.unlink(missing_ok=True)
-    env["EUMBRA_SMOKE_RESULT"] = str(target)
-    if LINUX:  # without a GPU Chromium refuses WebGL unless its software renderer is allowed
-        env["QTWEBENGINE_CHROMIUM_FLAGS"] = "--ignore-gpu-blocklist --enable-unsafe-swiftshader --use-angle=swiftshader"
-    p = subprocess.Popen([str(c) for c in display(program, "--smoke")], env=env, cwd=tempfile.gettempdir(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=not WIN)
-    try:
-        p.wait(240)
-        state = "finished"
-    except subprocess.TimeoutExpired:
-        state = "no answer after 240 s"
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True) if WIN else os.killpg(p.pid, signal.SIGKILL)
-    data = json.loads(target.read_text(encoding="utf-8")) if target.is_file() else {}
-    panels = data.get("panels") or {}
-    return dict(required=False, all_panels=bool(panels) and all(panels.values()), state=state, exit_code=p.poll(), software_rendering=LINUX, result=data)
+    code, text = call(*display(sys.executable, ROOT / "scripts" / "check_package.py", program, "--window", "--report", target), check=False)
+    results = json.loads(target.read_text(encoding="utf-8")) if target.is_file() else {}
+    return dict(ok=code == 0 and set(results) == {"--smoke-test", "--smoke"}, exit_code=code, results=results, **({} if results else {"output": text[-1500:]}))
 
 
 CONNECT = "import socket,sys; s=socket.socket(); s.settimeout(8); sys.exit(0 if s.connect_ex(('1.1.1.1',443))==0 else 3)"
@@ -626,7 +595,7 @@ def step_package(args):
 
     if not args.keep_package:
         with keep_tracked_files():
-            call(sys.executable, ROOT / "packaging" / "build.py", "--skip-frontend", "--skip-installer", "--tag", "v0.0.0-native", log=args.out / "package_build.log")
+            call(sys.executable, ROOT / "packaging" / "build.py", "--release", "--skip-frontend", "--skip-installer", "--tag", "v0.0.0-native", log=args.out / "package_build.log")
     archive = next(p for p in (ROOT / "release").iterdir() if p.name.startswith("Eumbra-v0.0.0-native-") and not p.name.endswith((".deb", ".dmg", ".exe")))
     folder, program, resources = unpack(archive, WORK / "unpacked")
     native, want = binaries.scan(folder), binaries.NATIVE[TARGET]
@@ -656,8 +625,8 @@ def step_package(args):
     result["offline"] = attempt(offline, args, program)
     if MAC:
         result["macos"] = attempt(mac_checks, folder, program, resources, native)
-    result["gui_smoke"] = attempt(gui_smoke, args, program)
-    bad = [k for k, v in result.items() if k != "gui_smoke" and isinstance(v, dict) and (v.get("ok") is False or v.get("status") == "failed" or (CI and v.get("status") == "not_run"))]
+    result["release_check"] = attempt(release_check, args, program)
+    bad = [k for k, v in result.items() if isinstance(v, dict) and (v.get("ok") is False or v.get("status") == "failed" or (CI and v.get("status") == "not_run"))]
     if bad:
         for name in bad:
             print(f"--- {name}\n{json.dumps(result[name], indent=1, ensure_ascii=False, default=str)[-4000:]}", flush=True)

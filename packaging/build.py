@@ -177,9 +177,11 @@ def build_macos_dmg(tag: str, app_bundle: Path, release_dir: Path, work_dir: Pat
 DEB_PACKAGE = "eumbra"
 DEB_INSTALL_DIR = "/opt/eumbra"
 DEB_MIME_TYPE = "application/x-eumbra"
-# Runtime libraries the bundled Qt WebEngine (pywebview Qt backend) needs beyond a stock desktop;
-# the same set CI installs to run the frozen binary. Names exist on Ubuntu 22.04 and 24.04.
-DEB_DEPENDS = ("libgl1", "libegl1", "libxkbcommon-x11-0", "libxcb-cursor0")
+# What the bundled Qt WebEngine takes from the system. PyInstaller never copies the graphics driver interface
+# (libgl1, libegl1, libdrm2) and libxcb1, libxcb-dri3-0; libxkbcommon-x11-0 also brings the keyboard tables. Without the
+# configuration in fontconfig-config, which brings a font, the window stays empty. The .tar.gz needs the same packages
+# (README.md). libva and libpulse are missing on purpose: only QtMultimedia needs them, which Eumbra does not use.
+DEB_DEPENDS = ("libgl1", "libegl1", "libdrm2", "libxcb1", "libxcb-dri3-0", "libxcb-cursor0", "libxkbcommon-x11-0", "fontconfig-config")
 DEB_DEFAULT_MAINTAINER = "Okan Logan Van Nieuwenhove <okanlogan@users.noreply.github.com>"
 
 DESKTOP_ENTRY = """[Desktop Entry]
@@ -214,12 +216,21 @@ exec {install_dir}/Eumbra "$@"
 """
 
 
+def required_glibc(folder: Path) -> str:
+    """Newest glibc version that a program or library in the folder needs, "" if none needs one."""
+    from scripts.native_validation import binaries
+
+    version = binaries.oldest_glibc(folder / name for name, archs in binaries.scan(folder).items() if archs)
+    return "" if version == "0.0" else version
+
+
 def _debian_version(version: str) -> str:
     """Debian-sortable version: `0.3.3` stays, `0.4.0-rc1` -> `0.4.0~rc1` (pre-releases sort first)."""
     return version.strip().lstrip("v").replace("-", "~")
 
 
-def _deb_control(version: str, installed_kb: int, maintainer: str) -> str:
+def _deb_control(version: str, installed_kb: int, maintainer: str, glibc: str = "") -> str:
+    depends = ([f"libc6 (>= {glibc})"] if glibc else []) + list(DEB_DEPENDS)
     return (
         f"Package: {DEB_PACKAGE}\n"
         f"Version: {_debian_version(version)}\n"
@@ -228,7 +239,7 @@ def _deb_control(version: str, installed_kb: int, maintainer: str) -> str:
         "Architecture: amd64\n"
         f"Maintainer: {maintainer}\n"
         f"Installed-Size: {installed_kb}\n"
-        f"Depends: {', '.join(DEB_DEPENDS)}\n"
+        f"Depends: {', '.join(depends)}\n"
         "Homepage: https://github.com/okanlogan/Eumbra\n"
         "Description: Structural bioinformatics desktop workbench\n"
         " Eumbra bundles the Fovea 3D molecular workbench (PyMOL-style console,\n"
@@ -295,7 +306,7 @@ def stage_deb_tree(
     debian = stage_dir / "DEBIAN"
     debian.mkdir()
     (debian / "control").write_text(
-        _deb_control(version, max(1, installed_kb), maintainer or os.environ.get("EUMBRA_DEB_MAINTAINER") or DEB_DEFAULT_MAINTAINER),
+        _deb_control(version, max(1, installed_kb), maintainer or os.environ.get("EUMBRA_DEB_MAINTAINER") or DEB_DEFAULT_MAINTAINER, required_glibc(opt)),
         encoding="utf-8",
         newline="\n",
     )
@@ -489,6 +500,22 @@ def _create_archive(dist_root: Path, archive_path: Path) -> None:
                     zf.writestr(zi, file_path.read_bytes())
 
 
+def check_window_libraries(resources: Path, release: bool) -> None:
+    """PyInstaller only warns if a library of Qt's window plugin is missing. The package then ends before its window opens."""
+    if not sys.platform.startswith("linux"):
+        return
+    from scripts.native_validation import binaries
+
+    missing = sorted({name for names in binaries.missing_window_libraries(resources).values() for name in names})
+    if not missing:
+        return
+    message = (f"The package cannot open a window. Missing on this computer: {', '.join(missing)}. On Debian and Ubuntu: "
+               "sudo apt install libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxkbcommon-x11-0")
+    if release:
+        raise RuntimeError(message)
+    print(f"  WARNING: {message}")
+
+
 def _clean_stale_build_dir(stale_dir: Path) -> None:
     """Safely remove a stale build/dist directory without half-wiping locked bundles."""
     if stale_dir.parent.exists():
@@ -525,6 +552,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Do not build the native installer (Windows setup.exe, macOS .dmg, Linux .deb); portable archive only",
     )
     parser.add_argument(
+        "--release",
+        action="store_true",
+        help="Stop if the package would lack Reduce, Probe or a library its window needs, instead of only saying so",
+    )
+    parser.add_argument(
         "--icons-only",
         action="store_true",
         help="Generate cross-platform application icons and exit",
@@ -542,16 +574,19 @@ def main(argv: list[str] | None = None) -> int:
     if not (ROOT / "bin" / usalign_name).is_file():
         raise RuntimeError(
             f"bin/{usalign_name} is missing, so the package could not compute TM-scores. "
-            "Compile the pinned USalign source with: "
-            'python -c "from backend.engines.usalign import USALIGN_ENGINE; USALIGN_ENGINE.install(print)"'
+            "Compile the pinned sources with: python scripts/bundle_engines.py"
         )
 
     verify_distribution(ROOT / "bin" / usalign_name)
     from backend.engines import molprobity
 
-    if not molprobity.verify_distribution(ROOT / "bin"):
-        print("  Reduce and Probe are not in bin/. The package will have no MolProbity Clashscore. Build them with: "
-              'python -c "from backend.engines.molprobity import build; build(print)"')
+    with_molprobity = molprobity.verify_distribution(ROOT / "bin")
+    if not with_molprobity:
+        message = ("Reduce and Probe are not in bin/. The package will have no MolProbity Clashscore. Build them with: "
+                   "python scripts/bundle_engines.py")
+        if args.release:
+            raise RuntimeError(message)
+        print(f"  {message}")
     frontend_dir = ROOT / "frontend"
     old_pdf = ROOT / "docs" / "Cherry_Command_Reference.pdf"
     if old_pdf.exists():
@@ -620,6 +655,10 @@ def main(argv: list[str] | None = None) -> int:
     if sys.platform == "darwin":
         app_bin = ROOT / "dist" / "Eumbra.app" / "Contents" / "Frameworks" / "bin"
         verify_packaged_binary(ROOT / "bin" / usalign_name, app_bin / usalign_name)
+    if with_molprobity:
+        for folder in (internal_dir / "bin", *([app_bin] if sys.platform == "darwin" else [])):
+            molprobity.verify_packaged(ROOT / "bin", folder)
+    check_window_libraries(internal_dir, args.release)
     blosum62 = internal_dir / "Bio" / "Align" / "substitution_matrices" / "data" / "BLOSUM62"
     if not blosum62.is_file():
         raise RuntimeError(f"Bundled Biopython substitution matrix missing from _internal: {blosum62}")

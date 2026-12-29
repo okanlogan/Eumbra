@@ -1,0 +1,276 @@
+"""A release must contain Reduce and Probe and must open its window on Linux; a package that cannot must not be built or published."""
+
+import hashlib
+import importlib.util
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from backend.engines import molprobity as mp  # noqa: E402
+from backend.engines import usalign_distribution as us  # noqa: E402
+
+WORKFLOWS = {name: (ROOT / ".github" / "workflows" / f"{name}.yml").read_text(encoding="utf-8") for name in ("ci", "release", "native-validation")}
+WINDOW_PLUGIN = {"libxcb-cursor0", "libxcb-icccm4", "libxcb-keysyms1", "libxcb-shape0", "libxkbcommon-x11-0"}
+EXE = ".exe" if sys.platform == "win32" else ""
+
+
+def _load(path):
+    spec = importlib.util.spec_from_file_location(f"eumbra_{path.stem}_release", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def build():
+    return _load(ROOT / "packaging" / "build.py")
+
+
+@pytest.fixture
+def check():
+    return _load(ROOT / "scripts" / "check_package.py")
+
+
+def _molprobity_folder(folder):
+    """A complete distribution with stand-in programs: only the files and their manifest matter here."""
+    folder.mkdir(parents=True, exist_ok=True)
+    names = [f"probe{EXE}", f"reduce{EXE}", mp.HET_DICT, *mp.LICENSES["probe"].values(), *mp.LICENSES["reduce"].values()]
+    for name in names:
+        (folder / name).write_bytes(name.encode())
+    (folder / mp.MANIFEST).write_text("".join(f"{hashlib.sha256(n.encode()).hexdigest()}  {n}\n" for n in names), encoding="ascii")
+    return folder
+
+
+# -- Workflows --------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["ci", "release"])
+def test_workflow_installs_the_libraries_of_the_qt_window_plugin_and_no_multimedia(name):
+    installed = {p for line in re.findall(r"apt-get install -y ([a-z].+)", WORKFLOWS[name]) for p in line.split()}
+    assert WINDOW_PLUGIN <= installed
+    assert not {p for p in installed if p.startswith(("libva", "libpulse", "libasound", "gstreamer", "libavcodec"))}
+
+
+@pytest.mark.parametrize("name", ["ci", "release"])
+def test_workflow_builds_all_engines_and_a_release_package(name):
+    text = WORKFLOWS[name]
+    assert "python scripts/bundle_engines.py" in text
+    assert re.search(r"packaging/build\.py .*--release\b", text)
+    assert "check_package.py" in text and "--window" in text
+    # The check of the package must come after the build and before anything is uploaded.
+    assert text.index("bundle_engines.py") < text.index("packaging/build.py") < text.index("check_package.py")
+
+
+def test_release_checks_every_installer_and_a_clean_linux_before_the_upload():
+    text = WORKFLOWS["release"]
+    upload = text.index("Upload platform release artifact")
+    for step in ("Installer check", "Debian package check", "Disk image check"):
+        body = text[text.index(step):].split("\n      - name:")[0]
+        assert "check_package.py" in body, step
+    assert text.index("scripts/check_clean_linux.py") < upload
+    assert re.search(r"publish:.*\n(.*\n){0,3}\s+needs: build\n\s+if: startsWith\(github\.ref, 'refs/tags/v'\)", text)
+
+
+@pytest.mark.parametrize("name", ["ci", "release"])
+def test_workflow_uses_free_standard_runners(name):
+    runners = set(re.findall(r"(?:runs-on|- os): ([\w.-]+)", WORKFLOWS[name]))
+    assert runners <= {"windows-latest", "ubuntu-latest", "macos-latest"}
+    assert "continue-on-error" not in WORKFLOWS[name]
+
+
+# -- Engines ----------------------------------------------------------------------------------------------
+
+
+def test_bundle_copies_programs_licences_and_manifest(tmp_path, monkeypatch):
+    bundle = _load(ROOT / "scripts" / "bundle_engines.py")
+    built, bundled = tmp_path / "built", tmp_path / "bin"
+    built.mkdir()
+    monkeypatch.setattr(bundle, "get_bin_dir", lambda: built)
+    monkeypatch.setattr(bundle, "get_bundled_bin_dir", lambda: bundled)
+    monkeypatch.setattr(us, "LICENSE_SHA256", hashlib.sha256(b"licence").hexdigest())
+    calls = []
+
+    def usalign(_say):
+        calls.append("usalign")
+        (built / f"USalign{EXE}").write_bytes(b"program")
+        (built / us.LICENSE_NAME).write_bytes(b"licence")
+        (built / us.MANIFEST_NAME).write_text(us.build_manifest(built / f"USalign{EXE}"), encoding="ascii")
+
+    monkeypatch.setattr(bundle.USALIGN_ENGINE, "install", usalign)
+    monkeypatch.setattr(mp, "build", lambda _say: (calls.append("molprobity"), _molprobity_folder(built)))
+    bundle.bundle()
+    assert calls == ["usalign", "molprobity"] and mp.verify_distribution(bundled)
+    assert {p.name for p in bundled.iterdir()} == {p.name for p in built.iterdir()}
+    bundle.bundle()  # complete: nothing is built twice
+    assert calls == ["usalign", "molprobity"]
+    (bundled / mp.HET_DICT).write_bytes(b"changed")
+    bundle.bundle()  # repaired from the verified build
+    assert mp.verify_distribution(bundled) and calls == ["usalign", "molprobity"]
+
+
+def test_packaged_engines_must_equal_the_verified_build(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux" if sys.platform == "darwin" else sys.platform)
+    source, packaged = _molprobity_folder(tmp_path / "bin"), _molprobity_folder(tmp_path / "packaged")
+    mp.verify_packaged(source, packaged)
+    (packaged / "Reduce-NOTICE.txt").unlink()
+    with pytest.raises(RuntimeError, match="Reduce-NOTICE"):
+        mp.verify_packaged(source, packaged)
+    with pytest.raises(RuntimeError, match="not in the package"):
+        mp.verify_packaged(source, tmp_path / "empty")
+
+
+def test_packaged_mac_programs_are_checked_by_signature_and_version(tmp_path, monkeypatch):
+    """PyInstaller signs its Mach-O copies again, so there only the other files can be compared byte by byte."""
+    source, packaged = tmp_path / "bin", tmp_path / "packaged"
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setitem(globals(), "EXE", "")
+    _molprobity_folder(source), _molprobity_folder(packaged)
+    (packaged / "probe").write_bytes(b"signed again")
+    signed = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **_k: signed.append(Path(cmd[-1]).name))
+    versions = {"probe": mp.PROBE_VERSION, "reduce": mp.REDUCE_VERSION}
+    for engine in (mp.PROBE_ENGINE, mp.REDUCE_ENGINE):
+        monkeypatch.setattr(engine, "probe_version", lambda path: versions[Path(path).name])
+    mp.verify_packaged(source, packaged)
+    assert sorted(signed) == ["probe", "reduce"]
+    versions["probe"] = "probe.1.0"
+    with pytest.raises(RuntimeError, match="probe"):
+        mp.verify_packaged(source, packaged)
+
+
+# -- build.py ---------------------------------------------------------------------------------------------
+
+
+def _prepared(build, monkeypatch, tmp_path):
+    """Everything before the PDF step works; the step itself ends the build."""
+    class Continued(Exception):
+        pass
+
+    def stop(*_):
+        raise Continued
+
+    monkeypatch.setattr(build, "ROOT", tmp_path)
+    monkeypatch.setattr(build, "ensure_icons", lambda *_: None)
+    monkeypatch.setattr(build, "generate_command_reference_pdf", stop)
+    monkeypatch.setattr(us, "verify_distribution", lambda *_: None)
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / f"USalign{EXE}").write_bytes(b"x")
+    return Continued
+
+
+def test_release_build_needs_reduce_and_probe_but_a_local_build_does_not(build, monkeypatch, tmp_path, capsys):
+    continued = _prepared(build, monkeypatch, tmp_path)
+    with pytest.raises(RuntimeError, match="Reduce and Probe"):
+        build.main(["--release"])
+    with pytest.raises(continued):
+        build.main([])
+    assert "no MolProbity Clashscore" in capsys.readouterr().out
+    _molprobity_folder(tmp_path / "bin")
+    with pytest.raises(continued):
+        build.main(["--release"])
+
+
+def test_release_build_stops_if_the_linux_window_libraries_are_missing(build, monkeypatch, tmp_path, capsys):
+    from scripts.native_validation import binaries
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(binaries, "missing_window_libraries", lambda _r: {"libqxcb.so": ["libxcb-icccm.so.4", "libxcb-shape.so.0"]})
+    with pytest.raises(RuntimeError, match="libxcb-icccm.so.4, libxcb-shape.so.0"):
+        build.check_window_libraries(tmp_path, release=True)
+    build.check_window_libraries(tmp_path, release=False)
+    assert "libxcb-shape.so.0" in capsys.readouterr().out
+    monkeypatch.setattr(binaries, "missing_window_libraries", lambda _r: {})
+    build.check_window_libraries(tmp_path, release=True)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(binaries, "missing_window_libraries", lambda _r: pytest.fail("only Linux has this plugin"))
+    build.check_window_libraries(tmp_path, release=True)
+
+
+# -- check_package.py -------------------------------------------------------------------------------------
+
+
+def _report(**change):
+    tools = {n: {"path": f"/opt/eumbra/_internal/bin/{n}", "version": v} for n, v in (("probe", mp.PROBE_VERSION), ("reduce", mp.REDUCE_VERSION))}
+    result = {"tools": tools, "clashscore": 12.5, "clashscore_clashes": 4, "clashscore_atoms": 410, "ok": True}
+    return {"ok": True, "frozen": True, "resource_root": "/opt/eumbra/_internal", "molprobity": {**result, **change}}
+
+
+def test_headless_check_requires_the_packaged_programs_and_a_real_clashscore(check):
+    assert check.headless_problems(_report()) == []
+    assert check.headless_problems({}) and check.headless_problems({**_report(), "frozen": False})
+    assert check.headless_problems({**_report(), "ok": False, "error": "x"})
+    assert check.headless_problems(_report(tools={}, clashscore=None))  # what a package without the programs reports
+    assert check.headless_problems(_report(clashscore=0.0, clashscore_clashes=0))  # the test structure has clashes
+    foreign = _report()
+    foreign["molprobity"]["tools"]["probe"]["path"] = "/usr/local/bin/probe"
+    assert any("probe" in p for p in check.headless_problems(foreign))
+    other = _report()
+    other["molprobity"]["tools"]["reduce"]["version"] = "reduce.3.23"
+    assert any("reduce" in p for p in check.headless_problems(other))
+
+
+def test_window_check_requires_the_interface_and_loaded_structures(check):
+    panels = dict.fromkeys(("workbench_canvas", "objects_panel", "reps_panel", "seq_strip", "console", "axis_gizmo", "has_webgl_canvas"), True)
+    good = {"panels": panels, "smoke_error": None, "loaded_2i0f_in_objects": True, "loaded_af_in_objects": True, "plots_svg_rendered": True}
+    assert check.window_problems(good) == []
+    assert check.window_problems({})  # the program ended before its window opened
+    assert check.window_problems({**good, "panels": {**panels, "has_webgl_canvas": False}})
+    assert check.window_problems({**good, "loaded_2i0f_in_objects": False}) and check.window_problems({**good, "smoke_error": "x"})
+    assert check.window_problems({**good, "plots_svg_rendered": False})
+
+
+def test_checked_program_sees_no_compiler_and_no_earlier_data(check, monkeypatch, tmp_path):
+    monkeypatch.setenv("PYTHONPATH", "/somewhere")
+    monkeypatch.setenv("EUMBRA_DATA_DIR", "/has/reduce/from/the/build")
+    env = check.environment(tmp_path, default_data=False)
+    assert env["EUMBRA_DATA_DIR"] == str(tmp_path) and "PYTHONPATH" not in env
+    assert not any(shutil.which(name, path=env["PATH"]) for name in ("gcc", "g++", "cc", "c++", "clang", "clang++"))
+    assert "EUMBRA_DATA_DIR" not in check.environment(tmp_path, default_data=True)
+
+
+def test_smoke_structure_has_clashes(tmp_path, monkeypatch):
+    """A Clashscore of 0 would also come from a Probe that finds nothing."""
+    import eumbra
+
+    if not all(e.detect().found for e in (mp.PROBE_ENGINE, mp.REDUCE_ENGINE)):
+        pytest.skip("Reduce and Probe are not installed")
+    server, thread = eumbra._start_backend(port := eumbra._find_free_port())
+    try:
+        eumbra._wait_for_health(port)
+        result = eumbra._smoke_molprobity(f"http://127.0.0.1:{port}")
+    finally:
+        server.should_exit = True
+        thread.join(10)
+    assert result["ok"] and result["clashscore"] > 0 and result["clashscore_clashes"] > 0, json.dumps(result)
+
+
+# -- .deb -------------------------------------------------------------------------------------------------
+
+
+def test_deb_names_what_the_package_needs_from_the_system_and_nothing_else(build):
+    names = {n for entry in build.DEB_DEPENDS for n in re.split(r"\s*\|\s*", entry)}
+    assert not {n for n in names if n.startswith(("libva", "libpulse", "gstreamer", "gcc", "g++"))}
+    assert {"libgl1", "libegl1", "libxcb-dri3-0", "fontconfig-config"} <= names
+    control = build._deb_control("0.3.6", 1, "T <t@example.org>")
+    assert f"Depends: {', '.join(build.DEB_DEPENDS)}\n" in control
+    assert "Depends: libc6 (>= 2.38), libgl1" in build._deb_control("0.3.6", 1, "T <t@example.org>", "2.38")
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert f"sudo apt install {' '.join(build.DEB_DEPENDS)}" in readme  # the .tar.gz cannot declare them itself
+
+
+def test_deb_asks_for_the_glibc_its_programs_need(build, tmp_path):
+    header = b"\x7fELF\x02\x01\x01" + bytes(9) + (2).to_bytes(2, "little") + (62).to_bytes(2, "little") + bytes(44)
+    (tmp_path / "a").write_bytes(header + b"GLIBC_2.17\0GLIBC_2.38\0")
+    (tmp_path / "text.txt").write_bytes(b"GLIBC_2.99")  # not a program
+    assert build.required_glibc(tmp_path) == "2.38"
+    (tmp_path / "a").unlink()
+    assert build.required_glibc(tmp_path) == ""
