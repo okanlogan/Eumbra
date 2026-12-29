@@ -365,6 +365,51 @@ def test_portable_package_is_checked_with_the_package_manager_of_the_distributio
     assert all(d in clean.SYSTEMS["apt-get"]["install"] for d in packaging_build.DEB_DEPENDS)
 
 
+def test_library_check_starts_no_program_of_the_system(monkeypatch):
+    """ldd is a Bash script. With the package's library path, Bash of Arch Linux and openSUSE does not start."""
+    clean = _load(ROOT / "scripts" / "check_clean_linux.py")
+    listed = "\tlibc.so.6 => /lib/libc.so.6 (0x1)\n\tlibGL.so.1 => not found\n"
+    calls = []
+
+    def fake_run(*command, **_):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, listed, "")
+
+    monkeypatch.setattr(clean, "run", fake_run)
+    assert clean.missing_libraries("image", "/opt/eumbra/_internal", "a.so") == ["libGL.so.1"]
+    assert calls[0][-3:] == ("image", "/lib64/ld-linux-x86-64.so.2", "/opt/eumbra/_internal/a.so")
+    assert "LD_LIBRARY_PATH=/opt/eumbra/_internal" in calls[0]
+    assert not re.search(r"[\"' ]ldd /|ldd \{", (ROOT / "scripts" / "check_clean_linux.py").read_text(encoding="utf-8"))
+    listed = ""  # no list is not a list without problems
+    with pytest.raises(RuntimeError, match="a.so"):
+        clean.missing_libraries("image", "/opt/eumbra/_internal", "a.so")
+
+
+@pytest.mark.parametrize("answers, problems", [
+    (({"returncode": 0, "stdout": "bash works\n"}, {"returncode": 0, "stdout": "bash works\n"}), 0),
+    (({"returncode": 0, "stdout": "bash works\n"}, {"returncode": 0, "stdout": "undefined symbol: rl_trim_arg_from_keyseq\n"}), 1),
+    (({"returncode": 127, "stdout": ""}, {"returncode": 1, "stdout": ""}), 2),
+])
+def test_programs_started_by_the_application_are_checked_too(monkeypatch, tmp_path, answers, problems):
+    clean = _load(ROOT / "scripts" / "check_clean_linux.py")
+    replies = iter([{}, *answers])
+    monkeypatch.setattr(clean, "post", lambda *_: next(replies))
+    assert len(clean.system_program_problems("http://127.0.0.1:1", tmp_path)) == problems
+
+
+def test_package_has_no_libraries_that_only_a_command_prompt_needs(build, monkeypatch, tmp_path):
+    """Bash of newer systems would load them when a user's script starts it, and does not start with them."""
+    spec = (ROOT / "packaging" / "eumbra.spec").read_text(encoding="utf-8")
+    assert re.search(r'excludes=\[.*\] \+ \(\["readline"\] if is_linux else \[\]\)', spec)
+    monkeypatch.setattr(sys, "platform", "linux")
+    for name in ("libreadline.so.8", "libtinfo.so.6"):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / name).write_bytes(_elf("GLIBC_2.34"))
+        with pytest.raises(RuntimeError, match=re.escape(name)):
+            build.check_linux_baseline(folder, release=True)
+
+
 def test_other_distributions_are_tested_but_do_not_hold_up_a_release():
     text = WORKFLOWS["release"]
     other = text[text.index("  other-linux:"):text.index("  publish:")]

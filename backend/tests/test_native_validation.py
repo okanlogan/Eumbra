@@ -255,10 +255,13 @@ def test_missing_window_libraries_are_named(tmp_path, monkeypatch):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"")
 
-    def ldd(_program, path, env):
+    def ldd(program, path, env):
+        assert program == "/lib64/ld-linux-x86-64.so.2" and env["LD_TRACE_LOADED_OBJECTS"] == "1"  # not ldd, which needs Bash
         assert env["LD_LIBRARY_PATH"] == str(tmp_path)
         lost = "\tlibxcb-shape.so.0 => not found\n\tlibxcb-icccm.so.4 => not found\n" if Path(path) == plugin else ""
         return Namespace(stdout="\tlibc.so.6 => /lib/libc.so.6 (0x0)\n" + lost)
 
     monkeypatch.setattr(binaries, "run", ldd)
     assert binaries.missing_window_libraries(tmp_path) == {"PyQt6/Qt6/plugins/platforms/libqxcb.so": ["libxcb-icccm.so.4", "libxcb-shape.so.0"]}
+    monkeypatch.setattr(binaries, "run", lambda *_, **__: Namespace(stdout=""))  # it did not start: that is no good result
+    assert len(binaries.missing_window_libraries(tmp_path)) == 2

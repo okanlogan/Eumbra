@@ -118,15 +118,19 @@ def missing_window_libraries(resources):
 
     PyInstaller only warns about them while it builds, and the program then ends before its window opens.
     """
-    env = {**os.environ, "LD_LIBRARY_PATH": str(resources)}  # as the PyInstaller start program sets it
+    # LD_LIBRARY_PATH as the PyInstaller start program sets it. Not through ldd: that is a Bash script, and Bash may not start
+    # with the libraries of the package.
+    env = {**os.environ, "LD_LIBRARY_PATH": str(resources), "LD_TRACE_LOADED_OBJECTS": "1"}
     found = {}
     for pattern in ("PyQt6/Qt6/plugins/platforms/libqxcb.so", "PyQt6/Qt6/lib/libQt6WebEngineCore.so.6"):
         path = Path(resources) / pattern
         if not path.is_file():
             found[pattern] = ["the file itself"]
             continue
-        lines = run("ldd", path, env=env).stdout.splitlines()
-        if missing := sorted({line.split()[0] for line in lines if "not found" in line}):
+        lines = run("/lib64/ld-linux-x86-64.so.2", path, env=env).stdout.splitlines()
+        if not any("libc.so.6" in line for line in lines):
+            found[pattern] = ["a list of its libraries"]
+        elif missing := sorted({line.split()[0] for line in lines if "not found" in line}):
             found[pattern] = missing
     return found
 

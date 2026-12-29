@@ -7,7 +7,8 @@ A build machine has many libraries that users may lack. The image has none of th
 needs one with apt-get. Needs Docker and Xvfb. The display runs outside the image, because
 installing Xvfb inside would bring the libraries that are to be tested.
 
---analyses also repeats 23 analyses of 1UBQ and 2HHB in the installed application and compares them with the reference values
+--analyses also starts two programs of the system through the application, because they must not get the libraries of the
+package, and repeats 23 analyses of 1UBQ and 2HHB in the installed application and compares them with the reference values
 of scripts/native_validation (Ramachandran, DSSP, Clashscore, SASA, hydrogen bonds, USalign). It needs the Python packages of
 requirements.txt and a network, and it installs mkdssp, which is not part of the package.
 """
@@ -40,6 +41,7 @@ SYSTEMS = {  # `tools` is what the check itself needs in the image
     "pacman": dict(refresh="pacman -Syu --noconfirm --disable-sandbox", install="pacman -S --noconfirm --needed --disable-sandbox libglvnd mesa libxcb gcc-libs xkeyboard-config fontconfig ttf-dejavu", tools="", list="pacman -Qq"),
 }
 QT = "PyQt6/Qt6"
+LOADER = "/lib64/ld-linux-x86-64.so.2"  # the same path on every x64 system with glibc
 WINDOW_FILES = (f"{QT}/plugins/platforms/libqxcb.so", f"{QT}/lib/libQt6WebEngineCore.so.6")
 
 
@@ -64,6 +66,37 @@ def prepare_analyses(shared):
         shutil.copy(validation.WORK / "panel" / f"{code}.cif.gz", shared)
     return validation, {"EUMBRA_DSSP_EXECUTABLE": str(tool / Path(dssp.executable).resolve().relative_to(prefix)),
                         "LIBCIFPP_DATA_DIR": str(tool / Path(dssp.data).resolve().relative_to(prefix))}
+
+
+def missing_libraries(name, resources, path):
+    """What `ldd` prints as "not found". ldd itself is a Bash script: with the library path of the package, Bash of some
+    systems does not start, and the application would not even be tried."""
+    lines = run("docker", "exec", "-e", "LD_TRACE_LOADED_OBJECTS=1", "-e", f"LD_LIBRARY_PATH={resources}", name, LOADER, f"{resources}/{path}").stdout.splitlines()
+    if not any(line.split()[:1] == ["libc.so.6"] for line in lines):
+        raise RuntimeError(f"no list of the libraries of {path}: {lines[:5]}")
+    return [line.split()[0] for line in lines if "not found" in line]
+
+
+def post(url, data):
+    request = urllib.request.Request(url, json.dumps(data).encode(), {"Content-Type": "application/json"})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=60) as reply:
+        return json.load(reply)
+
+
+def system_program_problems(base, shared):
+    """Bash as an external tool of Eumbra (many are Bash scripts) and Bash started by a user's Python script."""
+    tool, script, expected = shared / "pymol", shared / "starts_bash.py", "bash works"
+    tool.write_text(f"#!/bin/bash\necho {expected}\n", encoding="utf-8")
+    tool.chmod(0o755)
+    script.write_text(f"import subprocess\np = subprocess.run(['/bin/bash', '-c', 'echo {expected}'], capture_output=True, text=True)\nprint((p.stdout + p.stderr).strip())\n", encoding="utf-8")
+    script.chmod(0o644)
+    post(f"{base}/api/tools/config", {"tool_paths": {"pymol": str(tool)}})
+    problems = []
+    for route in ("run-pymol", "run-python"):
+        answer = post(f"{base}/api/scripts/{route}", {"path": str(script)})
+        if answer.get("returncode") != 0 or answer.get("stdout", "").strip() != expected:
+            problems.append(f"Bash does not start through {route}: {answer}")
+    return problems
 
 
 def servers():
@@ -102,7 +135,8 @@ def compare_with_reference(name, start, program, folder, shared, prepared, log):
         return dict(problems=[f"no local server, exit code {process.poll()}"])
     got, tools = validation.analyses(base, shared, shared)
     good, rows = validation.compare_analyses(got)
-    problems = [f"{row[0]}: {row}" for row in rows if row[-1] not in ("identical", "within_tolerance")]
+    problems = system_program_problems(base, shared)
+    problems += [f"{row[0]}: {row}" for row in rows if row[-1] not in ("identical", "within_tolerance")]
     problems += [f"{t} is not the one of the package: {tools[t]}" for t in ("probe", "reduce") if not tools[t].startswith(folder)]
     return dict(problems=problems or ([] if good else ["different values"]), values=len(rows), identical=sum(r[-1] == "identical" for r in rows), tools=tools, comparison=rows)
 
@@ -136,8 +170,7 @@ def check(image, package, display, shared=None, prepared=None, developer_image=F
         if compilers and not developer_image:
             result["problems"].append(f"the image has a compiler, so the test proves less: {compilers}")
         for path in WINDOW_FILES:
-            lines = inside(f"LD_LIBRARY_PATH={resources} ldd {resources}/{path}").splitlines()
-            result["problems"] += [f"{path} needs {line.split()[0]}" for line in lines if "not found" in line]
+            result["problems"] += [f"{path} needs {library}" for library in missing_libraries(name, resources, path)]
         inside("useradd -m tester")
         start = ["-u", "tester", "-e", "HOME=/home/tester", "-e", f"DISPLAY={display}", "-e", "PATH=/no-programs", "-e", f"QTWEBENGINE_CHROMIUM_FLAGS={check_package.SOFTWARE_WEBGL}"]
         for option, variable, judge in (("--smoke-test", "EUMBRA_SMOKE_REPORT", check_package.headless_problems), ("--smoke", "EUMBRA_SMOKE_RESULT", check_package.window_problems)):

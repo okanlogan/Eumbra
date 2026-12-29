@@ -77,9 +77,26 @@ Repository: **https://github.com/okanlogan/Eumbra**
    - **Linux (x64), package for Debian-based distributions:** `Eumbra-v0.3.6-linux-x64.deb` → `sudo apt install ./Eumbra-v0.3.6-linux-x64.deb`. Installs to `/opt/eumbra` with an `eumbra` command (`eumbra session.eumbra`), an application-menu entry and the `.eumbra` MIME type; remove with `sudo apt remove eumbra` (your data is kept).
    - **Linux (x64), portable, for any distribution with glibc 2.35 or newer:** `Eumbra-v0.3.6-linux-x64.tar.gz` → extract and run **`./Eumbra/Eumbra`**. It needs `libGL.so.1`, `libEGL.so.1`, `libgbm.so.1`, `libstdc++.so.6`, `libgcc_s.so.1`, `libxcb.so.1`, `libxcb-dri3.so.0`, the XKB keyboard tables, and fontconfig with a font. Desktop installations normally have them. If the window does not open or stays empty on a Debian-based system: `sudo apt install libgl1 libegl1 libgbm1 libstdc++6 libgcc-s1 libxcb1 libxcb-dri3-0 xkb-data fontconfig-config`
 2. Runtime notes:
-   - The Linux packages do not depend on one distribution. They are built on Ubuntu 22.04 to keep the needed glibc low (2.35). Tested so far: Ubuntu 22.04, 24.04 and 26.04. Other distributions have not been tested yet.
+   - The Linux packages do not depend on one distribution. They are built on Ubuntu 22.04 to keep the needed glibc low (2.35). The table [Linux compatibility](#linux-compatibility) shows where they have really been tested.
    - Windows 10/11 uses Microsoft Edge **WebView2 Runtime** (pre-installed on modern Windows).
    - User configuration, installed tools (`bin/`), and temporary workspaces are stored per user, never in the install folder: `%LOCALAPPDATA%\Eumbra` (Windows; an older `%APPDATA%\Eumbra` config is migrated once), `$XDG_DATA_HOME/eumbra`, by default `~/.local/share/eumbra` (Linux; an older `~/.local/share/Eumbra` is migrated once), or `~/Library/Application Support/Eumbra` (macOS). Relative save paths resolve against `~/Documents` (or `~`) when Eumbra is started from a shortcut, the Dock or a file association.
+
+#### Linux compatibility
+
+These results are for the 0.3.6 test packages built from commit `87e7826` (GitHub run 52599358838, 29 December 2026), not for a published release. A check passes if the window opens, a MolProbity Clashscore is computed and 23 analyses agree with the reference values.
+
+| Distribution (x64) | glibc | `.deb` | `.tar.gz` | Status |
+|---|---|---|---|---|
+| Ubuntu 22.04 | 2.35 | Passed | Passed | Verified, required for every release |
+| Ubuntu 24.04 | 2.39 | Passed | Passed | Verified, required for every release |
+| Ubuntu 26.04 | 2.43 | Passed | Passed | Verified, required for every release |
+| Debian 12 | 2.36 | Passed | Passed | Verified, required for every release |
+| Linux Mint 22.3 | – | Not tested | Passed | Passed in this run; does not block a release |
+| Fedora (`fedora:latest` image) | – | Not applicable | Passed | Passed in this run; does not block a release |
+| Arch Linux | – | Not applicable | Not verified | **Not verified:** the check stopped before Eumbra was started |
+| openSUSE Leap | – | Not applicable | Not verified | **Not verified:** the check stopped before Eumbra was started |
+
+The checks run in containers with a software renderer; physical graphics cards and Wayland have not been tested. Fedora and Arch Linux change all the time, so a result holds only for the day of the test. Distributions that are not in the table have not been tested.
 
 ### Option B: Run from Source (Windows `packaging\eumbra.bat`)
 Double-click **`packaging\eumbra.bat`** — it automatically creates `.venv`, installs Python dependencies from `requirements.txt`, builds `frontend/dist`, and launches Eumbra.

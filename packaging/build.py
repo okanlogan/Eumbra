@@ -183,6 +183,10 @@ LINUX_LIMITS = {"GLIBC": (2, 35), "GLIBCXX": (3, 4, 30), "CXXABI": (1, 3, 13)}
 # Never packed (eumbra.spec). The system's graphics driver is loaded into the program and needs its own, newer versions of
 # these. With the copies from Ubuntu 22.04 the window does not open on Ubuntu 24.04.
 LINUX_SYSTEM_LIBRARIES = ("libgbm.so.1", "libstdc++.so.6", "libgcc_s.so.1")
+# Never packed either (eumbra.spec). Only Python's readline module needs them, for a command prompt, which Eumbra does not
+# have. A program that a user's script starts inherits the library path of the package. Bash of Arch Linux and openSUSE
+# would then load this older readline and not start.
+LINUX_UNUSED_LIBRARIES = ("libreadline.so.8", "libtinfo.so.6")
 # What the package takes from the system: the libraries above and those that PyInstaller never copies (libgl1, libegl1,
 # libxcb1, libxcb-dri3-0), the keyboard tables (xkb-data), and the font configuration, which brings a font. Without the
 # last one the window stays empty. All other distributions have the same libraries under other package names
@@ -532,19 +536,20 @@ def check_window_libraries(resources: Path, release: bool) -> None:
 
 
 def check_linux_baseline(package: Path, release: bool) -> None:
-    """Every file must run on Ubuntu 22.04, and the libraries that belong to the user's system must not be in the package."""
+    """Every file must run on Ubuntu 22.04, and libraries that clash with those of newer systems must not be in the package."""
     if not sys.platform.startswith("linux"):
         return
     from scripts.native_validation import binaries
 
     files = [package / name for name, archs in binaries.scan(package).items() if archs]
     problems = [f"{f.relative_to(package)} must come from the user's system" for f in files if f.name in LINUX_SYSTEM_LIBRARIES]
+    problems += [f"{f.relative_to(package)} keeps programs of newer systems from starting" for f in files if f.name in LINUX_UNUSED_LIBRARIES]
     for prefix, limit in LINUX_LIMITS.items():
         name = "glibc " if prefix == "GLIBC" else f"{prefix}_"
         problems += [f"{name}{'.'.join(map(str, version))} is needed by {f.relative_to(package)}" for f, version in binaries.newest_version(files, prefix).items() if version > limit]
     if not problems:
         return
-    message = f"The package does not run on Ubuntu 22.04, the oldest supported system. {'; '.join(sorted(problems)[:20])}. Build it there, as release.yml does."
+    message = f"The package does not run on every supported Linux system. {'; '.join(sorted(problems)[:20])}. Build it on Ubuntu 22.04, the oldest one, as release.yml does."
     if release:
         raise RuntimeError(message)
     print(f"  WARNING: {message}")
