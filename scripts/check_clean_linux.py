@@ -1,9 +1,10 @@
-"""Install a Linux package in a plain distribution image and require that it opens its window and computes Clashscore.
+"""Install a Linux package in a plain image of a distribution and require that it opens its window and computes Clashscore.
 
     python scripts/check_clean_linux.py ubuntu:22.04 release/Eumbra-v0.3.6-linux-x64.deb release/Eumbra-v0.3.6-linux-x64.tar.gz --analyses
 
 A build machine has many libraries that users may lack. The image has none of them: a .deb gets only what it declares, a
-.tar.gz only the packages that README.md names. Needs Docker and Xvfb. The display runs outside the image, because
+.tar.gz only the libraries and data in LIBRARIES and SYSTEMS. Works with images that have apt-get, dnf, zypper or pacman; the .deb
+needs one with apt-get. Needs Docker and Xvfb. The display runs outside the image, because
 installing Xvfb inside would bring the libraries that are to be tested.
 
 --analyses also repeats 23 analyses of 1UBQ and 2HHB in the installed application and compares them with the reference values
@@ -29,6 +30,15 @@ sys.path[:0] = [str(REPO_ROOT), str(REPO_ROOT / "scripts"), str(REPO_ROOT / "pac
 import build as packaging_build  # noqa: E402  packaging/build.py
 import check_package  # noqa: E402
 
+# The libraries that the package expects from every distribution. RPM packages can be asked for by these names.
+LIBRARIES = ("libGL.so.1", "libEGL.so.1", "libgbm.so.1", "libstdc++.so.6", "libgcc_s.so.1", "libxcb.so.1", "libxcb-dri3.so.0")
+RPM = " ".join(f"'{name}()(64bit)'" for name in LIBRARIES) + " xkeyboard-config fontconfig"
+SYSTEMS = {  # `tools` is what the check itself needs in the image
+    "apt-get": dict(refresh="apt-get update -qq", install="apt-get install -y --no-install-recommends " + " ".join(packaging_build.DEB_DEPENDS), tools="", list="dpkg-query -W -f '${Package}\\n'"),
+    "dnf": dict(refresh="", install=f"dnf install -y --setopt=install_weak_deps=False {RPM} dejavu-sans-fonts", tools="dnf install -y tar gzip shadow-utils", list="rpm -qa --qf '%{NAME}\\n'"),
+    "zypper": dict(refresh="zypper --non-interactive refresh", install=f"zypper --non-interactive install --no-recommends {RPM} dejavu-fonts", tools="zypper --non-interactive install --no-recommends tar gzip shadow", list="rpm -qa --qf '%{NAME}\\n'"),
+    "pacman": dict(refresh="pacman -Syu --noconfirm --disable-sandbox", install="pacman -S --noconfirm --needed --disable-sandbox libglvnd mesa libxcb gcc-libs xkeyboard-config fontconfig ttf-dejavu", tools="", list="pacman -Qq"),
+}
 QT = "PyQt6/Qt6"
 WINDOW_FILES = (f"{QT}/plugins/platforms/libqxcb.so", f"{QT}/lib/libQt6WebEngineCore.so.6")
 
@@ -97,7 +107,7 @@ def compare_with_reference(name, start, program, folder, shared, prepared, log):
     return dict(problems=problems or ([] if good else ["different values"]), values=len(rows), identical=sum(r[-1] == "identical" for r in rows), tools=tools, comparison=rows)
 
 
-def check(image, package, display, shared=None, prepared=None):
+def check(image, package, display, shared=None, prepared=None, developer_image=False):
     name, deb = f"eumbra-clean-{uuid.uuid4().hex[:8]}", package.suffix == ".deb"
     target = "/package.deb" if deb else "/package.tar.gz"
     # The host's network reaches the display and, where one is set, a proxy on this computer.
@@ -106,20 +116,24 @@ def check(image, package, display, shared=None, prepared=None):
         *(["-v", f"{shared}:{shared}"] if prepared else []), image, "sleep", "infinity")
     try:
         inside = lambda script, **k: run("docker", "exec", "-e", "DEBIAN_FRONTEND=noninteractive", name, "sh", "-ec", script, **k).stdout  # noqa: E731
-        packages = "dpkg-query -W -f '${Package}\\n' | sort"
-        before = set(inside(packages).split())
-        inside("apt-get update -qq")
+        manager = inside(f"for m in {' '.join(SYSTEMS)}; do command -v $m >/dev/null && echo $m && break; done").strip()
+        system = SYSTEMS[manager]
+        for command in (system["refresh"], system["tools"]):
+            if command:
+                inside(command)
+        before = set(inside(system["list"]).split())
         if deb:
             inside("apt-get install -y --no-install-recommends /package.deb")
             program, resources = "/usr/bin/eumbra", f"{packaging_build.DEB_INSTALL_DIR}/_internal"
         else:
-            inside(f"apt-get install -y --no-install-recommends {' '.join(packaging_build.DEB_DEPENDS)}")
+            inside(system["install"])
             inside("mkdir /portable && tar -xzf /package.tar.gz -C /portable")
             program, resources = "/portable/Eumbra/Eumbra", "/portable/Eumbra/_internal"
         result = dict(image=image, package=package.name, system=inside(". /etc/os-release; echo $PRETTY_NAME; ldd --version | head -n 1").splitlines(),
-                      installed=sorted(set(inside(packages).split()) - before - {"eumbra"}), problems=[])
+                      installed=sorted(set(inside(system["list"]).split()) - before - {"eumbra"}), problems=[])
         compilers = inside("for c in gcc g++ cc c++ clang; do command -v $c || true; done").split()
-        if compilers:
+        result["compilers"] = compilers  # the application cannot find them: its PATH is empty
+        if compilers and not developer_image:
             result["problems"].append(f"the image has a compiler, so the test proves less: {compilers}")
         for path in WINDOW_FILES:
             lines = inside(f"LD_LIBRARY_PATH={resources} ldd {resources}/{path}").splitlines()
@@ -151,6 +165,7 @@ def main():
     ap.add_argument("image")
     ap.add_argument("packages", nargs="+", type=Path)
     ap.add_argument("--analyses", action="store_true", help="also compare 23 analyses with the scientific reference")
+    ap.add_argument("--developer-image", action="store_true", help="the image is known to contain a compiler")
     ap.add_argument("--report", type=Path)
     args = ap.parse_args()
     results = []
@@ -169,7 +184,7 @@ def main():
                 raise RuntimeError("Xvfb did not start")
             for package in args.packages:
                 try:
-                    results.append(check(args.image, package, f":{number}", shared, prepared))
+                    results.append(check(args.image, package, f":{number}", shared, prepared, args.developer_image))
                 except Exception as exc:
                     results.append(dict(image=args.image, package=package.name, problems=[f"{type(exc).__name__}: {exc}"]))
                 print(f"{package.name} in {args.image}: {'; '.join(results[-1]['problems']) or 'passed'}", flush=True)

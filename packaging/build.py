@@ -179,15 +179,16 @@ DEB_INSTALL_DIR = "/opt/eumbra"
 DEB_MIME_TYPE = "application/x-eumbra"
 # The oldest supported distribution is Ubuntu 22.04. Release packages are built there: a program runs on newer systems
 # than the one it was built on, not on older ones.
-LINUX_GLIBC, LINUX_GLIBCXX = (2, 35), (3, 4, 30)
+LINUX_LIMITS = {"GLIBC": (2, 35), "GLIBCXX": (3, 4, 30), "CXXABI": (1, 3, 13)}
 # Never packed (eumbra.spec). The system's graphics driver is loaded into the program and needs its own, newer versions of
 # these. With the copies from Ubuntu 22.04 the window does not open on Ubuntu 24.04.
 LINUX_SYSTEM_LIBRARIES = ("libgbm.so.1", "libstdc++.so.6", "libgcc_s.so.1")
 # What the package takes from the system: the libraries above and those that PyInstaller never copies (libgl1, libegl1,
-# libdrm2, libxcb1, libxcb-dri3-0). libxkbcommon-x11-0 also brings the keyboard tables. Without the configuration in
-# fontconfig-config, which brings a font, the window stays empty. The .tar.gz needs the same packages (README.md). libva and
-# libpulse are missing on purpose: only QtMultimedia needs them, which Eumbra does not use.
-DEB_DEPENDS = ("libgl1", "libegl1", "libgbm1", "libdrm2", "libstdc++6", "libgcc-s1", "libxcb1", "libxcb-dri3-0", "libxcb-cursor0", "libxkbcommon-x11-0", "fontconfig-config")
+# libxcb1, libxcb-dri3-0), the keyboard tables (xkb-data), and the font configuration, which brings a font. Without the
+# last one the window stays empty. All other distributions have the same libraries under other package names
+# (scripts/check_clean_linux.py). libva and libpulse are missing on purpose: only QtMultimedia needs them, which Eumbra
+# does not use.
+DEB_DEPENDS = ("libgl1", "libegl1", "libgbm1", "libstdc++6", "libgcc-s1", "libxcb1", "libxcb-dri3-0", "xkb-data", "fontconfig-config")
 DEB_DEFAULT_MAINTAINER = "Okan Logan Van Nieuwenhove <okanlogan@users.noreply.github.com>"
 
 DESKTOP_ENTRY = """[Desktop Entry]
@@ -475,13 +476,21 @@ def _ensure_unix_executables(dist_root: Path, exe_path: Path) -> None:
                 item.chmod(item.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
+def _plain_permissions(member: tarfile.TarInfo) -> tarfile.TarInfo:
+    """As in the .deb: owned by root, changed only by its owner, whatever the settings of the build machine are."""
+    member.uid = member.gid = 0
+    member.uname = member.gname = "root"
+    member.mode = 0o755 if member.isdir() or member.mode & stat.S_IXUSR else 0o644
+    return member
+
+
 def _create_archive(dist_root: Path, archive_path: Path) -> None:
     if archive_path.exists():
         archive_path.unlink()
 
     if archive_path.name.endswith(".tar.gz"):
         with tarfile.open(archive_path, "w:gz") as tf:
-            tf.add(dist_root, arcname="Eumbra", recursive=True)
+            tf.add(dist_root, arcname="Eumbra", recursive=True, filter=_plain_permissions)
         return
 
     app_bundle = dist_root.parent / "Eumbra.app"
@@ -530,8 +539,8 @@ def check_linux_baseline(package: Path, release: bool) -> None:
 
     files = [package / name for name, archs in binaries.scan(package).items() if archs]
     problems = [f"{f.relative_to(package)} must come from the user's system" for f in files if f.name in LINUX_SYSTEM_LIBRARIES]
-    for prefix, limit in (("GLIBC", LINUX_GLIBC), ("GLIBCXX", LINUX_GLIBCXX)):
-        name = "glibc " if prefix == "GLIBC" else "GLIBCXX_"
+    for prefix, limit in LINUX_LIMITS.items():
+        name = "glibc " if prefix == "GLIBC" else f"{prefix}_"
         problems += [f"{name}{'.'.join(map(str, version))} is needed by {f.relative_to(package)}" for f, version in binaries.newest_version(files, prefix).items() if version > limit]
     if not problems:
         return

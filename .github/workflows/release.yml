@@ -39,6 +39,9 @@ jobs:
               env:
                 QTWEBENGINE_DISABLE_SANDBOX: "1" # the image runs as root
                 AGENT_TOOLSDIRECTORY: /opt/image-tools # not the runner's Python, which is built for a newer Ubuntu
+                # HOME is a folder of the runner that belongs to another user. pip turns its cache off there and setup-python fails.
+                PIP_CACHE_DIR: /opt/image-cache/pip
+                NPM_CONFIG_CACHE: /opt/image-cache/npm
             python: "3.12.16"
             asset_label: linux-x64
             archive_glob: release/Eumbra-*-linux-x64.* # portable .tar.gz + .deb package
@@ -305,6 +308,58 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: clean-linux-${{ strategy.job-index }}
+          path: clean_linux.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # Distributions with other package systems, and rolling ones. They show whether the portable package depends on Debian.
+  # Their images change at any time, so a failure here is reported but does not hold up a release (publish does not need it).
+  other-linux:
+    name: Other Linux (${{ matrix.name }})
+    needs: build
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Fedora, image: "fedora:latest", options: "" }
+          - { name: Arch Linux, image: "archlinux:latest", options: "" }
+          - { name: openSUSE Leap, image: "opensuse/leap:latest", options: "" }
+          - { name: Linux Mint, image: "linuxmintd/mint22.3-amd64:latest", options: "--developer-image" }
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install the check's dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          pip install -r requirements.txt -c scripts/native_validation/constraints.txt
+
+      - name: Download the Linux packages
+        uses: actions/download-artifact@v7
+        with:
+          name: eumbra-linux-x64
+          path: release
+
+      - name: Portable package check (.tar.gz, with window, Clashscore and 23 analyses)
+        shell: bash
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          python scripts/check_clean_linux.py ${{ matrix.image }} "release/Eumbra-${TAG}-linux-x64.tar.gz" --analyses ${{ matrix.options }} --report clean_linux.json
+
+      - name: Upload the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: other-linux-${{ strategy.job-index }}
           path: clean_linux.json
           if-no-files-found: ignore
           retention-days: 14

@@ -43,7 +43,8 @@ Standalone structural bioinformatics desktop workbench. `APP_VERSION` is `0.3.6`
   - Desktop integration: `/usr/share/applications/eumbra.desktop` (`Exec=/usr/bin/eumbra %f`, `MimeType=application/x-eumbra;`), `/usr/share/mime/packages/eumbra.xml`, and hicolor 256/512 icons.
   - Modes are 0755 for dirs/executables (original exec bits such as `QtWebEngineProcess` / `USalign` are preserved) and 0644 for everything else.
   - `Depends` (`DEB_DEPENDS`) holds what the bundled Qt WebEngine takes from the system, plus `libc6 (>= …)`, measured from the packaged files. README.md names the same packages for the `.tar.gz`. `scripts/check_clean_linux.py` proves the list in a plain Ubuntu image.
-  - Release packages are built in the Ubuntu 22.04 image that all three workflows name with the same digest. It is the oldest supported system (glibc 2.35, GLIBCXX 3.4.30); `build.py --release` stops if a packaged file needs more. Never lower the declared version by hand, and never go back to a runner label such as `ubuntu-latest`.
+  - Release packages are built in the Ubuntu 22.04 image that all three workflows name with the same digest. It is the oldest supported system (glibc 2.35, GLIBCXX 3.4.30, CXXABI 1.3.13); `build.py --release` stops if a packaged file needs more. Never lower the declared version by hand, and never go back to a runner label such as `ubuntu-latest`.
+  - Eumbra is not an Ubuntu application: Ubuntu 22.04 is only the build environment. The `.tar.gz` is the general Linux x64 package, the `.deb` serves Debian-based systems. Add a system dependency only if a packaged file needs it (`readelf -d`) and PyInstaller cannot pack it, and name it in `LIBRARIES` of `scripts/check_clean_linux.py`, which finds it with every package manager. Never call a distribution supported without a passed check.
   - `libgbm.so.1`, `libstdc++.so.6` and `libgcc_s.so.1` stay out of the package (`eumbra.spec`, `LINUX_SYSTEM_LIBRARIES`): the user's graphics driver needs its own versions.
   - Qt's window plugin libraries (`libxcb-icccm4`, `libxcb-keysyms1`, `libxcb-shape0`, …) must be installed on the build machine; PyInstaller then copies them. Never add libva or libpulse: only QtMultimedia needs them, which Eumbra does not use.
   - There are no maintainer scripts: dpkg triggers in `desktop-file-utils`, `shared-mime-info` and `hicolor-icon-theme` refresh the caches.
@@ -79,7 +80,7 @@ Standalone structural bioinformatics desktop workbench. `APP_VERSION` is `0.3.6`
   - runs `check_package.py /usr/bin/eumbra --window`, then diffs `/opt/eumbra` before and after;
   - checks that `~/.local/share/eumbra` exists;
   - runs `dpkg -r eumbra` and asserts every installed path is gone;
-  - in the job `linux-packages`, installs the `.deb` and unpacks the `.tar.gz` in plain Ubuntu 22.04, 24.04, 26.04 and Debian 12 images, opens the window and compares 23 analyses with the scientific reference (`scripts/check_clean_linux.py --analyses`). `publish` waits for it.
+  - in the job `linux-packages`, installs the `.deb` and unpacks the `.tar.gz` in plain Ubuntu 22.04, 24.04, 26.04 and Debian 12 images, opens the window and compares 23 analyses with the scientific reference (`scripts/check_clean_linux.py --analyses`). `publish` waits for it. The job `other-linux` does the same with the `.tar.gz` on Fedora, Arch Linux, openSUSE Leap and Linux Mint; `publish` does not wait for it, because those images change at any time.
 
   On `macos-arm64` (`.dmg`), `release.yml`:
   - runs `hdiutil verify`, then attaches with `-nobrowse -readonly`;

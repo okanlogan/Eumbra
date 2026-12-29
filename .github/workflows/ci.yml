@@ -38,6 +38,9 @@ jobs:
               env:
                 QTWEBENGINE_DISABLE_SANDBOX: "1" # the image runs as root
                 AGENT_TOOLSDIRECTORY: /opt/image-tools # not the runner's Python, which is built for a newer Ubuntu
+                # HOME is a folder of the runner that belongs to another user. pip turns its cache off there and setup-python fails.
+                PIP_CACHE_DIR: /opt/image-cache/pip
+                NPM_CONFIG_CACHE: /opt/image-cache/npm
             python: "3.12.16"
             asset_label: linux-x64
             frozen_exe: dist/Eumbra/Eumbra

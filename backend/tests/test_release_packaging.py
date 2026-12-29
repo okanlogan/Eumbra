@@ -87,7 +87,7 @@ def test_release_checks_every_installer_before_the_release():
     for step in ("Installer check", "Debian package check", "Disk image check"):
         body = text[text.index(step):].split("\n      - name:")[0]
         assert "check_package.py" in body, step
-    linux = text[text.index("  linux-packages:"):text.index("  publish:")]
+    linux = text[text.index("  linux-packages:"):text.index("  other-linux:")]
     assert "needs: build" in linux and "scripts/check_clean_linux.py" in linux and "--analyses" in linux
     assert {"ubuntu:22.04", "ubuntu:24.04", "ubuntu:26.04", "debian:12"} == set(re.findall(r"image: (\S+)", linux))
     publish = text[text.index("  publish:"):]
@@ -274,7 +274,7 @@ def test_smoke_structure_has_clashes(tmp_path, monkeypatch):
 def test_deb_names_what_the_package_needs_from_the_system_and_nothing_else(build):
     names = {n for entry in build.DEB_DEPENDS for n in re.split(r"\s*\|\s*", entry)}
     assert not {n for n in names if n.startswith(("libva", "libpulse", "gstreamer", "gcc", "g++"))}
-    assert {"libgl1", "libegl1", "libxcb-dri3-0", "libgbm1", "libstdc++6", "libgcc-s1", "fontconfig-config"} <= names
+    assert names == {"libgl1", "libegl1", "libgbm1", "libstdc++6", "libgcc-s1", "libxcb1", "libxcb-dri3-0", "xkb-data", "fontconfig-config"}
     control = build._deb_control("0.3.6", 1, "T <t@example.org>")
     assert f"Depends: {', '.join(build.DEB_DEPENDS)}\n" in control
     assert "Depends: libc6 (>= 2.38), libgl1" in build._deb_control("0.3.6", 1, "T <t@example.org>", "2.38")
@@ -302,10 +302,10 @@ def test_glibc_check_knows_relative_relocations(build, tmp_path):
     assert build.required_glibc(tmp_path) == "2.36"
 
 
-@pytest.mark.parametrize("symbols, culprit", [(("GLIBC_2.38",), "glibc 2.38"), (("GLIBC_2.17", "GLIBCXX_3.4.32"), "GLIBCXX_3.4.32"), (("GLIBC_ABI_DT_RELR",), "glibc 2.36")])
+@pytest.mark.parametrize("symbols, culprit", [(("GLIBC_2.38",), "glibc 2.38"), (("GLIBC_2.17", "GLIBCXX_3.4.32"), "GLIBCXX_3.4.32"), (("GLIBC_ABI_DT_RELR",), "glibc 2.36"), (("CXXABI_1.3.14",), "CXXABI_1.3.14")])
 def test_release_build_stops_if_ubuntu_22_04_could_not_run_it(build, monkeypatch, tmp_path, capsys, symbols, culprit):
     monkeypatch.setattr(sys, "platform", "linux")
-    (tmp_path / "good").write_bytes(_elf("GLIBC_2.35", "GLIBCXX_3.4.30"))
+    (tmp_path / "good").write_bytes(_elf("GLIBC_2.35", "GLIBCXX_3.4.30", "CXXABI_1.3.13"))
     build.check_linux_baseline(tmp_path, release=True)
     assert capsys.readouterr().out == ""
     (tmp_path / "new.so").write_bytes(_elf(*symbols))
@@ -341,3 +341,50 @@ def test_linux_image_gets_its_own_python_before_the_first_use(name):
     setup = steps.index("actions/setup-python")
     assert not re.search(r"(?m)(^\s+|run: |\()(python|pip|pytest) ", steps[:setup])
     assert steps.index("apt-get install") < steps.index("actions/checkout") < setup
+
+
+@pytest.mark.parametrize("name", list(WORKFLOWS))
+def test_caches_of_the_linux_image_are_outside_the_mounted_home(name):
+    """GitHub mounts HOME from the runner, where another user owns it. pip then turns its cache off and setup-python fails."""
+    container = re.search(r"container:.*\n(\s+)image: ubuntu:22\.04@.*\n(?:\1.*\n)+", WORKFLOWS[name])[0]
+    for variable in ("PIP_CACHE_DIR", "NPM_CONFIG_CACHE"):
+        assert re.search(rf"\s{variable}: /opt/\S+", container), variable
+    assert "chmod" not in WORKFLOWS[name] and "--user" not in container
+
+
+def test_portable_package_is_checked_with_the_package_manager_of_the_distribution():
+    """The names of Debian packages mean nothing elsewhere, but the names of the libraries are the same."""
+    clean = _load(ROOT / "scripts" / "check_clean_linux.py")
+    assert set(clean.SYSTEMS) == {"apt-get", "dnf", "zypper", "pacman"}
+    for manager in ("dnf", "zypper"):
+        for library in clean.LIBRARIES:
+            assert f"'{library}()(64bit)'" in clean.SYSTEMS[manager]["install"]
+    import build as packaging_build
+
+    assert set(packaging_build.LINUX_SYSTEM_LIBRARIES) <= set(clean.LIBRARIES)
+    assert all(d in clean.SYSTEMS["apt-get"]["install"] for d in packaging_build.DEB_DEPENDS)
+
+
+def test_other_distributions_are_tested_but_do_not_hold_up_a_release():
+    text = WORKFLOWS["release"]
+    other = text[text.index("  other-linux:"):text.index("  publish:")]
+    assert "needs: build" in other and "check_clean_linux.py" in other and ".deb" not in other.split("Mint")[0]
+    assert "continue-on-error" not in text and "other-linux" not in text[text.index("  publish:"):]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no such permissions")
+def test_portable_archive_never_contains_files_that_everyone_can_change(build, tmp_path):
+    """The permissions and the owner must not depend on the machine that built the package."""
+    import tarfile
+
+    folder = tmp_path / "Eumbra"
+    (folder / "_internal").mkdir(parents=True)
+    for name, mode in (("Eumbra", 0o777), ("_internal/data.txt", 0o666), ("_internal/private.txt", 0o600)):
+        (folder / name).write_bytes(b"x")
+        (folder / name).chmod(mode)
+    (folder / "_internal").chmod(0o777)
+    build._create_archive(folder, tmp_path / "a.tar.gz")
+    with tarfile.open(tmp_path / "a.tar.gz") as tf:
+        found = {m.name: (oct(m.mode), m.uid, m.gid, m.uname) for m in tf.getmembers()}
+    program, data = ("0o755", 0, 0, "root"), ("0o644", 0, 0, "root")
+    assert found == {"Eumbra": program, "Eumbra/Eumbra": program, "Eumbra/_internal": program, "Eumbra/_internal/data.txt": data, "Eumbra/_internal/private.txt": data}
