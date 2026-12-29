@@ -64,7 +64,8 @@ Standalone structural bioinformatics desktop workbench. `APP_VERSION` is `0.3.6`
   - A legacy `config.json`/`bin` from `%APPDATA%\Eumbra` or `~/.local/share/Eumbra` is copied over once.
   - `eumbra._prepare_frozen_cwd()` moves an unsuitable cwd to `~/Documents`, or `~` when Documents is missing or not writable. Unsuitable means inside `_frozen_install_root()` (the `.app` bundle on macOS, symlinks resolved on Linux) or not writable (e.g. Finder's `/`). Relative `save` paths therefore never target the install dir; a writable cwd outside it is kept.
   - `Eumbra.exe <file>.eumbra` hands the path to the Workbench through `POST /api/sessions/launch-file`, which returns it once.
-  - `backend/tests/test_frozen_paths.py` covers these rules.
+  - The copy holds `_CONFIG_LOCK`, is atomic and never replaces an existing `config.json` (`backend/tests/test_config_migration.py`).
+  - `backend/tests/test_frozen_paths.py` covers these rules. `backend/tests/conftest.py` fails any test that leaves a `threading.Timer` running, because it would write into a later test's data folder.
 - CI: `.github/workflows/ci.yml` (push/PR to `main`) and `release.yml` (tags) build USalign, Reduce and Probe (`scripts/bundle_engines.py`), run pytest and the source `--smoke-test`, build with `packaging/build.py --release`, and run `scripts/check_package.py --window` on the frozen binary on Windows, Linux (`xvfb-run`) and macOS arm64. That script hides compilers and the build's data folder, requires a Clashscore from the packaged Reduce and Probe, and opens the real window (`--smoke`); `--smoke-test` alone does not notice a missing window library. On `win64`, `release.yml` also:
   - locates `ISCC.exe`, or installs Inno Setup with `choco`;
   - builds the installer;

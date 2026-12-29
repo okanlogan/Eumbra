@@ -596,6 +596,7 @@ def test_desktop_coordinator_console_popout_lifecycle(
         time.sleep(0.02)
     assert coord.console_window is None
     assert any("console:closed" in call for call in main_win.js_calls)
+    coord.close_child_windows()  # saves now what the closed window would have saved 0.25 s later
 
     # Reopening restores saved (x, y, width, height) and closing main window destroys child console cleanly
     coord2 = eumbra.DesktopCoordinator("http://127.0.0.1:8765/")

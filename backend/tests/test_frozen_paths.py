@@ -31,6 +31,10 @@ def frozen(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "executable", str(exe))
     monkeypatch.delenv("EUMBRA_DATA_DIR", raising=False)
     monkeypatch.delenv("CHERRY_DATA_DIR", raising=False)
+    # Without these a test that sets no folder of its own would use the real one of whoever runs it.
+    for name in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA"):
+        monkeypatch.setenv(name, str(tmp_path / "user"))
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
     config._DATA_DIR_CACHE.clear()
     yield install
     config._DATA_DIR_CACHE.clear()

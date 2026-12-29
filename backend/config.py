@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 APP_VERSION = "0.3.6"
 
@@ -69,33 +70,58 @@ def _legacy_data_dirs() -> list[Path]:
     return []
 
 
-def _migrate_legacy_data(data_dir: Path) -> None:
+def _is_other_folder(legacy: Path, data_dir: Path) -> bool:
+    """Whether `legacy` exists and is not `data_dir` itself.
+
+    Case-insensitive filesystems (default macOS/Windows) see `Eumbra` == `eumbra`: the settings are in place.
+    """
+    try:
+        return legacy.is_dir() and legacy.resolve() != data_dir.resolve() and not legacy.samefile(data_dir)
+    except OSError:
+        return False
+
+
+def _copy_if_absent(source: Path, target: Path) -> None:
+    """Copy a file so that `target` is either complete or absent, and never replaces one that is there."""
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.migrating")
+    try:
+        shutil.copy2(source, tmp)
+        try:
+            os.link(tmp, target)  # fails if another process has saved its settings meanwhile
+        except FileExistsError:
+            pass
+        except OSError:  # a file system without hard links
+            if not target.exists():
+                os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _migrate_legacy_data(data_dir: Path) -> bool:
     """One-time copy of config.json / bin/ from a pre-0.3.3 data folder.
 
     Windows used `%APPDATA%\\Eumbra` (Roaming) and Linux `~/.local/share/Eumbra` (capitalised).
     The old folder is left untouched; nothing is copied once the new config.json exists.
+    Returns False if the old settings could not be copied, so that the next call tries again.
     """
     if (data_dir / "config.json").exists():
-        return
-    import shutil
-
+        return True
     for legacy in _legacy_data_dirs():
-        try:
-            if not legacy.is_dir() or legacy.resolve() == data_dir.resolve():
-                continue
-            # Case-insensitive filesystems (default macOS/Windows) see `Eumbra` == `eumbra`.
-            if legacy.samefile(data_dir):
-                continue
-        except OSError:
+        if not _is_other_folder(legacy, data_dir):
             continue
         try:
-            if (legacy / "config.json").is_file():
-                shutil.copy2(legacy / "config.json", data_dir / "config.json")
             if (legacy / "bin").is_dir() and not (data_dir / "bin").exists():
                 shutil.copytree(legacy / "bin", data_dir / "bin", symlinks=True)
         except OSError:
-            pass
-        return
+            pass  # tools can be installed again
+        # Last, because its presence says that the migration is done.
+        try:
+            if (legacy / "config.json").is_file():
+                _copy_if_absent(legacy / "config.json", data_dir / "config.json")
+        except OSError:
+            return False
+        break
+    return True
 
 
 _DATA_DIR_CACHE: dict[str, Path] = {}
@@ -117,18 +143,21 @@ def get_data_dir() -> Path:
     if is_frozen():
         data_dir = _frozen_data_base() / _frozen_data_dir_name()
         key = str(data_dir)
-        cached = _DATA_DIR_CACHE.get(key)
-        if cached is not None:
-            return cached
-        try:
-            data_dir.mkdir(parents=True, exist_ok=True)
-            _migrate_legacy_data(data_dir)
-            _DATA_DIR_CACHE[key] = data_dir
-            return data_dir
-        except OSError:
-            fallback = Path(tempfile.gettempdir()) / "Eumbra"
-            fallback.mkdir(parents=True, exist_ok=True)
-            return fallback
+        # One thread migrates; the others wait, so that none sees (or saves over) half of the old settings.
+        with _CONFIG_LOCK:
+            cached = _DATA_DIR_CACHE.get(key)
+            if cached is not None:
+                return cached
+            try:
+                data_dir.mkdir(parents=True, exist_ok=True)
+                if _migrate_legacy_data(data_dir):
+                    _DATA_DIR_CACHE[key] = data_dir
+                return data_dir
+            except OSError:
+                pass
+        fallback = Path(tempfile.gettempdir()) / "Eumbra"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
     return Path(__file__).resolve().parent.parent
 
 
@@ -200,6 +229,8 @@ class AppConfig:
     console_window: dict[str, Any] = field(default_factory=dict)
     # Pop-out console window opacity on Windows (WinForms Form.Opacity), clamped to 0.3-1.0.
     console_opacity: float = 0.84
+    # Not a setting: config.json exists but could not be read, so these are only defaults.
+    unreadable: ClassVar[bool] = False
 
     def resolved_worker_count(self) -> int:
         if self.worker_count and self.worker_count > 0:
@@ -210,17 +241,32 @@ class AppConfig:
         return asdict(self)
 
 
+def _settings_file() -> Path:
+    """The config.json to read: the current one or, while it could not be copied, that of the earlier release."""
+    path = get_config_path()
+    if path.exists() or not is_frozen() or path.parent != _frozen_data_base() / _frozen_data_dir_name():
+        return path
+    for legacy in _legacy_data_dirs():
+        if _is_other_folder(legacy, path.parent) and (legacy / "config.json").is_file():
+            return legacy / "config.json"
+    return path
+
+
 def load_config() -> AppConfig:
     """Load config.json safely, returning defaults if missing or invalid."""
     with _CONFIG_LOCK:
-        path = get_config_path()
+        path = _settings_file()
         default_paths = {tool_id: "" for tool_id in TOOL_IDS}
         if not path.exists():
             return AppConfig(tool_paths=default_paths)
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return AppConfig(tool_paths=default_paths)
+            if not isinstance(raw, dict):
+                raise ValueError("config.json is not an object")
+        except (OSError, ValueError):
+            cfg = AppConfig(tool_paths=default_paths)
+            cfg.unreadable = True
+            return cfg
 
         merged_paths = dict(default_paths)
         raw_paths = raw.get("tool_paths")
@@ -257,6 +303,14 @@ def load_config() -> AppConfig:
         )
 
 
+def _set_aside(path: Path) -> None:
+    """Keep a config.json that could not be read, under a name that is still free."""
+    n = 1
+    while (backup := path.with_name(f"config.unreadable-{n}.json")).exists():
+        n += 1
+    path.rename(backup)
+
+
 def save_config(cfg: AppConfig) -> AppConfig:
     """Persist AppConfig atomically to config.json."""
     with _CONFIG_LOCK:
@@ -267,6 +321,9 @@ def save_config(cfg: AppConfig) -> AppConfig:
             json.dumps(cfg.to_dict(), indent=2, sort_keys=False) + "\n",
             encoding="utf-8",
         )
+        if cfg.unreadable and path.exists():
+            _set_aside(path)
+            cfg.unreadable = False
         tmp_path.replace(path)
         return cfg
 
