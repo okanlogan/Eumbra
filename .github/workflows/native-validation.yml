@@ -21,14 +21,23 @@ jobs:
   validate:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }} # empty: directly on the runner
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         include: # standard hosted runners only: free for public repositories
-          - { target: win-x64, runner: windows-latest }
-          - { target: linux-x64, runner: ubuntu-24.04 }
-          - { target: macos-arm64, runner: macos-15 }
+          - { target: win-x64, runner: windows-latest, container: "", python: "3.12" }
+          - target: linux-x64
+            runner: ubuntu-24.04
+            container: # the same fixed image as in release.yml
+              image: ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
+              options: --shm-size=1g --cap-add=SYS_ADMIN --cap-add=NET_ADMIN # the offline test blocks the network of the program
+              env:
+                QTWEBENGINE_DISABLE_SANDBOX: "1" # the image runs as root
+                AGENT_TOOLSDIRECTORY: /opt/image-tools # not the runner's Python, which is built for a newer Ubuntu
+            python: "3.12.16"
+          - { target: macos-arm64, runner: macos-15, container: "", python: "3.12" }
     defaults:
       run:
         shell: bash
@@ -38,13 +47,25 @@ jobs:
       EUMBRA_DATA_DIR: ${{ github.workspace }}/.native_validation/data
       NATIVE_RUNNER_LABEL: ${{ matrix.runner }}
     steps:
+      # The Linux image is empty. PyInstaller copies the libraries that Qt's window needs from it into the package: without
+      # them the packaged application cannot open a window, and packaging/build.py --release stops. PyInstaller also warns about
+      # libva and libpulse: only QtMultimedia needs them, which Eumbra does not use.
+      - name: Install Linux build tools and desktop libraries
+        if: runner.os == 'Linux'
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y git ca-certificates curl xz-utils zstd lsb-release gcc g++ xvfb xauth iproute2 libgl1 libegl1 libgtk-3-0 libnss3 libxtst6 libasound2 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0
+          git config --global --add safe.directory '*'
+
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
 
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
           cache: pip
           cache-dependency-path: |
             requirements.txt
@@ -58,15 +79,6 @@ jobs:
 
       - name: Platform and architecture
         run: python scripts/native_validation/run.py platform
-
-      # PyInstaller copies the libraries that Qt's window plugin (libqxcb.so) needs from this machine into the package.
-      # Without icccm, keysyms and shape the packaged application cannot open a window. PyInstaller also warns about libva
-      # and libpulse: only QtMultimedia needs them, which Eumbra does not use.
-      - name: Linux desktop libraries
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y g++ xvfb libgl1 libegl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libgtk-3-0
 
       - name: Python packages
         run: |

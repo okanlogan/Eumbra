@@ -131,10 +131,19 @@ def missing_window_libraries(resources):
     return found
 
 
+def newest_version(paths, prefix):
+    """{file: newest version} of the symbol versions with this prefix, such as GLIBC or GLIBCXX, that the files name."""
+    found = {}
+    for path in paths:
+        data = Path(path).read_bytes()
+        versions = [tuple(int(n) for n in v.split(b".")) for v in re.findall(rb"\b" + prefix.encode() + rb"_(\d+(?:\.\d+)+)", data)]
+        if prefix == "GLIBC" and b"GLIBC_ABI_DT_RELR" in data:  # relative relocations, which older versions cannot load
+            versions.append((2, 36))
+        if versions:
+            found[path] = max(versions)
+    return found
+
+
 def oldest_glibc(paths):
     """The newest GLIBC symbol version that any of the files needs: the oldest distribution they can run on."""
-    newest = (0, 0)
-    for path in paths:
-        for a, b in re.findall(rb"GLIBC_(\d+)\.(\d+)", Path(path).read_bytes()):
-            newest = max(newest, (int(a), int(b)))
-    return ".".join(map(str, newest))
+    return ".".join(map(str, max(newest_version(paths, "GLIBC").values(), default=(0, 0))[:2]))

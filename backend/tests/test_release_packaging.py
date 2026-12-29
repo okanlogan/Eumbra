@@ -18,8 +18,9 @@ if str(ROOT) not in sys.path:
 from backend.engines import molprobity as mp  # noqa: E402
 from backend.engines import usalign_distribution as us  # noqa: E402
 
-WORKFLOWS = {name: (ROOT / ".github" / "workflows" / f"{name}.yml").read_text(encoding="utf-8") for name in ("ci", "release", "native-validation")}
+WORKFLOWS = {name: re.sub(r"(?m)^\s*#.*\n", "", (ROOT / ".github" / "workflows" / f"{name}.yml").read_text(encoding="utf-8")) for name in ("ci", "release", "native-validation")}  # without comments
 WINDOW_PLUGIN = {"libxcb-cursor0", "libxcb-icccm4", "libxcb-keysyms1", "libxcb-shape0", "libxkbcommon-x11-0"}
+WEB_ENGINE = {"libnss3", "libxtst6", "libasound2"}
 EXE = ".exe" if sys.platform == "win32" else ""
 
 
@@ -53,11 +54,22 @@ def _molprobity_folder(folder):
 # -- Workflows --------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("name", ["ci", "release"])
-def test_workflow_installs_the_libraries_of_the_qt_window_plugin_and_no_multimedia(name):
-    installed = {p for line in re.findall(r"apt-get install -y ([a-z].+)", WORKFLOWS[name]) for p in line.split()}
-    assert WINDOW_PLUGIN <= installed
-    assert not {p for p in installed if p.startswith(("libva", "libpulse", "libasound", "gstreamer", "libavcodec"))}
+@pytest.mark.parametrize("name", list(WORKFLOWS))
+def test_workflow_installs_the_libraries_of_the_qt_window_and_no_multimedia(name):
+    installed = {p for block in re.findall(r"apt-get install -y (.+)", WORKFLOWS[name]) for p in block.split()}
+    assert WINDOW_PLUGIN | WEB_ENGINE <= installed
+    assert not {p for p in installed if p.startswith(("libva", "libpulse", "gstreamer", "libavcodec"))}
+
+
+@pytest.mark.parametrize("name", list(WORKFLOWS))
+def test_linux_package_is_built_in_one_fixed_ubuntu_22_04(name):
+    """A moving label such as ubuntu-latest raises the glibc that the package needs, without any change of the code."""
+    text = WORKFLOWS[name]
+    images = set(re.findall(r"image: (ubuntu\S+@sha256:[0-9a-f]{64})", text))
+    assert len(images) == 1 and images.pop().startswith("ubuntu:22.04@")
+    assert len({i for w in WORKFLOWS.values() for i in re.findall(r"image: (ubuntu\S+@\S+)", w)}) == 1
+    assert "container: ${{ matrix.container }}" in text and "ubuntu-latest" not in text and "ubuntu-22.04" not in text
+    assert re.search(r'RUNNER_OS.*Linux.*\n(?:.*\n){0,3}.*constraints\.txt', text) or name == "native-validation"
 
 
 @pytest.mark.parametrize("name", ["ci", "release"])
@@ -70,20 +82,22 @@ def test_workflow_builds_all_engines_and_a_release_package(name):
     assert text.index("bundle_engines.py") < text.index("packaging/build.py") < text.index("check_package.py")
 
 
-def test_release_checks_every_installer_and_a_clean_linux_before_the_upload():
+def test_release_checks_every_installer_before_the_release():
     text = WORKFLOWS["release"]
-    upload = text.index("Upload platform release artifact")
     for step in ("Installer check", "Debian package check", "Disk image check"):
         body = text[text.index(step):].split("\n      - name:")[0]
         assert "check_package.py" in body, step
-    assert text.index("scripts/check_clean_linux.py") < upload
-    assert re.search(r"publish:.*\n(.*\n){0,3}\s+needs: build\n\s+if: startsWith\(github\.ref, 'refs/tags/v'\)", text)
+    linux = text[text.index("  linux-packages:"):text.index("  publish:")]
+    assert "needs: build" in linux and "scripts/check_clean_linux.py" in linux and "--analyses" in linux
+    assert {"ubuntu:22.04", "ubuntu:24.04", "ubuntu:26.04", "debian:12"} == set(re.findall(r"image: (\S+)", linux))
+    publish = text[text.index("  publish:"):]
+    assert "needs: [build, linux-packages]" in publish and "if: startsWith(github.ref, 'refs/tags/v')" in publish
 
 
 @pytest.mark.parametrize("name", ["ci", "release"])
 def test_workflow_uses_free_standard_runners(name):
     runners = set(re.findall(r"(?:runs-on|- os): ([\w.-]+)", WORKFLOWS[name]))
-    assert runners <= {"windows-latest", "ubuntu-latest", "macos-latest"}
+    assert runners <= {"windows-latest", "ubuntu-24.04", "macos-latest"}
     assert "continue-on-error" not in WORKFLOWS[name]
 
 
@@ -231,8 +245,9 @@ def test_window_check_requires_the_interface_and_loaded_structures(check):
 def test_checked_program_sees_no_compiler_and_no_earlier_data(check, monkeypatch, tmp_path):
     monkeypatch.setenv("PYTHONPATH", "/somewhere")
     monkeypatch.setenv("EUMBRA_DATA_DIR", "/has/reduce/from/the/build")
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/python/of/the/build/lib")
     env = check.environment(tmp_path, default_data=False)
-    assert env["EUMBRA_DATA_DIR"] == str(tmp_path) and "PYTHONPATH" not in env
+    assert env["EUMBRA_DATA_DIR"] == str(tmp_path) and not {"PYTHONPATH", "LD_LIBRARY_PATH"} & set(env)
     assert not any(shutil.which(name, path=env["PATH"]) for name in ("gcc", "g++", "cc", "c++", "clang", "clang++"))
     assert "EUMBRA_DATA_DIR" not in check.environment(tmp_path, default_data=True)
 
@@ -259,7 +274,7 @@ def test_smoke_structure_has_clashes(tmp_path, monkeypatch):
 def test_deb_names_what_the_package_needs_from_the_system_and_nothing_else(build):
     names = {n for entry in build.DEB_DEPENDS for n in re.split(r"\s*\|\s*", entry)}
     assert not {n for n in names if n.startswith(("libva", "libpulse", "gstreamer", "gcc", "g++"))}
-    assert {"libgl1", "libegl1", "libxcb-dri3-0", "fontconfig-config"} <= names
+    assert {"libgl1", "libegl1", "libxcb-dri3-0", "libgbm1", "libstdc++6", "libgcc-s1", "fontconfig-config"} <= names
     control = build._deb_control("0.3.6", 1, "T <t@example.org>")
     assert f"Depends: {', '.join(build.DEB_DEPENDS)}\n" in control
     assert "Depends: libc6 (>= 2.38), libgl1" in build._deb_control("0.3.6", 1, "T <t@example.org>", "2.38")
@@ -274,3 +289,55 @@ def test_deb_asks_for_the_glibc_its_programs_need(build, tmp_path):
     assert build.required_glibc(tmp_path) == "2.38"
     (tmp_path / "a").unlink()
     assert build.required_glibc(tmp_path) == ""
+
+
+def _elf(*symbols):
+    header = b"\x7fELF\x02\x01\x01" + bytes(9) + (2).to_bytes(2, "little") + (62).to_bytes(2, "little") + bytes(44)
+    return header + b"\0".join(s.encode() for s in symbols) + b"\0"
+
+
+def test_glibc_check_knows_relative_relocations(build, tmp_path):
+    """Such a file starts only with glibc 2.36, although all its functions are older."""
+    (tmp_path / "a").write_bytes(_elf("GLIBC_2.17", "GLIBC_ABI_DT_RELR"))
+    assert build.required_glibc(tmp_path) == "2.36"
+
+
+@pytest.mark.parametrize("symbols, culprit", [(("GLIBC_2.38",), "glibc 2.38"), (("GLIBC_2.17", "GLIBCXX_3.4.32"), "GLIBCXX_3.4.32"), (("GLIBC_ABI_DT_RELR",), "glibc 2.36")])
+def test_release_build_stops_if_ubuntu_22_04_could_not_run_it(build, monkeypatch, tmp_path, capsys, symbols, culprit):
+    monkeypatch.setattr(sys, "platform", "linux")
+    (tmp_path / "good").write_bytes(_elf("GLIBC_2.35", "GLIBCXX_3.4.30"))
+    build.check_linux_baseline(tmp_path, release=True)
+    assert capsys.readouterr().out == ""
+    (tmp_path / "new.so").write_bytes(_elf(*symbols))
+    with pytest.raises(RuntimeError, match=f"{re.escape(culprit)}.*new.so"):
+        build.check_linux_baseline(tmp_path, release=True)
+    build.check_linux_baseline(tmp_path, release=False)
+    assert "new.so" in capsys.readouterr().out
+    monkeypatch.setattr(sys, "platform", "darwin")
+    build.check_linux_baseline(tmp_path, release=True)
+
+
+def test_package_takes_driver_interface_and_cpp_runtime_from_the_system(build):
+    """Copies from Ubuntu 22.04 are older than the graphics drivers of newer systems need, and the window does not open there."""
+    spec = (ROOT / "packaging" / "eumbra.spec").read_text(encoding="utf-8")
+    excluded = set(re.findall(r'"(lib[\w+-]+\.so\.\d+)"', spec))
+    assert excluded == {"libgbm.so.1", "libstdc++.so.6", "libgcc_s.so.1"} == set(build.LINUX_SYSTEM_LIBRARIES)
+
+
+def test_release_build_stops_if_a_system_library_was_packed(build, monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, "platform", "linux")
+    (tmp_path / "_internal").mkdir()
+    (tmp_path / "_internal" / "libstdc++.so.6").write_bytes(_elf("GLIBC_2.34"))
+    with pytest.raises(RuntimeError, match="libstdc"):
+        build.check_linux_baseline(tmp_path, release=True)
+
+
+@pytest.mark.parametrize("name", list(WORKFLOWS))
+def test_linux_image_gets_its_own_python_before_the_first_use(name):
+    """The runner shows the image its own tool folder, with a Python of the same version that needs a newer glibc."""
+    text = WORKFLOWS[name]
+    assert re.search(r"container:.*\n\s+image: ubuntu:22\.04@.*\n(?:.*\n){0,4}\s+AGENT_TOOLSDIRECTORY: /opt/", text)
+    steps = text[text.index("    steps:"):]
+    setup = steps.index("actions/setup-python")
+    assert not re.search(r"(?m)(^\s+|run: |\()(python|pip|pytest) ", steps[:setup])
+    assert steps.index("apt-get install") < steps.index("actions/checkout") < setup

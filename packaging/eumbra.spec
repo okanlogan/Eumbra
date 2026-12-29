@@ -144,6 +144,10 @@ a = Analysis(
     noarchive=False,
 )
 
+if is_linux:  # the reason is in build.py, LINUX_SYSTEM_LIBRARIES
+    system_libraries = {"libgbm.so.1", "libstdc++.so.6", "libgcc_s.so.1"}
+    a.binaries = [entry for entry in a.binaries if Path(entry[0]).name not in system_libraries]
+
 pyz = PYZ(a.pure)
 
 exe_icon = (

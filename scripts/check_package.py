@@ -57,7 +57,7 @@ def window_problems(result):
 
 
 def environment(data, default_data):
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("PYTHON", "EUMBRA_")) and k.upper() != "PATH"}
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("PYTHON", "EUMBRA_", "LD_LIBRARY_PATH")) and k.upper() != "PATH"}
     if not default_data:
         env["EUMBRA_DATA_DIR"] = str(data)
     windows = Path(os.environ.get("SystemRoot", r"C:\Windows"))

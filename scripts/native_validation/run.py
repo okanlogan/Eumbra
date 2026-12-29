@@ -184,15 +184,9 @@ def micromamba():
     return str(target)
 
 
-def step_tools(args):
-    import binaries
-    from backend.engines import molprobity, usalign_distribution as us
-    from backend.engines.dssp import DSSP_VERSION, resolve_dssp
-    from scripts.bundle_engines import bundle
-    from scripts.install_dssp import PACKAGES
+def mkdssp():
+    from backend.engines.dssp import resolve_dssp
 
-    bundled = bundle(print)
-    usalign = bundled / f"USalign{EXE}"
     if resolve_dssp().executable is None:
         call(sys.executable, ROOT / "scripts" / "install_dssp.py", "--manager", micromamba())
     else:
@@ -200,6 +194,19 @@ def step_tools(args):
     dssp = resolve_dssp()
     if dssp.executable is None:
         raise Failed("mkdssp is not available")
+    return dssp
+
+
+def step_tools(args):
+    import binaries
+    from backend.engines import molprobity, usalign_distribution as us
+    from backend.engines.dssp import DSSP_VERSION
+    from scripts.bundle_engines import bundle
+    from scripts.install_dssp import PACKAGES
+
+    bundled = bundle(print)
+    usalign = bundled / f"USalign{EXE}"
+    dssp = mkdssp()
     compiler = output("g++", "--version")[1].splitlines()[:1]
     package = next(v for k, v in PACKAGES.items() if k[0] == sys.platform)
 
@@ -442,18 +449,66 @@ def loaded_libraries(pid, folder):
                 loaders=sorted(n for n in found if "loader" in n.lower()))
 
 
+def analyses(base, panel, scratch=None):
+    """Repeat analyses of the scientific check in a running application. The files must have the same path for both sides."""
+    import httpx
+
+    got = {}
+    with httpx.Client(base_url=base, timeout=300, trust_env=False) as client:
+        def ok(r):
+            r.raise_for_status()
+            return r.json()
+
+        for code in ("1UBQ", "2HHB"):
+            sid = ok(client.post("/api/editor/open", json={"path": str(panel / f"{code.lower()}.cif.gz")}))["session_id"]
+            r = ok(client.get(f"/api/analysis/{sid}/ramachandran"))
+            got.update({f"{code}/rama.favored": r["favored_count"], f"{code}/rama.allowed": r["allowed_count"], f"{code}/rama.outliers": r["outlier_count"]})
+            r = ok(client.get(f"/api/analysis/{sid}/secondary-structure"))
+            got.update({f"{code}/dssp.status": r["ss_method"]["status"], f"{code}/dssp.version": r["ss_method"].get("version"), f"{code}/dssp.H": sum(x["ss"] == "H" for x in r["residues"])})
+            r = ok(client.post(f"/api/analysis/{sid}/clashes", json={"method": "all_atom"}))["summary"]
+            got.update({f"{code}/clashscore.score": r["clashscore"], f"{code}/clashscore.clashes": r.get("clashscore_clashes")})
+            got[f"{code}/sasa.complex"] = float(ok(client.post(f"/api/editor/{sid}/sasa", json={}))["complex"])
+            got[f"{code}/hbonds.count"] = ok(client.post(f"/api/analysis/{sid}/hbonds", json={}))["summary"]["count"]
+        tools = {t["id"]: t["path"] for t in ok(client.get("/api/tools"))["tools"] if t["id"] in ("probe", "reduce", "dssp")}
+        with tempfile.TemporaryDirectory(dir=scratch, ignore_cleanup_errors=True) as td:  # the pair usalign/2HHB/permuted
+            sys.path.insert(0, str(HERE))
+            import cases
+            from backend.core.structure_io import load_structure_bytes
+
+            td = Path(td)
+            td.chmod(0o755)  # the application may run as another user
+            for code in ("1UBQ", "2HHB"):
+                full = load_structure_bytes(gzip.decompress((panel / f"{code.lower()}.cif.gz").read_bytes()), f"{code}.cif").gemmi_structure
+                list(cases.lddt_cases(code, full, td))
+            foreign = cases.protein(td / "1UBQ.native.cif")[0]["A"].clone()
+            _, native, model, _ = next(c for c in cases.mapping_cases("2HHB", td / "2HHB.native.cif", foreign, td) if c[0] == "2HHB/permuted")
+            pair = td / "pair"
+            pair.mkdir()
+            shutil.copy(native, pair / "2HHB.cif")
+            shutil.copy(model, pair / "fold_2hhb_model_0.cif")
+            job = ok(client.post("/api/batch", json={"source_type": "files", "paths": [str(pair / "2HHB.cif"), str(pair / "fold_2hhb_model_0.cif")], "run_async": False, "metrics": ["tm", "lddt"]}))["job_id"]
+            result = ok(client.get(f"/api/jobs/{job}"))["results"][0]
+            got.update({"usalign/2HHB/permuted/usalign.tm": result["complex_tm"], "usalign/2HHB/permuted/usalign.map": result["tm_chain_mapping"], "usalign/2HHB/permuted/usalign.rmsd": round(result["complex_rmsd"], 6)})
+    return got, tools
+
+
+def compare_analyses(got):
+    import compare
+
+    reference = json.loads((HERE / "reference.json").read_text(encoding="utf-8"))["values"]
+    rows = compare.compare({k: reference[k] for k in got}, got)
+    return compare.summary(rows)["ok"], [list(r) for r in rows]
+
+
 def packaged_analyses(args, program):
     """Start the packaged application normally, find its local server, and repeat analyses of the scientific check."""
     import httpx
     import psutil
 
-    import compare
-
-    reference = json.loads((HERE / "reference.json").read_text(encoding="utf-8"))["values"]
     env = frozen_env(args, "app")
     log = open(args.out / "packaged_app.log", "wb")
     process = subprocess.Popen([str(c) for c in display(program)], env=env, cwd=tempfile.gettempdir(), stdout=log, stderr=log, start_new_session=not WIN)
-    got, base = {}, None
+    base = None
     try:
         deadline = time.time() + 120
         while not base and time.time() < deadline and process.poll() is None:
@@ -465,44 +520,11 @@ def packaged_analyses(args, program):
                             base = f"http://127.0.0.1:{c.laddr.port}"
         if not base:
             return dict(ok=False, error=f"no local server, exit code {process.poll()}", output=(args.out / "packaged_app.log").read_text(errors="replace")[-1500:])
-        with httpx.Client(base_url=base, timeout=300, trust_env=False) as client:
-            def ok(r):
-                r.raise_for_status()
-                return r.json()
-
-            for code in ("1UBQ", "2HHB"):
-                sid = ok(client.post("/api/editor/open", json={"path": str(WORK / "panel" / f"{code.lower()}.cif.gz")}))["session_id"]
-                r = ok(client.get(f"/api/analysis/{sid}/ramachandran"))
-                got.update({f"{code}/rama.favored": r["favored_count"], f"{code}/rama.allowed": r["allowed_count"], f"{code}/rama.outliers": r["outlier_count"]})
-                r = ok(client.get(f"/api/analysis/{sid}/secondary-structure"))
-                got.update({f"{code}/dssp.status": r["ss_method"]["status"], f"{code}/dssp.version": r["ss_method"].get("version"), f"{code}/dssp.H": sum(x["ss"] == "H" for x in r["residues"])})
-                r = ok(client.post(f"/api/analysis/{sid}/clashes", json={"method": "all_atom"}))["summary"]
-                got.update({f"{code}/clashscore.score": r["clashscore"], f"{code}/clashscore.clashes": r.get("clashscore_clashes")})
-                got[f"{code}/sasa.complex"] = float(ok(client.post(f"/api/editor/{sid}/sasa", json={}))["complex"])
-                got[f"{code}/hbonds.count"] = ok(client.post(f"/api/analysis/{sid}/hbonds", json={}))["summary"]["count"]
-            tools = {t["id"]: t["path"] for t in ok(client.get("/api/tools"))["tools"] if t["id"] in ("probe", "reduce", "dssp")}
-            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:  # the pair usalign/2HHB/permuted
-                sys.path.insert(0, str(HERE))
-                import cases
-                from backend.core.structure_io import load_structure_bytes
-
-                td = Path(td)
-                for code in ("1UBQ", "2HHB"):
-                    full = load_structure_bytes(gzip.decompress((WORK / "panel" / f"{code.lower()}.cif.gz").read_bytes()), f"{code}.cif").gemmi_structure
-                    list(cases.lddt_cases(code, full, td))
-                foreign = cases.protein(td / "1UBQ.native.cif")[0]["A"].clone()
-                _, native, model, _ = next(c for c in cases.mapping_cases("2HHB", td / "2HHB.native.cif", foreign, td) if c[0] == "2HHB/permuted")
-                pair = td / "pair"
-                pair.mkdir()
-                shutil.copy(native, pair / "2HHB.cif")
-                shutil.copy(model, pair / "fold_2hhb_model_0.cif")
-                job = ok(client.post("/api/batch", json={"source_type": "files", "paths": [str(pair / "2HHB.cif"), str(pair / "fold_2hhb_model_0.cif")], "run_async": False, "metrics": ["tm", "lddt"]}))["job_id"]
-                result = ok(client.get(f"/api/jobs/{job}"))["results"][0]
-                got.update({"usalign/2HHB/permuted/usalign.tm": result["complex_tm"], "usalign/2HHB/permuted/usalign.map": result["tm_chain_mapping"], "usalign/2HHB/permuted/usalign.rmsd": round(result["complex_rmsd"], 6)})
+        got, tools = analyses(base, WORK / "panel")
         loaded = loaded_libraries(process.pid, program.parents[1] if MAC else program.parent)
-        rows = compare.compare({k: reference[k] for k in got}, got)
+        good, rows = compare_analyses(got)
         own = all(Path(tools[t]).resolve().is_relative_to(program.parents[1].resolve()) for t in ("probe", "reduce"))
-        return dict(ok=compare.summary(rows)["ok"] and own and not loaded.get("wrong"), loaded_libraries=loaded, window_process_alive=process.poll() is None, tools=tools, probe_and_reduce_from_package=own, comparison=[list(r) for r in rows])
+        return dict(ok=good and own and not loaded.get("wrong"), loaded_libraries=loaded, window_process_alive=process.poll() is None, tools=tools, probe_and_reduce_from_package=own, comparison=rows)
     finally:
         with contextlib.suppress(psutil.Error):
             for p in [*psutil.Process(process.pid).children(recursive=True), psutil.Process(process.pid)]:
@@ -528,10 +550,11 @@ def offline(args, program):
     if output(sys.executable, "-c", CONNECT)[0] != 0:
         return dict(status="not_run", reason="this computer has no direct connection to block, so the test would prove nothing")
     if LINUX:
-        if output("sudo", "-n", "true")[0] != 0:
+        sudo = [] if os.getuid() == 0 else ["sudo", "-n", "--preserve-env"]
+        if sudo and output("sudo", "-n", "true")[0] != 0:
             return dict(status="not_run", reason="needs sudo without a password for a network namespace")
         script = 'ip link set lo up && exec setpriv --reuid "$1" --regid "$2" --clear-groups "${@:3}"'
-        prefix = ["sudo", "-n", "--preserve-env", "unshare", "-n", "bash", "-c", script, "_", str(os.getuid()), str(os.getgid())]
+        prefix = [*sudo, "unshare", "-n", "bash", "-c", script, "_", str(os.getuid()), str(os.getgid())]
         control = output(*prefix, sys.executable, "-c", CONNECT)[0]
         result = smoke(args, program, "offline", prefix)
         method = "empty network namespace (unshare -n)"

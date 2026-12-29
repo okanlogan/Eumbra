@@ -1,3 +1,6 @@
+# Linux packages are built in a fixed Ubuntu 22.04 image, the oldest supported system: a program needs at least the glibc of
+# the system it was built on. A runner label cannot give that. ubuntu-latest moves to newer systems, and GitHub removes the
+# ubuntu-22.04 runner in April 2027.
 name: CI
 
 on:
@@ -18,17 +21,29 @@ jobs:
   test:
     name: Test & smoke (${{ matrix.asset_label }})
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }} # empty: directly on the runner
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
+            container: ""
+            python: "3.12"
             asset_label: win64
             frozen_exe: dist/Eumbra/Eumbra.exe
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
+            container:
+              image: ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
+              options: --shm-size=1g
+              env:
+                QTWEBENGINE_DISABLE_SANDBOX: "1" # the image runs as root
+                AGENT_TOOLSDIRECTORY: /opt/image-tools # not the runner's Python, which is built for a newer Ubuntu
+            python: "3.12.16"
             asset_label: linux-x64
             frozen_exe: dist/Eumbra/Eumbra
           - os: macos-latest # Apple Silicon (arm64)
+            container: ""
+            python: "3.12"
             asset_label: macos-arm64
             frozen_exe: dist/Eumbra.app/Contents/MacOS/Eumbra
 
@@ -37,6 +52,18 @@ jobs:
       PYTHONUTF8: "1"
 
     steps:
+      # The Linux image is empty. PyInstaller copies the libraries that Qt's window needs from it into the package: without
+      # them the packaged application cannot open a window, and packaging/build.py --release stops. PyInstaller also warns about
+      # libva and libpulse: only QtMultimedia needs them, which Eumbra does not use.
+      - name: Install Linux build tools and desktop libraries
+        if: runner.os == 'Linux'
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y git ca-certificates curl xz-utils zstd lsb-release gcc g++ xvfb xauth libgl1 libegl1 libgtk-3-0 libnss3 libxtst6 libasound2 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0
+          git config --global --add safe.directory '*'
+
       - name: Checkout repository
         uses: actions/checkout@v5
 
@@ -50,25 +77,18 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
           cache: "pip"
-
-      # PyInstaller copies the libraries of Qt's window plugin (libqxcb.so) from this machine into the package. Without
-      # icccm, keysyms and shape the packaged application cannot open a window. PyInstaller also warns about libva and
-      # libpulse: only QtMultimedia needs them, which Eumbra does not use.
-      - name: Install Linux desktop runtime dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y g++ xvfb libgl1 libegl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libgtk-3-0
 
       - name: Install Python dependencies
         shell: bash
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
           if [[ "${RUNNER_OS}" == "Linux" ]]; then
-            pip install qtpy PyQt6 PyQt6-WebEngine
+            # Fixed versions, the ones the scientific reference was made with. A newer Qt can need a newer glibc.
+            pip install -r requirements.txt qtpy PyQt6 PyQt6-WebEngine -c scripts/native_validation/constraints.txt
+          else
+            pip install -r requirements.txt
           fi
 
       # The package must work without a compiler on the user's computer, so all programs are built here from pinned source.

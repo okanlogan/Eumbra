@@ -177,11 +177,17 @@ def build_macos_dmg(tag: str, app_bundle: Path, release_dir: Path, work_dir: Pat
 DEB_PACKAGE = "eumbra"
 DEB_INSTALL_DIR = "/opt/eumbra"
 DEB_MIME_TYPE = "application/x-eumbra"
-# What the bundled Qt WebEngine takes from the system. PyInstaller never copies the graphics driver interface
-# (libgl1, libegl1, libdrm2) and libxcb1, libxcb-dri3-0; libxkbcommon-x11-0 also brings the keyboard tables. Without the
-# configuration in fontconfig-config, which brings a font, the window stays empty. The .tar.gz needs the same packages
-# (README.md). libva and libpulse are missing on purpose: only QtMultimedia needs them, which Eumbra does not use.
-DEB_DEPENDS = ("libgl1", "libegl1", "libdrm2", "libxcb1", "libxcb-dri3-0", "libxcb-cursor0", "libxkbcommon-x11-0", "fontconfig-config")
+# The oldest supported distribution is Ubuntu 22.04. Release packages are built there: a program runs on newer systems
+# than the one it was built on, not on older ones.
+LINUX_GLIBC, LINUX_GLIBCXX = (2, 35), (3, 4, 30)
+# Never packed (eumbra.spec). The system's graphics driver is loaded into the program and needs its own, newer versions of
+# these. With the copies from Ubuntu 22.04 the window does not open on Ubuntu 24.04.
+LINUX_SYSTEM_LIBRARIES = ("libgbm.so.1", "libstdc++.so.6", "libgcc_s.so.1")
+# What the package takes from the system: the libraries above and those that PyInstaller never copies (libgl1, libegl1,
+# libdrm2, libxcb1, libxcb-dri3-0). libxkbcommon-x11-0 also brings the keyboard tables. Without the configuration in
+# fontconfig-config, which brings a font, the window stays empty. The .tar.gz needs the same packages (README.md). libva and
+# libpulse are missing on purpose: only QtMultimedia needs them, which Eumbra does not use.
+DEB_DEPENDS = ("libgl1", "libegl1", "libgbm1", "libdrm2", "libstdc++6", "libgcc-s1", "libxcb1", "libxcb-dri3-0", "libxcb-cursor0", "libxkbcommon-x11-0", "fontconfig-config")
 DEB_DEFAULT_MAINTAINER = "Okan Logan Van Nieuwenhove <okanlogan@users.noreply.github.com>"
 
 DESKTOP_ENTRY = """[Desktop Entry]
@@ -509,8 +515,27 @@ def check_window_libraries(resources: Path, release: bool) -> None:
     missing = sorted({name for names in binaries.missing_window_libraries(resources).values() for name in names})
     if not missing:
         return
-    message = (f"The package cannot open a window. Missing on this computer: {', '.join(missing)}. On Debian and Ubuntu: "
-               "sudo apt install libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxkbcommon-x11-0")
+    message = (f"The package cannot open a window. Missing on this computer: {', '.join(missing)}. "
+               "The Linux step of .github/workflows/release.yml lists the packages that a build needs.")
+    if release:
+        raise RuntimeError(message)
+    print(f"  WARNING: {message}")
+
+
+def check_linux_baseline(package: Path, release: bool) -> None:
+    """Every file must run on Ubuntu 22.04, and the libraries that belong to the user's system must not be in the package."""
+    if not sys.platform.startswith("linux"):
+        return
+    from scripts.native_validation import binaries
+
+    files = [package / name for name, archs in binaries.scan(package).items() if archs]
+    problems = [f"{f.relative_to(package)} must come from the user's system" for f in files if f.name in LINUX_SYSTEM_LIBRARIES]
+    for prefix, limit in (("GLIBC", LINUX_GLIBC), ("GLIBCXX", LINUX_GLIBCXX)):
+        name = "glibc " if prefix == "GLIBC" else "GLIBCXX_"
+        problems += [f"{name}{'.'.join(map(str, version))} is needed by {f.relative_to(package)}" for f, version in binaries.newest_version(files, prefix).items() if version > limit]
+    if not problems:
+        return
+    message = f"The package does not run on Ubuntu 22.04, the oldest supported system. {'; '.join(sorted(problems)[:20])}. Build it there, as release.yml does."
     if release:
         raise RuntimeError(message)
     print(f"  WARNING: {message}")
@@ -554,7 +579,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--release",
         action="store_true",
-        help="Stop if the package would lack Reduce, Probe or a library its window needs, instead of only saying so",
+        help="Stop if the package would lack Reduce, Probe or a library its window needs, or would not run on the oldest supported Linux, instead of only saying so",
     )
     parser.add_argument(
         "--icons-only",
@@ -659,6 +684,7 @@ def main(argv: list[str] | None = None) -> int:
         for folder in (internal_dir / "bin", *([app_bin] if sys.platform == "darwin" else [])):
             molprobity.verify_packaged(ROOT / "bin", folder)
     check_window_libraries(internal_dir, args.release)
+    check_linux_baseline(internal_dir.parent, args.release)
     blosum62 = internal_dir / "Bio" / "Align" / "substitution_matrices" / "data" / "BLOSUM62"
     if not blosum62.is_file():
         raise RuntimeError(f"Bundled Biopython substitution matrix missing from _internal: {blosum62}")

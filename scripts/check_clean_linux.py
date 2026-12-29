@@ -1,19 +1,26 @@
 """Install a Linux package in a plain distribution image and require that it opens its window and computes Clashscore.
 
-    python scripts/check_clean_linux.py ubuntu:24.04 release/Eumbra-v0.3.6-linux-x64.deb release/Eumbra-v0.3.6-linux-x64.tar.gz
+    python scripts/check_clean_linux.py ubuntu:22.04 release/Eumbra-v0.3.6-linux-x64.deb release/Eumbra-v0.3.6-linux-x64.tar.gz --analyses
 
 A build machine has many libraries that users may lack. The image has none of them: a .deb gets only what it declares, a
 .tar.gz only the packages that README.md names. Needs Docker and Xvfb. The display runs outside the image, because
 installing Xvfb inside would bring the libraries that are to be tested.
+
+--analyses also repeats 23 analyses of 1UBQ and 2HHB in the installed application and compares them with the reference values
+of scripts/native_validation (Ramachandran, DSSP, Clashscore, SASA, hydrogen bonds, USalign). It needs the Python packages of
+requirements.txt and a network, and it installs mkdssp, which is not part of the package.
 """
 
 import argparse
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 import uuid
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -33,12 +40,70 @@ def run(*cmd, check=True, timeout=900):
     return p
 
 
-def check(image, package, display):
+def prepare_analyses(shared):
+    """The two structures and mkdssp in a folder that has the same path inside and outside of the image."""
+    sys.path.insert(0, str(REPO_ROOT / "scripts" / "native_validation"))
+    import run as validation
+
+    os.environ.setdefault("EUMBRA_DATA_DIR", str(validation.WORK / "data"))
+    validation.step_data(argparse.Namespace(only=["2HHB"], data=None))
+    dssp, tool = validation.mkdssp(), shared / "dssp"
+    prefix = Path(dssp.executable).resolve().parent.parent
+    shutil.copytree(prefix, tool, symlinks=True)
+    for code in ("1ubq", "2hhb"):
+        shutil.copy(validation.WORK / "panel" / f"{code}.cif.gz", shared)
+    return validation, {"EUMBRA_DSSP_EXECUTABLE": str(tool / Path(dssp.executable).resolve().relative_to(prefix)),
+                        "LIBCIFPP_DATA_DIR": str(tool / Path(dssp.data).resolve().relative_to(prefix))}
+
+
+def servers():
+    """Ports on which a program waits for local connections."""
+    lines = Path("/proc/net/tcp").read_text().splitlines()[1:]
+    return {int(f[1].split(":")[1], 16) for f in map(str.split, lines) if f[3] == "0A" and f[1].startswith(("0100007F", "00000000"))}
+
+
+def run_analyses(name, start, program, folder, shared, prepared):
+    with open(shared / "application.log", "w+", encoding="utf-8", errors="replace") as log:
+        try:
+            result = compare_with_reference(name, start, program, folder, shared, prepared, log)
+        except Exception as exc:
+            result = dict(problems=[f"{type(exc).__name__}: {exc}"])
+        if result["problems"]:
+            log.seek(0)
+            result["output"] = log.read()[-3000:]
+        return result
+
+
+def compare_with_reference(name, start, program, folder, shared, prepared, log):
+    validation, tools_env = prepared
+    before = servers()
+    env = [x for k, v in tools_env.items() for x in ("-e", f"{k}={v}")]
+    process = subprocess.Popen(["docker", "exec", *start, *env, name, program], stdout=log, stderr=log)
+    base, deadline = None, time.time() + 120
+    while not base and time.time() < deadline and process.poll() is None:
+        time.sleep(0.5)
+        for port in servers() - before:
+            try:
+                with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f"http://127.0.0.1:{port}/api/health", timeout=2) as reply:
+                    base = f"http://127.0.0.1:{port}" if reply.status == 200 else None
+            except OSError:
+                pass
+    if not base:
+        return dict(problems=[f"no local server, exit code {process.poll()}"])
+    got, tools = validation.analyses(base, shared, shared)
+    good, rows = validation.compare_analyses(got)
+    problems = [f"{row[0]}: {row}" for row in rows if row[-1] not in ("identical", "within_tolerance")]
+    problems += [f"{t} is not the one of the package: {tools[t]}" for t in ("probe", "reduce") if not tools[t].startswith(folder)]
+    return dict(problems=problems or ([] if good else ["different values"]), values=len(rows), identical=sum(r[-1] == "identical" for r in rows), tools=tools, comparison=rows)
+
+
+def check(image, package, display, shared=None, prepared=None):
     name, deb = f"eumbra-clean-{uuid.uuid4().hex[:8]}", package.suffix == ".deb"
     target = "/package.deb" if deb else "/package.tar.gz"
     # The host's network reaches the display and, where one is set, a proxy on this computer.
     run("docker", "run", "-d", "--rm", "--name", name, "--network", "host", "--shm-size", "1g", "-e", "http_proxy", "-e", "https_proxy",
-        "-v", "/tmp/.X11-unix:/tmp/.X11-unix", "-v", f"{package.resolve()}:{target}:ro", image, "sleep", "infinity")
+        "-v", "/tmp/.X11-unix:/tmp/.X11-unix", "-v", f"{package.resolve()}:{target}:ro",
+        *(["-v", f"{shared}:{shared}"] if prepared else []), image, "sleep", "infinity")
     try:
         inside = lambda script, **k: run("docker", "exec", "-e", "DEBIAN_FRONTEND=noninteractive", name, "sh", "-ec", script, **k).stdout  # noqa: E731
         packages = "dpkg-query -W -f '${Package}\\n' | sort"
@@ -60,11 +125,11 @@ def check(image, package, display):
             lines = inside(f"LD_LIBRARY_PATH={resources} ldd {resources}/{path}").splitlines()
             result["problems"] += [f"{path} needs {line.split()[0]}" for line in lines if "not found" in line]
         inside("useradd -m tester")
+        start = ["-u", "tester", "-e", "HOME=/home/tester", "-e", f"DISPLAY={display}", "-e", "PATH=/no-programs", "-e", f"QTWEBENGINE_CHROMIUM_FLAGS={check_package.SOFTWARE_WEBGL}"]
         for option, variable, judge in (("--smoke-test", "EUMBRA_SMOKE_REPORT", check_package.headless_problems), ("--smoke", "EUMBRA_SMOKE_RESULT", check_package.window_problems)):
             report = f"/tmp/{option.strip('-')}.json"
             try:
-                p = run("docker", "exec", "-u", "tester", "-e", "HOME=/home/tester", "-e", f"DISPLAY={display}", "-e", f"{variable}={report}", "-e", "PATH=/no-programs",
-                        "-e", f"QTWEBENGINE_CHROMIUM_FLAGS={check_package.SOFTWARE_WEBGL}", name, program, option, check=False, timeout=300)
+                p = run("docker", "exec", *start, "-e", f"{variable}={report}", name, program, option, check=False, timeout=300)
                 code, log = p.returncode, (p.stdout + p.stderr)[-2500:]
             except subprocess.TimeoutExpired:
                 code, log = None, "no end after 300 s"
@@ -73,6 +138,9 @@ def check(image, package, display):
             problems = judge(data) + ([] if code == 0 else [f"exit code {code}"])
             result[option] = dict(exit_code=code, result=data, **({"output": log} if problems else {}))
             result["problems"] += [f"{option}: {p}" for p in problems]
+        if prepared:
+            result["analyses"] = run_analyses(name, start, program, resources, shared, prepared)
+            result["problems"] += [f"analyses: {p}" for p in result["analyses"]["problems"]]
         return result
     finally:
         run("docker", "rm", "-f", name, check=False)
@@ -82,10 +150,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("image")
     ap.add_argument("packages", nargs="+", type=Path)
+    ap.add_argument("--analyses", action="store_true", help="also compare 23 analyses with the scientific reference")
     ap.add_argument("--report", type=Path)
     args = ap.parse_args()
     results = []
-    with tempfile.TemporaryFile() as answer:
+    with tempfile.TemporaryFile() as answer, tempfile.TemporaryDirectory(prefix="eumbra-clean-") as td:
+        shared = Path(td).resolve()
+        shared.chmod(0o755)  # the application runs as another user
+        prepared = prepare_analyses(shared) if args.analyses else None
         xvfb = subprocess.Popen(["Xvfb", "-displayfd", "1", "-ac", "-screen", "0", "1600x1000x24"], stdout=answer, stderr=subprocess.DEVNULL)
         try:
             for _ in range(100):
@@ -97,9 +169,9 @@ def main():
                 raise RuntimeError("Xvfb did not start")
             for package in args.packages:
                 try:
-                    results.append(check(args.image, package, f":{number}"))
-                except RuntimeError as exc:
-                    results.append(dict(image=args.image, package=package.name, problems=[str(exc)]))
+                    results.append(check(args.image, package, f":{number}", shared, prepared))
+                except Exception as exc:
+                    results.append(dict(image=args.image, package=package.name, problems=[f"{type(exc).__name__}: {exc}"]))
                 print(f"{package.name} in {args.image}: {'; '.join(results[-1]['problems']) or 'passed'}", flush=True)
         finally:
             xvfb.terminate()
@@ -108,7 +180,7 @@ def main():
     if args.report:
         args.report.write_text(text + "\n", encoding="utf-8")
     failed = any(r["problems"] for r in results)
-    print(text if failed else json.dumps([{k: r[k] for k in ("package", "system", "installed")} for r in results], indent=1))
+    print(text if failed else json.dumps([{k: r[k] for k in ("package", "system", "installed")} | {k: r["analyses"][k] for k in ("values", "identical") if "analyses" in r} for r in results], indent=1))
     return 1 if failed else 0
 
 

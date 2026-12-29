@@ -75,9 +75,9 @@ Repository: **https://github.com/okanlogan/Eumbra**
    - **macOS (Apple Silicon), recommended — disk image:** `Eumbra-v0.3.6-macos-arm64.dmg` → open it and drag **`Eumbra.app`** onto the **Applications** shortcut. `.eumbra` files open in Eumbra on double-click.
    - **macOS (Apple Silicon), portable:** `Eumbra-v0.3.6-macos-arm64.zip` → extract and open **`Eumbra.app`**
    - **Linux (x64, Debian/Ubuntu), recommended — package:** `Eumbra-v0.3.6-linux-x64.deb` → `sudo apt install ./Eumbra-v0.3.6-linux-x64.deb`. Installs to `/opt/eumbra` with an `eumbra` command (`eumbra session.eumbra`), an application-menu entry and the `.eumbra` MIME type; remove with `sudo apt remove eumbra` (your data is kept).
-   - **Linux (x64), portable:** `Eumbra-v0.3.6-linux-x64.tar.gz` → extract and run **`./Eumbra/Eumbra`**. The archive cannot install the system libraries it needs. On Debian and Ubuntu: `sudo apt install libgl1 libegl1 libdrm2 libxcb1 libxcb-dri3-0 libxcb-cursor0 libxkbcommon-x11-0 fontconfig-config`
+   - **Linux (x64), portable:** `Eumbra-v0.3.6-linux-x64.tar.gz` → extract and run **`./Eumbra/Eumbra`**. The archive cannot install the system libraries it needs. On Debian and Ubuntu: `sudo apt install libgl1 libegl1 libgbm1 libdrm2 libstdc++6 libgcc-s1 libxcb1 libxcb-dri3-0 libxcb-cursor0 libxkbcommon-x11-0 fontconfig-config`
 2. Runtime notes:
-   - The Linux packages are built and tested on Ubuntu 24.04 and need glibc 2.38 or newer. They do not start on systems with an older glibc, such as Ubuntu 22.04 and Debian 12.
+   - The Linux packages are built on Ubuntu 22.04 and need glibc 2.35 or newer. They are tested on Ubuntu 22.04, 24.04 and 26.04.
    - Windows 10/11 uses Microsoft Edge **WebView2 Runtime** (pre-installed on modern Windows).
    - User configuration, installed tools (`bin/`), and temporary workspaces are stored per user, never in the install folder: `%LOCALAPPDATA%\Eumbra` (Windows; an older `%APPDATA%\Eumbra` config is migrated once), `$XDG_DATA_HOME/eumbra`, by default `~/.local/share/eumbra` (Linux; an older `~/.local/share/Eumbra` is migrated once), or `~/Library/Application Support/Eumbra` (macOS). Relative save paths resolve against `~/Documents` (or `~`) when Eumbra is started from a shortcut, the Dock or a file association.
 
@@ -110,7 +110,7 @@ Then build:
 ```powershell
 python packaging/build.py --release
 ```
-`--release` stops if the package would lack Reduce, Probe (all-atom clashes, MolProbity Clashscore) or, on Linux, a library its window needs. Without the option the build only says so. On Linux, install the libraries listed in `.github/workflows/release.yml` first.
+`--release` stops if the package would lack Reduce, Probe (all-atom clashes, MolProbity Clashscore) or, on Linux, a library its window needs, and if a Linux package would not run on Ubuntu 22.04. Without the option the build only says so. On Linux, build on Ubuntu 22.04 with the libraries listed in `.github/workflows/release.yml`: a program does not run on systems older than the one it was built on.
 
 Check the result. The script starts the package without access to a compiler, requires a Clashscore from its own Reduce and Probe, and opens the window:
 ```powershell
