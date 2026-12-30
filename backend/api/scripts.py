@@ -9,6 +9,7 @@ import os
 import re
 import runpy
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -142,6 +143,41 @@ def read_pml_script(req: ScriptPathRequest):
     }
 
 
+def _uses_worker() -> bool:
+    """The packaged Linux application runs a script in a second process of itself (backend/script_worker.py)."""
+    return is_frozen() and sys.platform.startswith("linux")
+
+
+def _worker_command(runner: Path) -> list[str]:
+    return [sys.executable, "--script-worker", str(runner)]
+
+
+def _time_limit() -> int | None:
+    """Seconds. The packaged application never had a limit, and long analyses must not start to fail."""
+    return None if _uses_worker() else 120
+
+
+def _run_script_process(command: list[str], cwd: Path, work_dir: Path, limit: int | None, **kwargs) -> tuple[int, str, str]:
+    """Exit code, stdout and stderr of a script.
+
+    The output goes to files. A pipe stays open as long as any program that the script left running, and the answer
+    would wait for that program.
+    """
+    paths = work_dir / "stdout.txt", work_dir / "stderr.txt"
+    with open(paths[0], "wb") as out, open(paths[1], "wb") as err:
+        process = subprocess.Popen(command, cwd=str(cwd), stdout=out, stderr=err, start_new_session=limit is not None, **kwargs)
+        try:
+            process.wait(limit)
+        except subprocess.TimeoutExpired:  # the script and what it has started
+            if sys.platform == "win32":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True, **subprocess_hidden_kwargs())
+            else:
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            raise
+    return (process.returncode, *(p.read_bytes().decode("utf-8", "replace").replace(os.linesep, "\n") for p in paths))
+
+
 @router.post("/run-python")
 def run_python_script(req: RunPythonRequest):
     script_path = _resolve_existing_file(req.path)
@@ -175,7 +211,9 @@ def run_python_script(req: RunPythonRequest):
         env["EUMBRA_SESSIONS"] = json.dumps(session_map)
         env["CHERRY_ACTIVE_PATH"] = active_file
         env["CHERRY_SESSIONS"] = json.dumps(session_map)
-        env["PYTHONIOENCODING"] = "utf-8"
+        worker = _uses_worker()
+        if not worker:  # the worker sets it for the script alone, not for the programs that the script starts
+            env["PYTHONIOENCODING"] = "utf-8"
 
         runner_py = work_dir / "_eumbra_runner.py"
         runner_code = (
@@ -200,7 +238,7 @@ def run_python_script(req: RunPythonRequest):
         )
         runner_py.write_text(runner_code, encoding="utf-8")
 
-        if is_frozen():
+        if is_frozen() and not worker:
             buf_out = io.StringIO()
             buf_err = io.StringIO()
             rc = 0
@@ -262,20 +300,16 @@ def run_python_script(req: RunPythonRequest):
                 "elapsed_sec": round(time.perf_counter() - t0, 3),
             }
 
+        # The worker is part of the package and gets its libraries; it cleans the environment for the script itself.
+        command, kwargs = (_worker_command(runner_py), {"env": env}) if worker else ([sys.executable, str(runner_py)], subprocess_hidden_kwargs(env))
+        limit = _time_limit()
         try:
-            proc = subprocess.run(
-                [sys.executable, str(runner_py)],
-                cwd=str(script_path.parent),
-                capture_output=True,
-                text=True,
-                timeout=120,
-                **subprocess_hidden_kwargs(env),
-            )
+            rc, out, err = _run_script_process(command, script_path.parent, work_dir, limit, **kwargs)
             return {
-                "status": "ok" if proc.returncode == 0 else "error",
-                "returncode": proc.returncode,
-                "stdout": proc.stdout or "",
-                "stderr": proc.stderr or "",
+                "status": "ok" if rc == 0 else "error",
+                "returncode": rc,
+                "stdout": out,
+                "stderr": err,
                 "elapsed_sec": round(time.perf_counter() - t0, 3),
             }
         except subprocess.TimeoutExpired:
@@ -283,7 +317,7 @@ def run_python_script(req: RunPythonRequest):
                 "status": "error",
                 "returncode": -1,
                 "stdout": "",
-                "stderr": "Python script execution timed out after 120s.",
+                "stderr": f"Python script execution timed out after {limit}s.",
                 "elapsed_sec": round(time.perf_counter() - t0, 3),
             }
     finally:

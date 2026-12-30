@@ -139,7 +139,7 @@ a = Analysis(
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=[],
+    runtime_hooks=[str(ROOT / "packaging" / "rthook_environment.py")] if is_linux else [],
     excludes=["pytest", "_pytest", "backend.tests", "tkinter", "matplotlib", "IPython"] + (["readline"] if is_linux else []),  # build.py, LINUX_UNUSED_LIBRARIES
     noarchive=False,
 )

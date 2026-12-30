@@ -215,13 +215,15 @@ def test_release_build_stops_if_the_linux_window_libraries_are_missing(build, mo
 def _report(**change):
     tools = {n: {"path": f"/opt/eumbra/_internal/bin/{n}", "version": v} for n, v in (("probe", mp.PROBE_VERSION), ("reduce", mp.REDUCE_VERSION))}
     result = {"tools": tools, "clashscore": 12.5, "clashscore_clashes": 4, "clashscore_atoms": 410, "ok": True}
-    return {"ok": True, "frozen": True, "resource_root": "/opt/eumbra/_internal", "molprobity": {**result, **change}}
+    return {"ok": True, "frozen": True, "resource_root": "/opt/eumbra/_internal", "molprobity": {**result, **change}, "python_script": {"ok": True}}
 
 
 def test_headless_check_requires_the_packaged_programs_and_a_real_clashscore(check):
     assert check.headless_problems(_report()) == []
     assert check.headless_problems({}) and check.headless_problems({**_report(), "frozen": False})
     assert check.headless_problems({**_report(), "ok": False, "error": "x"})
+    assert check.headless_problems({**_report(), "python_script": {"ok": False, "stderr": "x"}})
+    assert check.headless_problems({k: v for k, v in _report().items() if k != "python_script"})  # not tried is not passed
     assert check.headless_problems(_report(tools={}, clashscore=None))  # what a package without the programs reports
     assert check.headless_problems(_report(clashscore=0.0, clashscore_clashes=0))  # the test structure has clashes
     foreign = _report()
@@ -385,16 +387,31 @@ def test_library_check_starts_no_program_of_the_system(monkeypatch):
         clean.missing_libraries("image", "/opt/eumbra/_internal", "a.so")
 
 
-@pytest.mark.parametrize("answers, problems", [
-    (({"returncode": 0, "stdout": "bash works\n"}, {"returncode": 0, "stdout": "bash works\n"}), 0),
-    (({"returncode": 0, "stdout": "bash works\n"}, {"returncode": 0, "stdout": "undefined symbol: rl_trim_arg_from_keyseq\n"}), 1),
-    (({"returncode": 127, "stdout": ""}, {"returncode": 1, "stdout": ""}), 2),
-])
-def test_programs_started_by_the_application_are_checked_too(monkeypatch, tmp_path, answers, problems):
+def _program_check(monkeypatch, tmp_path, outside=(0, "3.5.2"), inside=(0, "3.5.2"), tool="bash works\n"):
     clean = _load(ROOT / "scripts" / "check_clean_linux.py")
-    replies = iter([{}, *answers])
+    script = {name: [list(inside), list(inside)] for name in clean.PROGRAMS}
+    replies = iter([{}, {"returncode": 0, "stdout": tool}, {"returncode": 0, "stdout": json.dumps(script)}])
     monkeypatch.setattr(clean, "post", lambda *_: next(replies))
-    assert len(clean.system_program_problems("http://127.0.0.1:1", tmp_path)) == problems
+    return clean.system_program_problems("http://127.0.0.1:1", tmp_path, lambda command: outside), len(clean.PROGRAMS)
+
+
+def test_programs_started_by_the_application_are_checked_too(monkeypatch, tmp_path):
+    problems, count = _program_check(monkeypatch, tmp_path)
+    assert problems == [] and count >= 7
+    problems, _ = _program_check(monkeypatch, tmp_path, inside=(127, "undefined symbol: rl_trim_arg_from_keyseq"))
+    assert len(problems) == count and "rl_trim_arg" in problems[0]
+    problems, _ = _program_check(monkeypatch, tmp_path, inside=(0, "3.0.2"))  # it starts, but with a library of the package
+    assert len(problems) == count
+    problems, _ = _program_check(monkeypatch, tmp_path, outside=(127, "not found"), inside=(127, "not found"))
+    assert len(problems) == count  # a program that is not installed is no success
+    assert len(_program_check(monkeypatch, tmp_path, tool="")[0]) == 1
+
+
+def test_every_image_gets_the_programs_that_scripts_are_checked_with():
+    clean = _load(ROOT / "scripts" / "check_clean_linux.py")
+    for system in clean.SYSTEMS.values():
+        for name in ("curl", "sqlite", "openssl", "python"):
+            assert name in system["programs"]
 
 
 def test_package_has_no_libraries_that_only_a_command_prompt_needs(build, monkeypatch, tmp_path):

@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+import sys
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--script-worker"] and len(sys.argv) == 3:
+    # A user's script needs neither the window nor the server, so this comes before their imports.
+    from backend.script_worker import main as run_script
+
+    raise SystemExit(run_script(sys.argv[2]))
+
 import argparse
 import importlib.util
 import inspect
@@ -12,7 +20,6 @@ import multiprocessing
 import os
 import re
 import socket
-import sys
 import tempfile
 import threading
 import time
@@ -848,6 +855,22 @@ def _smoke_molprobity(base: str) -> dict:
             "ok": summary.get("engine") == "probe" and (summary.get("clashscore") or 0) > 0}
 
 
+def _smoke_script(base: str) -> dict:
+    """Run a user's Python script as `run script.py` does, and a program of the system from it."""
+    command = ["cmd", "/c", "echo smoke"] if sys.platform == "win32" else ["/bin/sh", "-c", "echo smoke"]
+    with tempfile.TemporaryDirectory() as td:
+        script = Path(td) / "smoke script.py"
+        script.write_text(
+            "import subprocess\n"
+            f"p = subprocess.run({command!r}, capture_output=True, text=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))\n"
+            "print(gemmi.__name__, (p.stdout + p.stderr).strip())\n",
+            encoding="utf-8",
+        )
+        with httpx.Client(base_url=base, timeout=60.0, trust_env=False) as client:
+            reply = client.post("/api/scripts/run-python", json={"path": str(script)}).json()
+    return {**reply, "ok": reply.get("returncode") == 0 and reply.get("stdout") == "gemmi smoke\n"}
+
+
 def run_smoke_test(timeout: float = 20.0) -> int:
     """Headless packaging check: assets present, embedded server serves UI + API, clean shutdown.
 
@@ -893,6 +916,8 @@ def run_smoke_test(timeout: float = 20.0) -> int:
                 ok = ok and r.status_code == 200
         report["molprobity"] = _smoke_molprobity(base)
         ok = ok and report["molprobity"].get("ok", True)
+        report["python_script"] = _smoke_script(base)
+        ok = ok and report["python_script"]["ok"]
     except Exception as exc:
         report["error"] = f"{type(exc).__name__}: {exc}"
         ok = False

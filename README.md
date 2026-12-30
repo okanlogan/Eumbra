@@ -83,7 +83,7 @@ Repository: **https://github.com/okanlogan/Eumbra**
 
 #### Linux compatibility
 
-These results are for the 0.3.6 test packages built from commit `87e7826` (GitHub run 52599358838, 29 December 2026), not for a published release. A check passes if the window opens, a MolProbity Clashscore is computed and 23 analyses agree with the reference values.
+These results are for the 0.3.6 test packages built from commit `778ffa1` (GitHub run 52618373033, 29 December 2026), not for a published release. A check passes if the window opens, a MolProbity Clashscore is computed and 23 analyses agree with the reference values.
 
 | Distribution (x64) | glibc | `.deb` | `.tar.gz` | Status |
 |---|---|---|---|---|
@@ -93,8 +93,8 @@ These results are for the 0.3.6 test packages built from commit `87e7826` (GitHu
 | Debian 12 | 2.36 | Passed | Passed | Verified, required for every release |
 | Linux Mint 22.3 | – | Not tested | Passed | Passed in this run; does not block a release |
 | Fedora (`fedora:latest` image) | – | Not applicable | Passed | Passed in this run; does not block a release |
-| Arch Linux | – | Not applicable | Not verified | **Not verified:** the check stopped before Eumbra was started |
-| openSUSE Leap | – | Not applicable | Not verified | **Not verified:** the check stopped before Eumbra was started |
+| Arch Linux (`archlinux:latest` image) | – | Not applicable | Passed | Passed in this run; does not block a release |
+| openSUSE Leap (`opensuse/leap:latest` image) | – | Not applicable | Passed | Passed in this run; does not block a release |
 
 The checks run in containers with a software renderer; physical graphics cards and Wayland have not been tested. Fedora and Arch Linux change all the time, so a result holds only for the day of the test. Distributions that are not in the table have not been tested.
 

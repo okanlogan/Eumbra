@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config import AppConfig, get_bin_dir, get_bundled_bin_dir, get_resource_root, is_frozen, load_config
+from ..platform_support import external_environment
 
 
 def subprocess_hidden_kwargs(
@@ -20,22 +21,15 @@ def subprocess_hidden_kwargs(
 ) -> dict[str, Any]:
     """Return the platform-specific subprocess kwargs for running an external program.
 
-    Windows: suppress the console window. Frozen Linux: PyInstaller's bootloader points
-    LD_LIBRARY_PATH at the bundle, which can make external tools load the wrong libraries, so
-    the user's original value is restored. Pass ``exe`` for programs that may ship inside the
-    bundle: those keep the bundled library path.
+    Windows: suppress the console window. Frozen Linux and macOS: the user's original environment
+    (see ``external_environment``). Pass ``exe`` for programs that may ship inside the bundle:
+    those keep the bundled library path.
     """
     kwargs: dict[str, Any] = {} if env is None else {"env": env}
     if sys.platform == "win32":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     elif is_frozen() and not (exe is not None and Path(exe).is_relative_to(get_resource_root())):
-        clean = dict(os.environ if env is None else env)
-        original = clean.pop("LD_LIBRARY_PATH_ORIG", None)
-        if original is not None:
-            clean["LD_LIBRARY_PATH"] = original
-        elif sys.platform != "darwin":  # the macOS bootloader leaves the variable alone
-            clean.pop("LD_LIBRARY_PATH", None)
-        kwargs["env"] = clean
+        kwargs["env"] = external_environment(os.environ if env is None else env)
     return kwargs
 
 

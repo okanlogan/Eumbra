@@ -34,6 +34,7 @@ def headless_problems(report):
         (report.get("frozen") is not True, "this is not the packaged program"),
         (report.get("ok") is not True, f"smoke test failed: {report.get('error') or report.get('missing_assets')}"),
         (not (clash.get("clashscore") or 0) > 0 or not clash.get("clashscore_clashes"), f"no MolProbity Clashscore: {clash.get('fallback_message') or clash}"),
+        ((report.get("python_script") or {}).get("ok") is not True, f"a user's Python script does not run: {report.get('python_script')}"),
     ) if bad]
     root = str(report.get("resource_root") or "?")
     kind = PureWindowsPath if "\\" in root else PurePosixPath

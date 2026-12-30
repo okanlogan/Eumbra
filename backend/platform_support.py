@@ -13,6 +13,7 @@ import os
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 from .config import get_frontend_dist_dir, get_resource_root, is_frozen
@@ -27,6 +28,24 @@ _LR_LOADFROMFILE = 0x0010
 
 # Keep loaded HICONs alive for the process lifetime (Windows does not copy them).
 _WIN32_ICON_HANDLES: list[int] = []
+
+
+def external_environment(env: Mapping[str, str]) -> dict[str, str]:
+    """`env` of the packaged application as a program outside of the package must get it.
+
+    PyInstaller points these variables at the package: its start program the first (and keeps the user's value under
+    `_ORIG`), its PyQt6 hook the others (packaging/rthook_environment.py keeps those). An external program would load
+    the libraries and Qt plugins of the package instead of its own.
+    """
+    clean = {name: value for name, value in env.items() if not name.startswith("_PYI_")}
+    bundle = str(get_resource_root())
+    for name in ("LD_LIBRARY_PATH", "QT_PLUGIN_PATH", "QML2_IMPORT_PATH"):
+        original = clean.pop(f"{name}_ORIG", None)
+        if original is not None:
+            clean[name] = original
+        elif clean.get(name, "").startswith(bundle):
+            del clean[name]
+    return clean
 
 
 def _platform(platform: str | None) -> str:

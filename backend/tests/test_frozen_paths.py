@@ -425,3 +425,24 @@ def test_build_stops_before_packaging_without_usalign(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="USalign"):
         build.main([])
     assert build.main(["--icons-only"]) == 0
+
+
+@pytest.mark.parametrize("original", [None, "/opt/kde/plugins"])
+def test_frozen_linux_tools_do_not_get_the_bundled_qt(frozen_linux, monkeypatch, original):
+    """PyInstaller points these at the package. PyMOL and other Qt programs have a Qt of their own."""
+    from backend.engines.base import subprocess_hidden_kwargs
+
+    names = ("QT_PLUGIN_PATH", "QML2_IMPORT_PATH")
+    for name in names:
+        monkeypatch.setenv(name, str(frozen_linux / "_internal" / "PyQt6"))
+        if original:
+            monkeypatch.setenv(f"{name}_ORIG", original)
+    monkeypatch.setenv("_PYI_ARCHIVE_FILE", str(frozen_linux / "Eumbra.exe"))
+    env = subprocess_hidden_kwargs()["env"]
+    for name in names:
+        assert env.get(name) == original
+        assert f"{name}_ORIG" not in env
+    assert "_PYI_ARCHIVE_FILE" not in env
+    monkeypatch.setenv("QT_PLUGIN_PATH", "/user/own")  # not from the package: left alone
+    monkeypatch.delenv("QT_PLUGIN_PATH_ORIG", raising=False)
+    assert subprocess_hidden_kwargs()["env"]["QT_PLUGIN_PATH"] == "/user/own"

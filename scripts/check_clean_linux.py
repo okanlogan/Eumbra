@@ -7,8 +7,8 @@ A build machine has many libraries that users may lack. The image has none of th
 needs one with apt-get. Needs Docker and Xvfb. The display runs outside the image, because
 installing Xvfb inside would bring the libraries that are to be tested.
 
---analyses also starts two programs of the system through the application, because they must not get the libraries of the
-package, and repeats 23 analyses of 1UBQ and 2HHB in the installed application and compares them with the reference values
+--analyses also starts programs of the system through the application (PROGRAMS), because they must not get the libraries of
+the package, and repeats 23 analyses of 1UBQ and 2HHB in the installed application and compares them with the reference values
 of scripts/native_validation (Ramachandran, DSSP, Clashscore, SASA, hydrogen bonds, USalign). It needs the Python packages of
 requirements.txt and a network, and it installs mkdssp, which is not part of the package.
 """
@@ -34,13 +34,24 @@ import check_package  # noqa: E402
 # The libraries that the package expects from every distribution. RPM packages can be asked for by these names.
 LIBRARIES = ("libGL.so.1", "libEGL.so.1", "libgbm.so.1", "libstdc++.so.6", "libgcc_s.so.1", "libxcb.so.1", "libxcb-dri3.so.0")
 RPM = " ".join(f"'{name}()(64bit)'" for name in LIBRARIES) + " xkeyboard-config fontconfig"
-SYSTEMS = {  # `tools` is what the check itself needs in the image
-    "apt-get": dict(refresh="apt-get update -qq", install="apt-get install -y --no-install-recommends " + " ".join(packaging_build.DEB_DEPENDS), tools="", list="dpkg-query -W -f '${Package}\\n'"),
-    "dnf": dict(refresh="", install=f"dnf install -y --setopt=install_weak_deps=False {RPM} dejavu-sans-fonts", tools="dnf install -y tar gzip shadow-utils", list="rpm -qa --qf '%{NAME}\\n'"),
-    "zypper": dict(refresh="zypper --non-interactive refresh", install=f"zypper --non-interactive install --no-recommends {RPM} dejavu-fonts", tools="zypper --non-interactive install --no-recommends tar gzip shadow", list="rpm -qa --qf '%{NAME}\\n'"),
-    "pacman": dict(refresh="pacman -Syu --noconfirm --disable-sandbox", install="pacman -S --noconfirm --needed --disable-sandbox libglvnd mesa libxcb gcc-libs xkeyboard-config fontconfig ttf-dejavu", tools="", list="pacman -Qq"),
+RPM_PROGRAMS = "/usr/bin/bash /usr/bin/curl /usr/bin/gio /usr/bin/sqlite3 /usr/bin/openssl /usr/bin/python3"
+SYSTEMS = {  # `tools` is what the check itself needs in the image; `programs` are installed after the tests of the plain image
+    "apt-get": dict(refresh="apt-get update -qq", install="apt-get install -y --no-install-recommends " + " ".join(packaging_build.DEB_DEPENDS), tools="", programs="apt-get install -y --no-install-recommends curl libglib2.0-bin sqlite3 openssl python3", list="dpkg-query -W -f '${Package}\\n'"),
+    "dnf": dict(refresh="", install=f"dnf install -y --setopt=install_weak_deps=False {RPM} dejavu-sans-fonts", tools="dnf install -y tar gzip shadow-utils", programs=f"dnf install -y --setopt=install_weak_deps=False {RPM_PROGRAMS}", list="rpm -qa --qf '%{NAME}\\n'"),
+    "zypper": dict(refresh="zypper --non-interactive refresh", install=f"zypper --non-interactive install --no-recommends {RPM} dejavu-fonts", tools="zypper --non-interactive install --no-recommends tar gzip shadow", programs=f"zypper --non-interactive install --no-recommends {RPM_PROGRAMS}", list="rpm -qa --qf '%{NAME}\\n'"),
+    "pacman": dict(refresh="pacman -Syu --noconfirm --disable-sandbox", install="pacman -S --noconfirm --needed --disable-sandbox libglvnd mesa libxcb gcc-libs xkeyboard-config fontconfig ttf-dejavu", tools="", programs="pacman -S --noconfirm --needed --disable-sandbox bash curl glib2 sqlite openssl python", list="pacman -Qq"),
 }
 QT = "PyQt6/Qt6"
+# What a user's Python script may start. Most print the version of a library that the package has too, usually an older one.
+PROGRAMS = {
+    "bash": "/usr/bin/bash -c 'echo $BASH_VERSION'",
+    "curl": "/usr/bin/curl --version",
+    "gio": "/usr/bin/gio version",
+    "sqlite3": "/usr/bin/sqlite3 :memory: 'select sqlite_version()'",
+    "openssl": "/usr/bin/openssl version",
+    "python3": "/usr/bin/python3 -c 'import sys; print(sys.version)'",
+    "ssl module of python3": "/usr/bin/python3 -c 'import ssl; ssl.create_default_context(); print(ssl.OPENSSL_VERSION)'",
+}
 LOADER = "/lib64/ld-linux-x86-64.so.2"  # the same path on every x64 system with glibc
 WINDOW_FILES = (f"{QT}/plugins/platforms/libqxcb.so", f"{QT}/lib/libQt6WebEngineCore.so.6")
 
@@ -83,19 +94,40 @@ def post(url, data):
         return json.load(reply)
 
 
-def system_program_problems(base, shared):
-    """Bash as an external tool of Eumbra (many are Bash scripts) and Bash started by a user's Python script."""
-    tool, script, expected = shared / "pymol", shared / "starts_bash.py", "bash works"
-    tool.write_text(f"#!/bin/bash\necho {expected}\n", encoding="utf-8")
+def system_program_problems(base, shared, outside):
+    """Bash as an external tool of Eumbra (many are Bash scripts), and PROGRAMS started by a user's Python script.
+
+    `outside` runs a command in the image without Eumbra and returns its exit code and output. A program must give the same.
+    """
+    tool, script = shared / "pymol", shared / "starts_programs.py"
+    tool.write_text("#!/bin/bash\necho bash works\n", encoding="utf-8")
     tool.chmod(0o755)
-    script.write_text(f"import subprocess\np = subprocess.run(['/bin/bash', '-c', 'echo {expected}'], capture_output=True, text=True)\nprint((p.stdout + p.stderr).strip())\n", encoding="utf-8")
+    script.write_text(f"""import json, os, subprocess
+answers = {{}}
+for name, command in {PROGRAMS!r}.items():
+    p = subprocess.run(command, shell=True, capture_output=True, text=True)
+    with os.popen(command + " 2>&1") as output:
+        text = output.read()
+    answers[name] = [[p.returncode, (p.stdout + p.stderr).strip()], [os.system(command + " >/dev/null 2>&1"), text.strip()]]
+print(json.dumps(answers))
+""", encoding="utf-8")
     script.chmod(0o644)
     post(f"{base}/api/tools/config", {"tool_paths": {"pymol": str(tool)}})
     problems = []
-    for route in ("run-pymol", "run-python"):
-        answer = post(f"{base}/api/scripts/{route}", {"path": str(script)})
-        if answer.get("returncode") != 0 or answer.get("stdout", "").strip() != expected:
-            problems.append(f"Bash does not start through {route}: {answer}")
+    answer = post(f"{base}/api/scripts/run-pymol", {"path": str(script)})
+    if answer.get("returncode") != 0 or answer.get("stdout", "").strip() != "bash works":
+        problems.append(f"Bash does not start as an external tool: {answer}")
+    answer = post(f"{base}/api/scripts/run-python", {"path": str(script)})
+    try:
+        answers = json.loads(answer["stdout"])
+    except (KeyError, ValueError):
+        return [*problems, f"the script gave no answer: {answer}"]
+    for name, command in PROGRAMS.items():
+        code, text = outside(command)
+        if code:
+            problems.append(f"{name} does not work in this image, so it was not checked: {text}")
+        elif answers.get(name) != [[0, text]] * 2:
+            problems.append(f"{name} started by a script gives {answers.get(name)} instead of {text!r}")
     return problems
 
 
@@ -105,10 +137,10 @@ def servers():
     return {int(f[1].split(":")[1], 16) for f in map(str.split, lines) if f[3] == "0A" and f[1].startswith(("0100007F", "00000000"))}
 
 
-def run_analyses(name, start, program, folder, shared, prepared):
+def run_analyses(name, start, program, folder, shared, prepared, programs):
     with open(shared / "application.log", "w+", encoding="utf-8", errors="replace") as log:
         try:
-            result = compare_with_reference(name, start, program, folder, shared, prepared, log)
+            result = compare_with_reference(name, start, program, folder, shared, prepared, programs, log)
         except Exception as exc:
             result = dict(problems=[f"{type(exc).__name__}: {exc}"])
         if result["problems"]:
@@ -117,7 +149,7 @@ def run_analyses(name, start, program, folder, shared, prepared):
         return result
 
 
-def compare_with_reference(name, start, program, folder, shared, prepared, log):
+def compare_with_reference(name, start, program, folder, shared, prepared, programs, log):
     validation, tools_env = prepared
     before = servers()
     env = [x for k, v in tools_env.items() for x in ("-e", f"{k}={v}")]
@@ -135,7 +167,13 @@ def compare_with_reference(name, start, program, folder, shared, prepared, log):
         return dict(problems=[f"no local server, exit code {process.poll()}"])
     got, tools = validation.analyses(base, shared, shared)
     good, rows = validation.compare_analyses(got)
-    problems = system_program_problems(base, shared)
+    run("docker", "exec", "-e", "DEBIAN_FRONTEND=noninteractive", name, "sh", "-ec", programs)
+
+    def outside(command):
+        p = run("docker", "exec", *start, name, "/bin/sh", "-c", command, check=False)
+        return p.returncode, (p.stdout + p.stderr).strip()
+
+    problems = system_program_problems(base, shared, outside)
     problems += [f"{row[0]}: {row}" for row in rows if row[-1] not in ("identical", "within_tolerance")]
     problems += [f"{t} is not the one of the package: {tools[t]}" for t in ("probe", "reduce") if not tools[t].startswith(folder)]
     return dict(problems=problems or ([] if good else ["different values"]), values=len(rows), identical=sum(r[-1] == "identical" for r in rows), tools=tools, comparison=rows)
@@ -186,7 +224,7 @@ def check(image, package, display, shared=None, prepared=None, developer_image=F
             result[option] = dict(exit_code=code, result=data, **({"output": log} if problems else {}))
             result["problems"] += [f"{option}: {p}" for p in problems]
         if prepared:
-            result["analyses"] = run_analyses(name, start, program, resources, shared, prepared)
+            result["analyses"] = run_analyses(name, start, program, resources, shared, prepared, system["programs"])
             result["problems"] += [f"analyses: {p}" for p in result["analyses"]["problems"]]
         return result
     finally:
