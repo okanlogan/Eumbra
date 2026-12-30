@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -46,6 +47,62 @@ def external_environment(env: Mapping[str, str]) -> dict[str, str]:
         elif clean.get(name, "").startswith(bundle):
             del clean[name]
     return clean
+
+
+SCRIPT_PROGRAM = "EumbraScript"  # packaging/eumbra.spec builds it for Windows and macOS
+
+
+def script_program() -> Path:
+    """The program of the packaged application that runs a user's Python script in a process of its own.
+
+    Linux: Eumbra itself. Windows: a console program, because programs that the script starts share its hidden console;
+    without one, Windows opens a window for each. macOS: a second start of the application's main program would take part
+    in the "open document" events of Finder and could show another icon in the Dock.
+    """
+    this = Path(sys.executable)
+    if sys.platform.startswith("linux"):
+        return this
+    return this.with_name(SCRIPT_PROGRAM + (".exe" if sys.platform == "win32" else ""))
+
+
+_JOB_KILL_ON_CLOSE = 0x2000
+_JOB_SILENT_BREAKAWAY = 0x1000  # programs that a script leaves running are not part of the job and go on
+_script_job: int | None = None
+_script_job_lock = threading.Lock()
+
+
+def end_with_eumbra(process: subprocess.Popen) -> None:
+    """Windows: end `process` when this process ends, even if it is killed. Other systems: script_worker does that."""
+    global _script_job
+    if sys.platform != "win32":
+        return
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)  # own signatures, not those of ctypes.windll
+    with _script_job_lock:
+        if _script_job is None:
+            kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+            kernel.CreateJobObjectW.restype = wintypes.HANDLE
+            kernel.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+            job = kernel.CreateJobObjectW(None, None)
+            # JOBOBJECT_EXTENDED_LIMIT_INFORMATION, 144 bytes in a 64-bit process; LimitFlags follows two 8-byte times.
+            limits = (ctypes.c_uint32 * 36)()
+            limits[4] = _JOB_KILL_ON_CLOSE | _JOB_SILENT_BREAKAWAY
+            if not job or not kernel.SetInformationJobObject(job, 9, limits, ctypes.sizeof(limits)):
+                return  # the script still runs
+            _script_job = job  # Windows closes it with this process
+    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel.AssignProcessToJobObject(_script_job, int(process._handle))  # type: ignore[attr-defined]
+
+
+def leave_package_dll_folder() -> None:
+    """Windows: stop programs that this process starts from looking for their libraries in the package.
+
+    PyInstaller sets the folder with SetDllDirectory, which started programs inherit. This process keeps it another way.
+    """
+    if sys.platform == "win32" and is_frozen():
+        os.add_dll_directory(str(get_resource_root()))
+        ctypes.WinDLL("kernel32").SetDllDirectoryW(None)
 
 
 def _platform(platform: str | None) -> str:
@@ -131,6 +188,8 @@ def missing_bundle_assets(platform: str | None = None, root: Path | None = None)
         ):
             if not (top8000 / rama_file).is_file():
                 missing.append(f"backend/data/top8000/{rama_file}")
+    if root is None and is_frozen() and not script_program().is_file():
+        missing.append(script_program().name)
     # Source checkouts may use USalign from PATH; a packaged app must bring its own.
     usalign = usalign_binary_name(platform)
     if root is None and is_frozen() and not (res_root / "bin" / usalign).is_file():

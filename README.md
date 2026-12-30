@@ -71,7 +71,7 @@ Repository: **https://github.com/okanlogan/Eumbra**
 ### Option A: Standalone Cross-Platform Releases (`v0.3.6`)
 1. Download the archive for your OS from **[Eumbra Releases](https://github.com/okanlogan/Eumbra/releases)**:
    - **Windows (x64), recommended — installer:** `Eumbra-v0.3.6-win64-setup.exe` → run it, no admin rights needed. It installs per-user to `%LOCALAPPDATA%\Programs\Eumbra` (administrators can choose `Program Files` for all users), adds a Start Menu entry, an optional Desktop shortcut and the `.eumbra` file association, and upgrades in place. Uninstall from *Settings → Apps*; your data in `%LOCALAPPDATA%\Eumbra` is kept. Silent: `setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER`.
-   - **Windows (x64), portable:** `Eumbra-v0.3.6-win64.zip` → extract anywhere and run **`Eumbra\Eumbra.exe`** (leave the `_internal` folder next to it).
+   - **Windows (x64), portable:** `Eumbra-v0.3.6-win64.zip` → extract anywhere and run **`Eumbra\Eumbra.exe`** (leave the `_internal` folder and `EumbraScript.exe` next to it; Eumbra runs your Python scripts with that program).
    - **macOS (Apple Silicon), recommended — disk image:** `Eumbra-v0.3.6-macos-arm64.dmg` → open it and drag **`Eumbra.app`** onto the **Applications** shortcut. `.eumbra` files open in Eumbra on double-click.
    - **macOS (Apple Silicon), portable:** `Eumbra-v0.3.6-macos-arm64.zip` → extract and open **`Eumbra.app`**
    - **Linux (x64), package for Debian-based distributions:** `Eumbra-v0.3.6-linux-x64.deb` → `sudo apt install ./Eumbra-v0.3.6-linux-x64.deb`. Installs to `/opt/eumbra` with an `eumbra` command (`eumbra session.eumbra`), an application-menu entry and the `.eumbra` MIME type; remove with `sudo apt remove eumbra` (your data is kept).
@@ -83,7 +83,7 @@ Repository: **https://github.com/okanlogan/Eumbra**
 
 #### Linux compatibility
 
-These results are for the 0.3.6 test packages built from commit `778ffa1` (GitHub run 52618373033, 29 December 2026), not for a published release. A check passes if the window opens, a MolProbity Clashscore is computed and 23 analyses agree with the reference values.
+These results are for the 0.3.6 test packages built from commit `3c4c843` (GitHub run 52777020546, 30 December 2026), not for a published release. A check passes if the window opens, a MolProbity Clashscore is computed, 23 analyses agree with the reference values, and `bash`, `curl`, `gio`, `sqlite3`, `openssl` and `python3` of the system work when a user's Python script starts them.
 
 | Distribution (x64) | glibc | `.deb` | `.tar.gz` | Status |
 |---|---|---|---|---|

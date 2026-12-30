@@ -4,7 +4,8 @@
     xvfb-run -a python scripts/check_package.py /usr/bin/eumbra --window      (Linux without a display)
 
 The program sees neither a compiler nor the data folder of the build, so Clashscore works only with its own Reduce and
-Probe. With --window it must also open its window, load two structures and draw a plot.
+Probe. A user's scripts must run in processes of their own (check_scripts.py). With --window it must also open its
+window, load two structures and draw a plot.
 """
 
 import argparse
@@ -21,6 +22,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from backend.engines.molprobity import PROBE_VERSION, REDUCE_VERSION  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_scripts  # noqa: E402
 
 # Machines without a GPU: Chromium refuses WebGL unless its software renderer is allowed.
 SOFTWARE_WEBGL = "--ignore-gpu-blocklist --enable-unsafe-swiftshader --use-angle=swiftshader"
@@ -107,11 +111,16 @@ def main():
             problems = judge(result) + ([] if code == 0 else [f"no end after {seconds} s" if code is None else f"exit code {code}"])
             results[option] = dict(problems=problems, exit_code=code, result=result, **({"output": log} if problems else {}))
             print(f"{program} {option}: {'; '.join(problems) if problems else 'passed'}", flush=True)
+        data, log = Path(td) / "data-scripts", Path(td) / "scripts.log"
+        data.mkdir()
+        problems, facts = check_scripts.check(program, environment(data, args.default_data), data, log)
+        results["scripts"] = dict(problems=problems, result=facts, **({"output": log.read_text(encoding="utf-8", errors="replace")[-2500:]} if problems else {}))
+        print(f"{program} scripts: {'; '.join(problems) if problems else 'passed'}", flush=True)
     text = json.dumps(results, indent=1, ensure_ascii=False)
     if args.report:
         args.report.write_text(text + "\n", encoding="utf-8")
     failed = any(r["problems"] for r in results.values())
-    print(text if failed else json.dumps(results["--smoke-test"]["result"].get("molprobity"), indent=1), flush=True)
+    print(text if failed else json.dumps(dict(molprobity=results["--smoke-test"]["result"].get("molprobity"), scripts=results["scripts"]["result"]), indent=1), flush=True)
     return 1 if failed else 0
 
 

@@ -474,6 +474,8 @@ def test_icons_resolve_under_frozen_meipass(tmp_path: Path, monkeypatch, platfor
     assert native.is_file()
     (root / "bin").mkdir()
     (root / "bin" / platform_support.usalign_binary_name()).write_bytes(b"x")
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "Eumbra"))
+    platform_support.script_program().write_bytes(b"x")
     assert platform_support.missing_bundle_assets() == []
 
 

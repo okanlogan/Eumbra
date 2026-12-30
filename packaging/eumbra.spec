@@ -21,6 +21,7 @@ if str(ROOT) not in sys.path:
 from backend.config import APP_VERSION  # noqa: E402
 from backend.engines import molprobity  # noqa: E402
 from backend.engines.usalign_distribution import verify_distribution  # noqa: E402
+from backend.platform_support import SCRIPT_PROGRAM  # noqa: E402
 
 assets_dir = ROOT / "packaging" / "assets"
 required_icons = (
@@ -174,8 +175,27 @@ exe = EXE(
     icon=exe_icon,
 )
 
+# Runs the user's Python scripts (backend/platform_support.py, script_program): the same program without a window of its own
+# and, on macOS, without the handling of Finder's events. On Linux, Eumbra itself does this.
+script_exe = [
+    EXE(
+        pyz,
+        a.scripts,
+        [],
+        exclude_binaries=True,
+        name=SCRIPT_PROGRAM,
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=False,
+        console=True,
+        icon=exe_icon,
+    )
+] if not is_linux else []
+
 coll = COLLECT(
     exe,
+    *script_exe,
     a.binaries,
     a.datas,
     strip=False,
@@ -194,6 +214,7 @@ if is_darwin:
         info_plist={
             "CFBundleName": "Eumbra",
             "CFBundleDisplayName": "Eumbra",
+            "LSBackgroundOnly": False,  # PyInstaller would take it from SCRIPT_PROGRAM
             "CFBundleShortVersionString": APP_VERSION,
             "CFBundleVersion": APP_VERSION,
             "NSHighResolutionCapable": True,

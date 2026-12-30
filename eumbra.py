@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import multiprocessing
 import sys
 
-if __name__ == "__main__" and sys.argv[1:2] == ["--script-worker"] and len(sys.argv) == 3:
+if __name__ == "__main__":
     # A user's script needs neither the window nor the server, so this comes before their imports.
-    from backend.script_worker import main as run_script
+    multiprocessing.freeze_support()  # a script's own pool of processes
+    from backend.platform_support import SCRIPT_PROGRAM
 
-    raise SystemExit(run_script(sys.argv[2]))
+    if sys.argv[1:2] == ["--script-worker"] and len(sys.argv) == 3:
+        from backend.script_worker import main as run_script
+
+        raise SystemExit(run_script(sys.argv[2]))
+    if getattr(sys, "frozen", False) and sys.executable.endswith((SCRIPT_PROGRAM, f"{SCRIPT_PROGRAM}.exe")):
+        print(f"{SCRIPT_PROGRAM} is a part of Eumbra that runs scripts for it. It cannot be used alone, or as a Python for other scripts.", file=sys.stderr)
+        raise SystemExit(2)
 
 import argparse
 import importlib.util
@@ -16,7 +24,6 @@ import inspect
 import io
 import json
 import math
-import multiprocessing
 import os
 import re
 import socket
@@ -871,6 +878,16 @@ def _smoke_script(base: str) -> dict:
     return {**reply, "ok": reply.get("returncode") == 0 and reply.get("stdout") == "gemmi smoke\n"}
 
 
+def _hold_smoke_server(port: int, sign: Path, limit: float = 600.0) -> None:
+    """Keep the server of the smoke test running for scripts/check_package.py until it deletes `sign`."""
+    draft = sign.with_name(sign.name + ".new")
+    draft.write_text(json.dumps({"port": port, "pid": os.getpid()}), encoding="utf-8")
+    draft.replace(sign)
+    end = time.monotonic() + limit
+    while sign.exists() and time.monotonic() < end:
+        time.sleep(0.1)
+
+
 def run_smoke_test(timeout: float = 20.0) -> int:
     """Headless packaging check: assets present, embedded server serves UI + API, clean shutdown.
 
@@ -918,6 +935,8 @@ def run_smoke_test(timeout: float = 20.0) -> int:
         ok = ok and report["molprobity"].get("ok", True)
         report["python_script"] = _smoke_script(base)
         ok = ok and report["python_script"]["ok"]
+        if hold := os.environ.get("EUMBRA_SMOKE_HOLD", "").strip():
+            _hold_smoke_server(port, Path(hold))
     except Exception as exc:
         report["error"] = f"{type(exc).__name__}: {exc}"
         ok = False
@@ -1508,5 +1527,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    multiprocessing.freeze_support()
     raise SystemExit(main())

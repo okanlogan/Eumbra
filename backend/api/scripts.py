@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import contextlib
-import io
+import ctypes
 import json
 import os
 import re
-import runpy
 import shutil
 import signal
 import subprocess
@@ -25,6 +23,7 @@ from ..core.structure_io import _normalize_chains_for_pdb
 from ..engines.base import subprocess_hidden_kwargs
 from ..engines.pymol import PYMOL_ENGINE
 from ..engines.vmd import VMD_ENGINE
+from ..platform_support import end_with_eumbra, script_program
 
 router = APIRouter(prefix="/scripts", tags=["scripts"])
 
@@ -143,29 +142,27 @@ def read_pml_script(req: ScriptPathRequest):
     }
 
 
-def _uses_worker() -> bool:
-    """The packaged Linux application runs a script in a second process of itself (backend/script_worker.py)."""
-    return is_frozen() and sys.platform.startswith("linux")
-
-
 def _worker_command(runner: Path) -> list[str]:
-    return [sys.executable, "--script-worker", str(runner)]
+    """The packaged application has no Python for a script; it brings a program that runs one (backend/script_worker.py)."""
+    return [str(script_program()), "--script-worker", str(runner)]
 
 
 def _time_limit() -> int | None:
     """Seconds. The packaged application never had a limit, and long analyses must not start to fail."""
-    return None if _uses_worker() else 120
+    return None if is_frozen() else 120
 
 
 def _run_script_process(command: list[str], cwd: Path, work_dir: Path, limit: int | None, **kwargs) -> tuple[int, str, str]:
     """Exit code, stdout and stderr of a script.
 
     The output goes to files. A pipe stays open as long as any program that the script left running, and the answer
-    would wait for that program.
+    would wait for that program. A script gets no input: Python for Windows does not even start with the input of Eumbra
+    if that is a pipe from which Eumbra is reading (cpython issue 78961).
     """
     paths = work_dir / "stdout.txt", work_dir / "stderr.txt"
     with open(paths[0], "wb") as out, open(paths[1], "wb") as err:
-        process = subprocess.Popen(command, cwd=str(cwd), stdout=out, stderr=err, start_new_session=limit is not None, **kwargs)
+        process = subprocess.Popen(command, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=limit is not None, **kwargs)
+        end_with_eumbra(process)
         try:
             process.wait(limit)
         except subprocess.TimeoutExpired:  # the script and what it has started
@@ -175,7 +172,8 @@ def _run_script_process(command: list[str], cwd: Path, work_dir: Path, limit: in
                 os.killpg(process.pid, signal.SIGKILL)
             process.wait()
             raise
-    return (process.returncode, *(p.read_bytes().decode("utf-8", "replace").replace(os.linesep, "\n") for p in paths))
+    code = ctypes.c_int32(process.returncode).value  # Windows gives sys.exit(-1) back as 4294967295
+    return (code, *(p.read_bytes().decode("utf-8", "replace").replace(os.linesep, "\n") for p in paths))
 
 
 @router.post("/run-python")
@@ -211,7 +209,7 @@ def run_python_script(req: RunPythonRequest):
         env["EUMBRA_SESSIONS"] = json.dumps(session_map)
         env["CHERRY_ACTIVE_PATH"] = active_file
         env["CHERRY_SESSIONS"] = json.dumps(session_map)
-        worker = _uses_worker()
+        worker = is_frozen()
         if not worker:  # the worker sets it for the script alone, not for the programs that the script starts
             env["PYTHONIOENCODING"] = "utf-8"
 
@@ -238,70 +236,8 @@ def run_python_script(req: RunPythonRequest):
         )
         runner_py.write_text(runner_code, encoding="utf-8")
 
-        if is_frozen() and not worker:
-            buf_out = io.StringIO()
-            buf_err = io.StringIO()
-            rc = 0
-            old_cwd = os.getcwd()
-            import gemmi as _gemmi
-            import numpy as _np
-            import Bio as _bio
-
-            old_env = {
-                k: os.environ.get(k)
-                for k in (
-                    "EUMBRA_ACTIVE_PATH",
-                    "EUMBRA_SESSIONS",
-                    "CHERRY_ACTIVE_PATH",
-                    "CHERRY_SESSIONS",
-                )
-            }
-            try:
-                os.environ["EUMBRA_ACTIVE_PATH"] = active_file
-                os.environ["EUMBRA_SESSIONS"] = json.dumps(session_map)
-                os.environ["CHERRY_ACTIVE_PATH"] = active_file
-                os.environ["CHERRY_SESSIONS"] = json.dumps(session_map)
-                active_st = (
-                    _gemmi.read_structure(active_file)
-                    if active_file and Path(active_file).exists()
-                    else None
-                )
-                init_ns = {
-                    "gemmi": _gemmi,
-                    "np": _np,
-                    "Bio": _bio,
-                    "EUMBRA_ACTIVE_PATH": active_file,
-                    "EUMBRA_SESSIONS": session_map,
-                    "CHERRY_ACTIVE_PATH": active_file,
-                    "CHERRY_SESSIONS": session_map,
-                    "active_structure": active_st,
-                }
-                os.chdir(str(script_path.parent))
-                with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
-                    runpy.run_path(str(script_path), init_globals=init_ns, run_name="__main__")
-            except SystemExit as exc:
-                rc = int(exc.code) if isinstance(exc.code, int) else (0 if exc.code is None else 1)
-            except Exception as exc:
-                rc = 1
-                buf_err.write(f"{type(exc).__name__}: {exc}\n")
-            finally:
-                os.chdir(old_cwd)
-                for k, v in old_env.items():
-                    if v is None:
-                        os.environ.pop(k, None)
-                    else:
-                        os.environ[k] = v
-
-            return {
-                "status": "ok" if rc == 0 else "error",
-                "returncode": rc,
-                "stdout": buf_out.getvalue(),
-                "stderr": buf_err.getvalue(),
-                "elapsed_sec": round(time.perf_counter() - t0, 3),
-            }
-
         # The worker is part of the package and gets its libraries; it cleans the environment for the script itself.
-        command, kwargs = (_worker_command(runner_py), {"env": env}) if worker else ([sys.executable, str(runner_py)], subprocess_hidden_kwargs(env))
+        command, kwargs = (_worker_command(runner_py), {**subprocess_hidden_kwargs(), "env": env}) if worker else ([sys.executable, str(runner_py)], subprocess_hidden_kwargs(env))
         limit = _time_limit()
         try:
             rc, out, err = _run_script_process(command, script_path.parent, work_dir, limit, **kwargs)
@@ -310,6 +246,14 @@ def run_python_script(req: RunPythonRequest):
                 "returncode": rc,
                 "stdout": out,
                 "stderr": err,
+                "elapsed_sec": round(time.perf_counter() - t0, 3),
+            }
+        except OSError as exc:
+            return {
+                "status": "error",
+                "returncode": -1,
+                "stdout": "",
+                "stderr": f"The script cannot be started with {command[0]}: {exc.strerror or exc}",
                 "elapsed_sec": round(time.perf_counter() - t0, 3),
             }
         except subprocess.TimeoutExpired:

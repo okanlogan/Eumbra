@@ -3,6 +3,7 @@
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -216,6 +217,95 @@ def _report(**change):
     tools = {n: {"path": f"/opt/eumbra/_internal/bin/{n}", "version": v} for n, v in (("probe", mp.PROBE_VERSION), ("reduce", mp.REDUCE_VERSION))}
     result = {"tools": tools, "clashscore": 12.5, "clashscore_clashes": 4, "clashscore_atoms": 410, "ok": True}
     return {"ok": True, "frozen": True, "resource_root": "/opt/eumbra/_internal", "molprobity": {**result, **change}, "python_script": {"ok": True}}
+
+
+def test_package_is_refused_if_its_scripts_are_not_checked(check, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(check, "start", lambda *_: (0, _report(), ""))
+    answers = iter([([], {"empty_script_s": [0.2]}), (["a crash of a script ended Eumbra"], {})])
+    monkeypatch.setattr(check.check_scripts, "check", lambda *_: next(answers))
+    monkeypatch.setattr(sys, "argv", ["check_package.py", str(tmp_path / "Eumbra"), "--report", str(tmp_path / "report.json")])
+    assert check.main() == 0
+    assert json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))["scripts"]["result"] == {"empty_script_s": [0.2]}
+    monkeypatch.setattr(check.check_scripts, "check", lambda _program, _env, folder, log: (log.write_text("log"), next(answers))[1])
+    assert check.main() == 1
+    assert "a crash of a script ended Eumbra" in capsys.readouterr().out
+
+
+def _programs(check, change=None):
+    """What the programs of a script print if everything is right; `change` spoils one of them."""
+    own = check.check_scripts.USERS_OWN
+    text = "\n".join(f"{k}={v}" for k, v in {**own, "HOME": "x"}.items()) + "\n"
+    programs = {"python": dict(exit_code=0, stdout=json.dumps({**own, "HOME": "x"}), stderr=""), "shell": dict(exit_code=0, stdout=text, stderr=""), "shell of a shell": dict(exit_code=0, stdout=text, stderr="")}
+    for name, values in (change or {}).items():
+        programs[name].update(values)
+    return programs
+
+
+def test_script_check_does_not_quote_commands_for_cmd(check):
+    """`cmd /c "cmd /c set"` runs `cmd /c set"`: cmd takes a quoted text that starts with "cmd " for the name of a
+    program, keeps both quotes, and the second one ends up in the inner command (bugs.python.org/msg321271)."""
+    shells = check.check_scripts.WINDOWS_SHELLS
+    assert {name: command.count("/c") for name, command in shells.items()} == {"shell": 1, "shell without AutoRun": 1, "shell of a shell": 2, "shell of a shell without AutoRun": 2}
+    lines = {name: subprocess.list2cmdline(command) for name, command in shells.items()}
+    assert not [line for line in lines.values() if '"' in line], lines
+    assert lines["shell of a shell"] == "cmd /c cmd /c set"
+
+
+def test_script_check_commands_work_here(check, tmp_path):
+    """With the real shell of this system, in a folder with spaces and Turkish letters."""
+    scripts, folder, programs = check.check_scripts, tmp_path / "Öğrenci çalışma klasörü ğüşıİ", {}
+    folder.mkdir()
+    for name, command in scripts.PROGRAMS.items():
+        p = subprocess.run(command, cwd=folder, env={**os.environ, **scripts.USERS_OWN}, capture_output=True, text=True, errors="replace", timeout=60)
+        programs[name] = dict(exit_code=p.returncode, stdout=p.stdout, stderr=p.stderr)
+    assert {"shell", "shell of a shell"} <= set(programs)
+    assert scripts.environment_problems(None, dict(scripts.USERS_OWN), programs, str(tmp_path / "package")) == []
+
+
+@pytest.mark.parametrize("change, words", [
+    ({}, []),
+    ({"shell of a shell": dict(stdout="", stderr="'cmd' is not recognized", exit_code=1)}, ["shell of a shell", "exit code 1", "0 variables", "not recognized"]),
+    ({"shell": dict(stdout="COMSPEC=x\n")}, ["shell:", "1 variables", "EUMBRA_CHECK_VALUE", "PYTHONHOME"]),
+    ({"python": dict(stdout="Fatal Python error")}, ["python:", "no JSON"]),
+    ({"python": dict(stdout=json.dumps({"_PYI_ARCHIVE_FILE": "x"}))}, ["python:", "of the package", "_PYI_ARCHIVE_FILE"]),
+])
+def test_script_check_says_where_the_environment_is_lost(check, change, words):
+    own = check.check_scripts.USERS_OWN
+    problems = check.check_scripts.environment_problems(dict(own), dict(own), _programs(check, change), str(ROOT / "package"))
+    assert bool(problems) == bool(words)
+    assert all(word in " ".join(problems) for word in words), problems
+
+
+def test_script_check_tells_eumbra_from_its_script(check):
+    own = check.check_scripts.USERS_OWN
+    lost = {name: None for name in own}
+    problems = " ".join(check.check_scripts.environment_problems(dict(own), lost, _programs(check), "/package"))
+    assert "the script itself" in problems and "Eumbra itself" not in problems
+    problems = " ".join(check.check_scripts.environment_problems(lost, lost, _programs(check), "/package"))
+    assert "Eumbra itself" in problems
+    assert check.check_scripts.environment_problems(None, dict(own), _programs(check), "/package") == []  # not measured
+
+
+def test_script_check_never_prints_other_variables(check):
+    """The reports are uploaded, and an environment may hold secrets."""
+    programs = _programs(check, {"shell": dict(stdout="API_TOKEN=secret-value\n", exit_code=0)})
+    own = check.check_scripts.USERS_OWN
+    assert "secret-value" not in " ".join(check.check_scripts.environment_problems(dict(own), dict(own), programs, "/package"))
+
+
+def test_script_check_knows_when_a_process_has_ended(check):
+    process = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    assert check.check_scripts.running(process.pid)
+    process.stdin.close()
+    # Not waited for: on Linux and macOS it stays in the list of processes, as in a container without an init process.
+    assert check.check_scripts.until(lambda: not check.check_scripts.running(process.pid), 30)
+    process.wait()
+
+
+def test_script_check_reports_a_program_that_does_not_start(check, tmp_path):
+    environment = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+    problems, facts = check.check_scripts.check(sys.executable, environment, tmp_path, tmp_path / "log.txt")  # Python knows no --smoke-test
+    assert facts == {} and "no server for the scripts" in problems[0]
 
 
 def test_headless_check_requires_the_packaged_programs_and_a_real_clashscore(check):
