@@ -414,6 +414,35 @@ def test_every_image_gets_the_programs_that_scripts_are_checked_with():
             assert name in system["programs"]
 
 
+def test_zypper_gets_package_names():
+    """`zypper install /usr/bin/curl` finds nothing: it does not search the file lists (openSUSE bug 1230094)."""
+    clean = _load(ROOT / "scripts" / "check_clean_linux.py")
+    command = clean.SYSTEMS["zypper"]["programs"]
+    assert command.startswith("zypper --non-interactive install ") and "/usr/bin/" not in command
+    assert {"bash", "curl", "glib2-tools", "sqlite3", "openssl", "python3"} <= set(command.split())  # gio is in glib2-tools
+
+
+@pytest.mark.parametrize("installs, absent, count", [(0, (), 0), (104, (), 1), (0, ("gio", "sqlite3"), 2), (104, ("curl", "gio", "sqlite3"), 4)])
+def test_programs_that_are_not_installed_are_reported(monkeypatch, installs, absent, count):
+    clean = _load(ROOT / "scripts" / "check_clean_linux.py")
+    tried = []
+
+    def fake_run(*command, check=True, **_):
+        assert not check  # an exception would lose the results of the analyses, which are complete by then
+        if command[-1] == "install them":
+            return subprocess.CompletedProcess(command, installs, "", "No provider of 'x' found.")
+        tried.append(command[-1])
+        return subprocess.CompletedProcess(command, int(Path(command[-1]).name in absent), "", "")
+
+    monkeypatch.setattr(clean, "run", fake_run)
+    problems = clean.install_programs("image", "install them")
+    assert len(problems) == count
+    assert sorted(tried) == ["/usr/bin/bash", "/usr/bin/curl", "/usr/bin/gio", "/usr/bin/openssl", "/usr/bin/python3", "/usr/bin/sqlite3"]
+    assert all(any(name in p for p in problems) for name in absent)
+    if installs:
+        assert "exit code 104" in problems[0] and "No provider" in problems[0]
+
+
 def test_package_has_no_libraries_that_only_a_command_prompt_needs(build, monkeypatch, tmp_path):
     """Bash of newer systems would load them when a user's script starts it, and does not start with them."""
     spec = (ROOT / "packaging" / "eumbra.spec").read_text(encoding="utf-8")

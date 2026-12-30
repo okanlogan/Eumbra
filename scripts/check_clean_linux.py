@@ -34,11 +34,11 @@ import check_package  # noqa: E402
 # The libraries that the package expects from every distribution. RPM packages can be asked for by these names.
 LIBRARIES = ("libGL.so.1", "libEGL.so.1", "libgbm.so.1", "libstdc++.so.6", "libgcc_s.so.1", "libxcb.so.1", "libxcb-dri3.so.0")
 RPM = " ".join(f"'{name}()(64bit)'" for name in LIBRARIES) + " xkeyboard-config fontconfig"
-RPM_PROGRAMS = "/usr/bin/bash /usr/bin/curl /usr/bin/gio /usr/bin/sqlite3 /usr/bin/openssl /usr/bin/python3"
 SYSTEMS = {  # `tools` is what the check itself needs in the image; `programs` are installed after the tests of the plain image
+    # zypper needs the names of packages: unlike dnf, it does not find /usr/bin/curl in the file lists.
     "apt-get": dict(refresh="apt-get update -qq", install="apt-get install -y --no-install-recommends " + " ".join(packaging_build.DEB_DEPENDS), tools="", programs="apt-get install -y --no-install-recommends curl libglib2.0-bin sqlite3 openssl python3", list="dpkg-query -W -f '${Package}\\n'"),
-    "dnf": dict(refresh="", install=f"dnf install -y --setopt=install_weak_deps=False {RPM} dejavu-sans-fonts", tools="dnf install -y tar gzip shadow-utils", programs=f"dnf install -y --setopt=install_weak_deps=False {RPM_PROGRAMS}", list="rpm -qa --qf '%{NAME}\\n'"),
-    "zypper": dict(refresh="zypper --non-interactive refresh", install=f"zypper --non-interactive install --no-recommends {RPM} dejavu-fonts", tools="zypper --non-interactive install --no-recommends tar gzip shadow", programs=f"zypper --non-interactive install --no-recommends {RPM_PROGRAMS}", list="rpm -qa --qf '%{NAME}\\n'"),
+    "dnf": dict(refresh="", install=f"dnf install -y --setopt=install_weak_deps=False {RPM} dejavu-sans-fonts", tools="dnf install -y tar gzip shadow-utils", programs="dnf install -y --setopt=install_weak_deps=False /usr/bin/bash /usr/bin/curl /usr/bin/gio /usr/bin/sqlite3 /usr/bin/openssl /usr/bin/python3", list="rpm -qa --qf '%{NAME}\\n'"),
+    "zypper": dict(refresh="zypper --non-interactive refresh", install=f"zypper --non-interactive install --no-recommends {RPM} dejavu-fonts", tools="zypper --non-interactive install --no-recommends tar gzip shadow", programs="zypper --non-interactive install --no-recommends bash curl glib2-tools sqlite3 openssl python3", list="rpm -qa --qf '%{NAME}\\n'"),
     "pacman": dict(refresh="pacman -Syu --noconfirm --disable-sandbox", install="pacman -S --noconfirm --needed --disable-sandbox libglvnd mesa libxcb gcc-libs xkeyboard-config fontconfig ttf-dejavu", tools="", programs="pacman -S --noconfirm --needed --disable-sandbox bash curl glib2 sqlite openssl python", list="pacman -Qq"),
 }
 QT = "PyQt6/Qt6"
@@ -92,6 +92,16 @@ def post(url, data):
     request = urllib.request.Request(url, json.dumps(data).encode(), {"Content-Type": "application/json"})
     with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=60) as reply:
         return json.load(reply)
+
+
+def install_programs(name, command):
+    """Install what PROGRAMS needs and look for each file. A failure is a problem, but the results so far are kept."""
+    p = run("docker", "exec", "-e", "DEBIAN_FRONTEND=noninteractive", name, "sh", "-ec", command, check=False)
+    problems = [f"the programs for scripts cannot be installed: exit code {p.returncode}\n{(p.stdout + p.stderr)[-1500:]}"] if p.returncode else []
+    for path in sorted({command.split()[0] for command in PROGRAMS.values()}):
+        if run("docker", "exec", name, "sh", "-c", 'test -x "$0"', path, check=False).returncode:
+            problems.append(f"{path} is not installed")
+    return problems
 
 
 def system_program_problems(base, shared, outside):
@@ -167,13 +177,13 @@ def compare_with_reference(name, start, program, folder, shared, prepared, progr
         return dict(problems=[f"no local server, exit code {process.poll()}"])
     got, tools = validation.analyses(base, shared, shared)
     good, rows = validation.compare_analyses(got)
-    run("docker", "exec", "-e", "DEBIAN_FRONTEND=noninteractive", name, "sh", "-ec", programs)
+    problems = install_programs(name, programs)
 
     def outside(command):
         p = run("docker", "exec", *start, name, "/bin/sh", "-c", command, check=False)
         return p.returncode, (p.stdout + p.stderr).strip()
 
-    problems = system_program_problems(base, shared, outside)
+    problems += system_program_problems(base, shared, outside)
     problems += [f"{row[0]}: {row}" for row in rows if row[-1] not in ("identical", "within_tolerance")]
     problems += [f"{t} is not the one of the package: {tools[t]}" for t in ("probe", "reduce") if not tools[t].startswith(folder)]
     return dict(problems=problems or ([] if good else ["different values"]), values=len(rows), identical=sum(r[-1] == "identical" for r in rows), tools=tools, comparison=rows)
