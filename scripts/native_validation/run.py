@@ -87,7 +87,7 @@ def call(*args, log=None, env=None, timeout=3600, check=True, cwd=ROOT):
 SOURCES = {
     "platform": (), "tools": ("backend/config.py", "backend/engines/", "scripts/bundle_engines.py", "scripts/install_dssp.py"), "data": ("scripts/native_validation/panel.json",),
     "science": ("backend/", "scripts/native_validation/"), "pytest": ("",), "frontend": ("frontend/",), "stress": ("backend/", "scripts/stress_test.py"),
-    "package": ("backend/", "frontend/", "packaging/", "docs/", "eumbra.py", "scripts/check_package.py", "scripts/native_validation/"),
+    "package": ("backend/", "frontend/", "packaging/", "docs/", "eumbra.py", "scripts/check_package.py", "scripts/check_scripts.py", "scripts/native_validation/"),
 }
 NEEDS_PROGRAMS = ("tools", "science", "pytest", "stress", "package")
 
@@ -533,13 +533,40 @@ def packaged_analyses(args, program):
         log.close()
 
 
+RELEASE_CHECKS = ("--smoke-test", "--smoke", "scripts")  # the parts of check_package.py --window; each one is required
+
+
+def release_problems(results):
+    """Reasons why a report of check_package.py is not a pass. Its exit code alone does not say what was checked."""
+    if not isinstance(results, dict):
+        return ["the report is not a list of named checks"]
+    problems = [f"{name}: unknown check" for name in sorted(set(results) - set(RELEASE_CHECKS))]
+    for name in RELEASE_CHECKS:
+        found = results.get(name)
+        if not isinstance(found, dict):
+            problems.append(f"{name}: {'not in the report' if found is None else 'no result'}")
+        elif found.get("problems") != []:
+            problems.append(f"{name}: {found.get('problems') or 'does not say whether there were problems'}")
+        elif not isinstance(found.get("result"), dict) or not found["result"]:
+            problems.append(f"{name}: nothing was measured")
+        elif name != "scripts" and found.get("exit_code") != 0:  # the check of the scripts ends by killing the program
+            problems.append(f"{name}: exit code {found.get('exit_code')}")
+    return problems
+
+
 def release_check(args, program):
     """The check of ci.yml and release.yml: no compiler, Clashscore from the package, and a window that works."""
     target = args.out / "release_check.json"
     target.unlink(missing_ok=True)
     code, text = call(*display(sys.executable, ROOT / "scripts" / "check_package.py", program, "--window", "--report", target), check=False)
-    results = json.loads(target.read_text(encoding="utf-8")) if target.is_file() else {}
-    return dict(ok=code == 0 and set(results) == {"--smoke-test", "--smoke"}, exit_code=code, results=results, **({} if results else {"output": text[-1500:]}))
+    try:
+        results = json.loads(target.read_text(encoding="utf-8"))
+        problems = release_problems(results)
+    except (OSError, ValueError) as exc:
+        results, problems = {}, [f"no readable report: {type(exc).__name__}: {exc}"]
+    if code != 0:
+        problems.append(f"exit code {code}")
+    return dict(ok=not problems, exit_code=code, results=results, **({"error": "; ".join(problems)} if problems else {}), **({} if results else {"output": text[-1500:]}))
 
 
 CONNECT = "import socket,sys; s=socket.socket(); s.settimeout(8); sys.exit(0 if s.connect_ex(('1.1.1.1',443))==0 else 3)"

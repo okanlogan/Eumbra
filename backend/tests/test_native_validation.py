@@ -239,6 +239,104 @@ def test_fingerprint_changes_with_the_code_a_step_uses():
     assert set(run.SOURCES) == set(run.STEPS)
 
 
+def test_package_result_depends_on_every_script_that_checks_it(monkeypatch):
+    """`--resume` must not keep a passed package after a change of the check itself."""
+    text = (ROOT / "scripts" / "check_package.py").read_text(encoding="utf-8")
+    own = [f"scripts/{name}.py" for name in re.findall(r"^import (\w+)", text, re.M) if (ROOT / "scripts" / f"{name}.py").is_file()]
+    assert "scripts/check_scripts.py" in own
+    for path in ("scripts/check_package.py", *own):
+        assert path.startswith(run.SOURCES["package"]), path
+    if run.output("git", "-C", ROOT, "rev-parse", "HEAD")[0] != 0:
+        return
+    monkeypatch.setattr(run, "NEEDS_PROGRAMS", ())
+    args, changed = Namespace(out=ROOT / "does-not-exist", only=[]), []
+    monkeypatch.setattr(run, "sha", lambda path: "changed" if Path(path).relative_to(ROOT).as_posix() in changed else "same")
+    before = run.fingerprint("package", args)
+    for path in ("scripts/check_package.py", *own):
+        changed[:] = [path]
+        assert run.fingerprint("package", args) != before, path
+
+
+# -- release_check: the report of scripts/check_package.py ------------------------------------------------
+
+
+def _release_report(**changes):
+    report = {"--smoke-test": dict(problems=[], exit_code=0, result={"ok": True}), "--smoke": dict(problems=[], exit_code=0, result={"title": "Eumbra"}),
+              "scripts": dict(problems=[], result={"peak_memory_mb": 51})}
+    for name, value in changes.items():
+        name = {"smoke_test": "--smoke-test", "smoke": "--smoke"}.get(name, name)
+        if value is None:
+            del report[name]
+        else:
+            report[name] = {**report.get(name, {}), **value} if isinstance(value, dict) else value
+    return report
+
+
+def _release_check(monkeypatch, tmp_path, report, exit_code=0):
+    """run.release_check with `report` (text or data; None: no file) in place of the real check_package.py."""
+    def call(*command, check=True, **_):
+        assert "--window" in command and not check
+        if report is not None:
+            (tmp_path / "release_check.json").write_text(report if isinstance(report, str) else json.dumps(report), encoding="utf-8")
+        return exit_code, "the output"
+
+    monkeypatch.setattr(run, "call", call)
+    return run.attempt(run.release_check, Namespace(out=tmp_path), tmp_path / "Eumbra")
+
+
+def test_release_check_accepts_a_complete_report(monkeypatch, tmp_path):
+    result = _release_check(monkeypatch, tmp_path, _release_report())
+    assert result["ok"] is True and "error" not in result
+    assert set(result["results"]) == {"--smoke-test", "--smoke", "scripts"}
+
+
+@pytest.mark.parametrize("report, exit_code, word", [
+    (_release_report(scripts=None), 0, "scripts"),  # the report of an older check_package.py
+    (_release_report(smoke=None), 0, "--smoke"),
+    (_release_report(smoke_test=None), 0, "--smoke-test"),
+    (_release_report(scripts=dict(problems=["a crash of a script ended Eumbra"])), 0, "a crash of a script ended Eumbra"),
+    (_release_report(scripts=dict(problems=["a crash of a script ended Eumbra"])), 1, "a crash of a script ended Eumbra"),
+    (_release_report(smoke=dict(problems=["no plot"])), 0, "no plot"),
+    (_release_report(smoke_test=dict(exit_code=1)), 0, "--smoke-test"),
+    (_release_report(smoke=dict(exit_code=None)), 0, "--smoke"),
+    (_release_report(scripts=dict(result={})), 0, "scripts"),  # nothing was measured
+    (_release_report(scripts={"problems": None}), 0, "scripts"),
+    (_release_report(scripts="passed"), 0, "scripts"),
+    (_release_report(unknown=dict(problems=[], result={"a": 1})), 0, "unknown"),
+    (_release_report(), 1, "exit code 1"),
+    ({}, 0, "scripts"),
+    ([], 0, "report"),
+    ('{"--smoke-test": {"problems": [', 0, "report"),  # cut off
+    ("", 0, "report"),
+    (None, 0, "report"),
+])
+def test_release_check_refuses_everything_else(monkeypatch, tmp_path, report, exit_code, word):
+    result = _release_check(monkeypatch, tmp_path, report, exit_code)
+    assert result["ok"] is False
+    assert word in result["error"]
+
+
+def test_release_check_does_not_use_an_old_report(monkeypatch, tmp_path):
+    (tmp_path / "release_check.json").write_text(json.dumps(_release_report()), encoding="utf-8")
+    assert _release_check(monkeypatch, tmp_path, None)["ok"] is False
+
+
+def test_release_check_expects_what_check_package_writes(monkeypatch, tmp_path):
+    """The two files must change together: here the report comes from the real check_package.py."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import check_package
+
+    monkeypatch.setattr(check_package, "start", lambda *_: (0, {"molprobity": None}, ""))
+    monkeypatch.setattr(check_package, "headless_problems", lambda _: [])
+    monkeypatch.setattr(check_package, "window_problems", lambda _: [])
+    monkeypatch.setattr(check_package.check_scripts, "check", lambda *_: ([], {"peak_memory_mb": 51}))
+    target = tmp_path / "report.json"
+    monkeypatch.setattr(sys, "argv", ["check_package.py", str(tmp_path / "Eumbra"), "--window", "--report", str(target)])
+    assert check_package.main() == 0
+    result = _release_check(monkeypatch, tmp_path, target.read_text(encoding="utf-8"))
+    assert result["ok"] is True, result.get("error")
+
+
 # -- First GitHub run: the Linux package could not open its window ----------------------------------------
 
 
