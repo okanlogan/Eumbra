@@ -104,6 +104,16 @@ else:  # ru_maxrss would include Eumbra, from which this process was split off
 """
 
 
+# The file is complete as soon as it is there. One that is written again and again is empty for a moment each time.
+ENDLESS = """import os, time
+with open({sign!r} + '.new', 'w') as f:
+    f.write(str(os.getpid()))
+os.replace({sign!r} + '.new', {sign!r})
+while True:
+    time.sleep(0.05)
+"""
+
+
 def get(url, data=None):
     request = urllib.request.Request(url, None if data is None else json.dumps(data).encode(), {"Content-Type": "application/json"})
     with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=180) as reply:
@@ -286,27 +296,24 @@ class Check:
     def end_of_eumbra(self):
         """If Eumbra is killed, its scripts end too."""
         sign = self.folder / "alive.txt"
-        text = f"import os, time\nwhile True:\n    with open({str(sign)!r}, 'w') as f:\n        f.write(f'{{os.getpid()}} {{time.time()}}')\n    time.sleep(0.05)\n"
 
         def ask():
             with contextlib.suppress(OSError, ValueError):
-                self.run(text, "endless.py")
+                self.run(ENDLESS.format(sign=str(sign)), "endless.py")
 
         threading.Thread(target=ask, daemon=True).start()
-        read = lambda: (sign.read_text().split() + [""] * 2)[:2] if sign.is_file() else ["", ""]  # noqa: E731
-        if not until(lambda: read()[1], 60):
+        if not until(sign.is_file, 60):
             return self.require(False, "the endless script did not start")
-        pid = None
-        until(lambda: read()[1])
-        with contextlib.suppress(ValueError):
-            pid = int(read()[0])
+        pid = int(sign.read_text())
+        if not running(pid):
+            return self.require(False, f"the endless script {pid} ended before Eumbra")
         start = time.monotonic()
         self.process.kill()
         self.process.wait(30)
-        ended = until(lambda: pid is not None and not running(pid))
+        ended = until(lambda: not running(pid))
         self.facts["script_ended_after_eumbra_s"] = round(time.monotonic() - start, 3)
         self.require(ended, f"the script {pid} goes on after Eumbra was killed")
-        if not ended and pid:
+        if not ended:
             subprocess.run(["taskkill", "/F", "/PID", str(pid)] if WINDOWS else ["kill", "-9", str(pid)], capture_output=True)
 
     def __call__(self):

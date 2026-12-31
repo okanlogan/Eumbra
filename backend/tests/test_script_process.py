@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -20,6 +22,71 @@ if str(ROOT) not in sys.path:
 from backend.api import scripts  # noqa: E402
 from backend.app import create_app  # noqa: E402
 from backend.core.editor import EditorSessionStore  # noqa: E402
+
+
+
+class Watched:
+    """Processes of which the test knows for certain whether they run: each one holds a connection to the test.
+
+    The system closes a connection when its process ends, in whatever way, and not before. A process that runs answers
+    each byte. (A file that a process writes again and again does not show this: it is empty for a moment at each write,
+    so a process that ends just then leaves it empty, and that looks the same as reading it while the process goes on.)
+    """
+
+    def __init__(self):
+        self.server, self.links, self.pids = socket.create_server(("127.0.0.1", 0)), {}, {}
+
+    def code(self, name, before_waiting=""):
+        """Python code of a process that runs until it is killed, or until the test is over."""
+        address = self.server.getsockname()
+        return (
+            f"import os, socket\nlink = socket.create_connection({address!r})\nlink.sendall(f'{name} {{os.getpid()}}\\n'.encode())\n"
+            f"{before_waiting}\nwhile link.recv(1):\n    link.sendall(b'.')\n"
+        )
+
+    def script(self):
+        """Code of a script that starts a program and goes on at the same time; both are watched."""
+        return self.code("script", f"import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', {self.code('program')!r}])")
+
+    def arrived(self, *names, seconds=0.05):
+        """Wait for connections, at most `seconds` for each. True as soon as all `names` run."""
+        while not set(names) <= set(self.links):
+            self.server.settimeout(seconds)
+            try:
+                link, _ = self.server.accept()
+            except TimeoutError:
+                return False
+            link.settimeout(30)
+            name, pid = link.makefile("rb", buffering=0).readline().decode().split()
+            self.links[name], self.pids[name] = link, int(pid)
+        return True
+
+    def ended(self, name, seconds):
+        """Whether the process ends within `seconds`."""
+        self.links[name].settimeout(seconds)
+        try:
+            return self.links[name].recv(1) == b""
+        except TimeoutError:
+            return False
+        except ConnectionError:  # Windows reports the end of a killed process in this way
+            return True
+
+    def answers(self, name):
+        """Whether the process still works, not only exists."""
+        self.links[name].settimeout(30)
+        try:
+            self.links[name].sendall(b"?")
+            return self.links[name].recv(1) == b"."
+        except (TimeoutError, ConnectionError):
+            return False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        for link in (*self.links.values(), self.server):
+            link.close()  # what still runs ends now by itself
+
 
 SHOW_ENVIRONMENT = [sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"]
 
@@ -207,26 +274,71 @@ def test_output_of_programs_appears_in_order(run):
     assert reply["stdout"].split() == ["1", "2", "3"]
 
 
-def test_time_limit_ends_the_script_and_its_programs(run, monkeypatch):
-    sign, wait = run.folder / "alive.txt", subprocess.Popen.wait
+def test_watched_processes_are_seen_to_run_and_to_end():
+    with Watched() as watched:
+        process = subprocess.Popen([sys.executable, "-c", watched.code("one")])
+        assert watched.arrived("one", seconds=60) and watched.answers("one")
+        assert not watched.ended("one", 0.5) and watched.answers("one")
+        os.kill(watched.pids["one"], signal.SIGTERM)
+        assert watched.ended("one", 30) and not watched.answers("one")
+        process.wait(30)
+        left = subprocess.Popen([sys.executable, "-c", watched.code("left")], stderr=subprocess.DEVNULL)
+        assert watched.arrived("left", seconds=60)
+    left.wait(30)  # nothing stays behind when a test fails
 
-    def out_of_time(process, timeout=None):  # as soon as the program runs, however slow this computer is
+
+def _run_out_of_time(run, monkeypatch, watched, patience=30):
+    """Run a script whose time is over as soon as it and its program run, however slow this computer is.
+
+    Returns the answer, and which of the two still ran when Eumbra had ended them.
+    """
+    names, running, left, late = ("script", "program"), [], [], []
+    wait, run_process = subprocess.Popen.wait, scripts._run_script_process
+
+    def out_of_time(process, timeout=None):
         if timeout != 77:
-            return wait(process, timeout)
-        for _ in range(1200):
-            if sign.is_file() and sign.read_text():
-                break
-            time.sleep(0.05)
+            return wait(process, patience if timeout is None and process in late else timeout)  # a script that goes on must not block the test
+        late.append(process)
+        if watched.arrived(*names, seconds=60):
+            running.extend(name for name in names if watched.answers(name))
         raise subprocess.TimeoutExpired(process.args, timeout)
+
+    def then_look(*args, **kwargs):
+        # Here and not after the answer: on Linux, the end of the thread that started the worker would end it as well.
+        try:
+            return run_process(*args, **kwargs)
+        finally:
+            left.extend(name for name in names if name in watched.links and not watched.ended(name, 0.5))
 
     monkeypatch.setattr(scripts, "_time_limit", lambda: 77)
     monkeypatch.setattr(subprocess.Popen, "wait", out_of_time)
-    writer = f"import time\nwhile True:\n    open({str(sign)!r}, 'w').write(str(time.time()))\n    time.sleep(0.05)\n"
-    reply = run(f"import subprocess\nsubprocess.run([{sys.executable!r}, '-c', {writer!r}])\n")
+    monkeypatch.setattr(scripts, "_run_script_process", then_look)
+    reply = run(watched.script())
+    assert running == list(names), (watched.pids, reply)
+    assert len({os.getpid(), *watched.pids.values()}) == 3
+    return reply, left
+
+
+def test_time_limit_ends_the_script_and_its_programs(run, monkeypatch):
+    with Watched() as watched:
+        reply, left = _run_out_of_time(run, monkeypatch, watched)
     assert (reply["status"], reply["returncode"], reply["stderr"]) == ("error", -1, "Python script execution timed out after 77s.")
-    before = sign.read_text()
-    time.sleep(0.5)
-    assert before and sign.read_text() == before
+    assert left == []
+
+
+@pytest.mark.parametrize("killed, expected", [("nothing", ["script", "program"]), ("only the script", ["program"])])
+def test_time_limit_that_leaves_a_process_running_is_noticed(run, monkeypatch, killed, expected):
+    """The check of the test above must fail if Eumbra does not end both."""
+    if sys.platform == "win32":
+        real = subprocess.run
+        incomplete = {"nothing": lambda command: [sys.executable, "-c", ""], "only the script": lambda command: [c for c in command if c != "/T"]}[killed]
+        monkeypatch.setattr(subprocess, "run", lambda command, **kwargs: real(incomplete(command) if command[0] == "taskkill" else command, **kwargs))
+    else:
+        monkeypatch.setattr(os, "killpg", {"nothing": lambda pid, sign: None, "only the script": os.kill}[killed])
+    with Watched() as watched:
+        _, left = _run_out_of_time(run, monkeypatch, watched, patience=1)
+        assert left == expected
+        assert watched.answers("program")
 
 
 def test_packaged_application_has_no_time_limit(monkeypatch):
@@ -293,6 +405,7 @@ from pathlib import Path
 sys.path.insert(0, {root!r})
 from backend.api import scripts
 folder = Path({folder!r})
+{first}
 
 def run():
     try:
@@ -307,10 +420,10 @@ threading.Thread(target=run, daemon=True).start()  # a daemon, as in Eumbra: it 
 sys.stdin.read()
 """
 
-    def __init__(self, folder, command):
+    def __init__(self, folder, command, first=""):
         self.folder, self.command = folder, command
         self.errors = open(folder / "eumbra-stderr.txt", "wb")
-        code = self.CODE.format(root=str(ROOT), folder=str(folder), command=command)
+        code = self.CODE.format(root=str(ROOT), folder=str(folder), command=command, first=first)
         self.process = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=self.errors)
 
     def answer(self):
@@ -367,28 +480,23 @@ def test_script_that_fails_at_its_start_is_explained_at_once(tmp_path):
 @pytest.mark.parametrize("end", ["closed", "killed"])
 def test_script_ends_with_eumbra_but_not_the_programs_it_left(tmp_path, end):
     """Every packaged application has to do this, each in the way of its system."""
-    signs, runner = {n: tmp_path / f"{n}.txt" for n in ("script", "program")}, tmp_path / "runner.py"
-    writer = "import os, time\nwhile True:\n    open({0!r}, 'w').write(f'{{os.getpid()}} {{time.time()}}')\n    time.sleep(0.05)\n"
-    program = [sys.executable, "-c", writer.format(str(signs["program"]))]
-    runner.write_text(f"import subprocess\nsubprocess.Popen({program!r})\n" + writer.format(str(signs["script"])), encoding="utf-8")
-    eumbra = PretendedEumbra(tmp_path, [sys.executable, str(ROOT / "eumbra.py"), "--script-worker", str(runner)])
+    runner = tmp_path / "runner.py"
+    with Watched() as watched:
+        runner.write_text(watched.script(), encoding="utf-8")
+        with PretendedEumbra(tmp_path, [sys.executable, str(ROOT / "eumbra.py"), "--script-worker", str(runner)]) as eumbra:
+            eumbra.wait_for(lambda: watched.arrived("script", "program"), "No sign of the script or its program")
+            assert not watched.ended("script", 0.7) and watched.answers("script") and watched.answers("program")
+            eumbra.end(end)
+            assert watched.ended("script", 1)
+            assert not watched.ended("program", 1.7) and watched.answers("program")
 
-    def goes_on(name):
-        before = signs[name].read_text()
-        time.sleep(0.7)
-        return signs[name].read_text() != before
 
-    try:
-        for name, sign in signs.items():
-            eumbra.wait_for(lambda sign=sign: sign.is_file() and " " in sign.read_text(), f"No sign of the {name}")
-        assert goes_on("script") and goes_on("program")
-        eumbra.end(end)
-        time.sleep(1)
-        assert not goes_on("script")
-        assert goes_on("program")
-    finally:
-        eumbra.__exit__()
-        for sign in signs.values():
-            pid = sign.read_text().split()[0] if sign.is_file() and sign.read_text() else None
-            if pid:
-                subprocess.run(["taskkill", "/F", "/PID", pid] if sys.platform == "win32" else ["kill", "-9", pid], capture_output=True)
+def test_script_that_goes_on_without_eumbra_is_noticed(tmp_path):
+    """The check of the test above must fail if nothing ends the script: here without the worker and the Windows job."""
+    runner = tmp_path / "runner.py"
+    with Watched() as watched:
+        runner.write_text(watched.script(), encoding="utf-8")
+        with PretendedEumbra(tmp_path, [sys.executable, str(runner)], "scripts.end_with_eumbra = lambda process: None") as eumbra:
+            eumbra.wait_for(lambda: watched.arrived("script", "program"), "No sign of the script or its program")
+            eumbra.end("killed")
+            assert not watched.ended("script", 1) and watched.answers("script")

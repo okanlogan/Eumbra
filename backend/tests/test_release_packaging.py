@@ -302,6 +302,62 @@ def test_script_check_knows_when_a_process_has_ended(check):
     process.wait()
 
 
+SLOW_WRITING = """import builtins, time
+class Slow:
+    def __init__(self, file): self.file = file
+    def __enter__(self): return self
+    def __exit__(self, *_): self.file.close()
+    def write(self, text):
+        time.sleep(0.3)
+        self.file.write(text)
+really_open = open
+builtins.open = lambda *args: Slow(really_open(*args))
+"""
+
+
+@pytest.mark.parametrize("ends", [True, False])
+def test_script_check_sees_whether_a_script_ends_with_eumbra(check, monkeypatch, tmp_path, ends):
+    """Also if the check looks at the worst moment: a file is empty between its opening and its first text."""
+    scripts, started, sign = check.check_scripts, [], tmp_path / "alive.txt"
+    really_until = scripts.until
+
+    class Eumbra:
+        pid = os.getpid()
+
+        def kill(self):
+            if ends:
+                started[0].kill()
+
+        def wait(self, _):
+            if ends:
+                started[0].wait(30)
+
+    checked = scripts.Check("", Eumbra(), tmp_path)
+    monkeypatch.setattr(checked, "run", lambda text, _name: started.append(subprocess.Popen([sys.executable, "-c", SLOW_WRITING + text])))
+
+    def until(condition, seconds=1.0):  # shorter than for a real package
+        met = really_until(condition, seconds)
+        really_until(lambda: sign.is_file() and not sign.read_text(), 0.7)  # the worst moment, if there is one
+        return met
+
+    monkeypatch.setattr(scripts, "until", until)
+    try:
+        checked.end_of_eumbra()
+        assert [p for p in checked.problems if "goes on after Eumbra was killed" not in p] == []
+        assert checked.problems == ([] if ends else [f"the script {int(sign.read_text())} goes on after Eumbra was killed"])  # in a venv on Windows not started[0].pid
+    finally:
+        started[0].kill()
+        started[0].wait(30)
+
+
+def test_script_check_refuses_a_script_that_ended_too_early(check, monkeypatch, tmp_path):
+    """Such a script says nothing about the end of Eumbra."""
+    checked = check.check_scripts.Check("", None, tmp_path)
+    monkeypatch.setattr(checked, "run", lambda text, _name: subprocess.run([sys.executable, "-c", text.replace("while True:", "while False:")]))
+    checked.end_of_eumbra()
+    assert len(checked.problems) == 1 and "ended before Eumbra" in checked.problems[0]
+
+
 def test_script_check_reports_a_program_that_does_not_start(check, tmp_path):
     environment = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
     problems, facts = check.check_scripts.check(sys.executable, environment, tmp_path, tmp_path / "log.txt")  # Python knows no --smoke-test
