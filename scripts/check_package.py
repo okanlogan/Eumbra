@@ -100,6 +100,7 @@ def main():
     ap.add_argument("--report", type=Path, help="write the results to this JSON file")
     args = ap.parse_args()
     program, results = args.program.absolute(), {}
+    before = () if check_scripts.WINDOWS else set(check_scripts.processes())
     with tempfile.TemporaryDirectory(prefix="eumbra-check-", ignore_cleanup_errors=True) as td:
         checks = [("--smoke-test", "EUMBRA_SMOKE_REPORT", headless_problems, 300)]
         if args.window:
@@ -113,7 +114,7 @@ def main():
             print(f"{program} {option}: {'; '.join(problems) if problems else 'passed'}", flush=True)
         data, log = Path(td) / "data-scripts", Path(td) / "scripts.log"
         data.mkdir()
-        problems, facts = check_scripts.check(program, environment(data, args.default_data), data, log)
+        problems, facts = check_scripts.check(program, environment(data, args.default_data), data, log, before)
         results["scripts"] = dict(problems=problems, result=facts, **({"output": log.read_text(encoding="utf-8", errors="replace")[-2500:]} if problems else {}))
         print(f"{program} scripts: {'; '.join(problems) if problems else 'passed'}", flush=True)
     text = json.dumps(results, indent=1, ensure_ascii=False)

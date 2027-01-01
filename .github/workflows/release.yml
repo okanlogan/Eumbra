@@ -215,7 +215,7 @@ jobs:
           python scripts/check_package.py "$mnt/Eumbra.app/Contents/MacOS/Eumbra" --window --default-data
           test -d "$HOME/Library/Application Support/Eumbra"
           cd /
-          hdiutil detach "$mnt"
+          python "$GITHUB_WORKSPACE/scripts/detach_image.py" "$mnt" # "-force" only after a failure, to clean up
           trap - EXIT
           if mount | grep -qF "$(basename "$mnt")"; then echo "volume still mounted"; exit 1; fi
           echo "Disk image attach/smoke/detach check passed."

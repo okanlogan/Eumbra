@@ -148,6 +148,26 @@ def running(pid):
         kernel.CloseHandle(ctypes.c_void_p(handle))
 
 
+def processes():
+    """{process ID: file of its program} of all processes that this user may see. Not for Windows."""
+    found = {}
+    if MAC:
+        library = ctypes.CDLL("/usr/lib/libproc.dylib")
+        for pid in subprocess.run(["ps", "-axo", "pid="], capture_output=True, text=True).stdout.split():
+            path = ctypes.create_string_buffer(4096)
+            if library.proc_pidpath(int(pid), path, len(path)) > 0:
+                found[int(pid)] = os.fsdecode(path.value)
+    else:
+        for folder in Path("/proc").glob("[0-9]*"):
+            with contextlib.suppress(OSError):  # ended meanwhile, or of another user
+                found[int(folder.name)] = os.readlink(folder / "exe")
+    return found
+
+
+def within(program, folder):
+    return program.startswith((f"{folder}/", f"{os.path.realpath(folder)}/"))
+
+
 def environment_of(pid):
     """USERS_OWN as the process `pid` has them. None if that cannot be read here."""
     try:
@@ -198,9 +218,9 @@ def until(condition, seconds=20.0):
 
 
 class Check:
-    def __init__(self, base, process, folder):
-        self.base, self.process, self.folder = base, process, folder
-        self.problems, self.facts, self.pids = [], {}, []
+    def __init__(self, base, process, folder, before=()):
+        self.base, self.process, self.folder, self.before = base, process, folder, before
+        self.problems, self.facts, self.pids, self.package = [], {}, [], None
 
     def require(self, good, text):
         if not good:
@@ -264,6 +284,7 @@ class Check:
         if MAC:
             self.require(found["applications"], "lsappinfo lists no application, so the Dock was not checked")
         self.facts["surroundings"] = found
+        self.package = Path(found["package"]).parent  # Linux: the folder of Eumbra; macOS: Eumbra.app/Contents
 
     def measure(self):
         """Not judged: computers differ."""
@@ -316,8 +337,23 @@ class Check:
         if not ended:
             subprocess.run(["taskkill", "/F", "/PID", str(pid)] if WINDOWS else ["kill", "-9", str(pid)], capture_output=True)
 
+    def of_the_package(self):
+        return {pid: program for pid, program in processes().items() if pid not in self.before and within(program, self.package)}
+
+    def package_is_seen(self):
+        """Otherwise nothing_left() would prove nothing."""
+        if not WINDOWS:
+            self.require(self.package and self.process.pid in self.of_the_package(), f"Eumbra ({self.process.pid}) is not seen as a process of {self.package}")
+
+    def nothing_left(self):
+        """No process of the package is left, whoever started it: scripts, their pools, helpers of the window, Reduce, Probe."""
+        if not WINDOWS:  # there the uninstaller finds files that are in use
+            until(lambda: not self.of_the_package(), 5)
+            left = self.of_the_package()
+            self.require(not left, f"processes of the package still run: {left}")
+
     def __call__(self):
-        for step in (self.scripts_at_the_same_time, self.ends, self.surroundings, self.libraries_and_open_structure, self.measure, self.crash, self.end_of_eumbra):
+        for step in (self.scripts_at_the_same_time, self.ends, self.surroundings, self.libraries_and_open_structure, self.measure, self.crash, self.package_is_seen, self.end_of_eumbra, self.nothing_left):
             try:
                 if step() is False:
                     break
@@ -331,8 +367,8 @@ class Check:
         return self.problems, self.facts
 
 
-def check(program, env, folder, log):
-    """Start `program` and return the problems and the measured values."""
+def check(program, env, folder, log, before=()):
+    """Start `program` and return the problems and the measured values. `before`: processes that are not of this check."""
     folder = folder.resolve()
     sign = folder / "server.json"
     with open(log, "wb") as output:
@@ -340,7 +376,7 @@ def check(program, env, folder, log):
         try:
             if not until(lambda: sign.is_file() or process.poll() is not None, 180) or not sign.is_file():
                 return [f"no server for the scripts, exit code {process.poll()}"], {}
-            return Check(f"http://127.0.0.1:{json.loads(sign.read_text(encoding='utf-8'))['port']}", process, folder)()
+            return Check(f"http://127.0.0.1:{json.loads(sign.read_text(encoding='utf-8'))['port']}", process, folder, before)()
         finally:
             if process.poll() is None:
                 process.kill()

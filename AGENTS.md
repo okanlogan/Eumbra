@@ -70,7 +70,7 @@ Standalone structural bioinformatics desktop workbench. `APP_VERSION` is `0.3.6`
   - `platform_support.script_program()` names the program: Eumbra itself on Linux, `EumbraScript` next to it on Windows and macOS. `eumbra.spec` builds both from the same code. `EumbraScript` is a console program: on Windows the programs of a script share its hidden console, on macOS it skips `argv_emulation`, which would take part in Finder's events. `eumbra.py` refuses to open a window from it.
   - It ends with Eumbra, even if Eumbra is killed: `prctl` (Linux), `kqueue` (macOS), a job object with silent breakaway (Windows, `end_with_eumbra`). Programs that the script left running go on.
   - On Windows it undoes PyInstaller's `SetDllDirectory`, which started programs inherit (`leave_package_dll_folder`).
-  - `scripts/check_scripts.py`, called by `check_package.py`, proves all this on every built and installed package.
+  - `scripts/check_scripts.py`, called by `check_package.py`, proves all this on every built and installed package. On Linux and macOS it also requires that no process of the package is left.
   - Start every program that is not part of the package with `subprocess_hidden_kwargs()`. It uses `platform_support.external_environment`, which gives back the user's `LD_LIBRARY_PATH`, `QT_PLUGIN_PATH` and `QML2_IMPORT_PATH`. `QtWebEngineProcess` needs the package's own values, so they stay in the main process.
   - The packaged application has no time limit for scripts; from source it is 120 s. `backend/tests/test_script_process.py` covers both ways.
 - CI: `.github/workflows/ci.yml` (push/PR to `main`) and `release.yml` (tags) build USalign, Reduce and Probe (`scripts/bundle_engines.py`), run pytest and the source `--smoke-test`, build with `packaging/build.py --release`, and run `scripts/check_package.py --window` on the frozen binary on Windows, Linux (`xvfb-run`) and macOS arm64. That script hides compilers and the build's data folder, requires a Clashscore from the packaged Reduce and Probe, and opens the real window (`--smoke`); `--smoke-test` alone does not notice a missing window library. On `win64`, `release.yml` also:
@@ -95,7 +95,7 @@ Standalone structural bioinformatics desktop workbench. `APP_VERSION` is `0.3.6`
   - checks `Eumbra.app`, the `Applications` symlink and the read-only mount;
   - checks the `Info.plist` document type with `PlistBuddy`;
   - runs `check_package.py --window` on the app binary and checks `~/Library/Application Support/Eumbra`;
-  - detaches with `hdiutil detach`.
+  - detaches with `scripts/detach_image.py`: the normal `hdiutil detach`, repeated only for "Resource busy", and a proof that the image is gone. The log names the process that held it. `-force` only cleans up after a failure.
 
   All six assets are published.
 

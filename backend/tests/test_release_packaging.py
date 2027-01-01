@@ -85,6 +85,9 @@ def test_workflow_builds_all_engines_and_a_release_package(name):
 
 def test_release_checks_every_installer_before_the_release():
     text = WORKFLOWS["release"]
+    disk_image = text[text.index("- name: Disk image check"):].split("- name:")[1]
+    assert disk_image.index("check_package.py") < disk_image.index('scripts/detach_image.py" "$mnt"') < disk_image.index("volume still mounted")
+    assert [line.strip() for line in disk_image.splitlines() if "hdiutil detach" in line] == ["trap 'hdiutil detach \"$mnt\" -force >/dev/null 2>&1 || true' EXIT"]
     for step in ("Installer check", "Debian package check", "Disk image check"):
         body = text[text.index(step):].split("\n      - name:")[0]
         assert "check_package.py" in body, step
@@ -226,7 +229,7 @@ def test_package_is_refused_if_its_scripts_are_not_checked(check, monkeypatch, t
     monkeypatch.setattr(sys, "argv", ["check_package.py", str(tmp_path / "Eumbra"), "--report", str(tmp_path / "report.json")])
     assert check.main() == 0
     assert json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))["scripts"]["result"] == {"empty_script_s": [0.2]}
-    monkeypatch.setattr(check.check_scripts, "check", lambda _program, _env, folder, log: (log.write_text("log"), next(answers))[1])
+    monkeypatch.setattr(check.check_scripts, "check", lambda _program, _env, folder, log, _before: (log.write_text("log"), next(answers))[1])
     assert check.main() == 1
     assert "a crash of a script ended Eumbra" in capsys.readouterr().out
 
@@ -356,6 +359,45 @@ def test_script_check_refuses_a_script_that_ended_too_early(check, monkeypatch, 
     monkeypatch.setattr(checked, "run", lambda text, _name: subprocess.run([sys.executable, "-c", text.replace("while True:", "while False:")]))
     checked.end_of_eumbra()
     assert len(checked.problems) == 1 and "ended before Eumbra" in checked.problems[0]
+
+
+if sys.platform != "win32":  # there the uninstaller of the release check finds files in use
+
+    def test_script_check_finds_processes_that_the_package_left(check, monkeypatch, tmp_path):
+        """Whoever started them: here a program without any connection to the check."""
+        scripts = check.check_scripts
+        before = set(scripts.processes())
+        assert os.getpid() in before
+        code = "import sys\nprint('ready', flush=True)\nsys.stdin.read()"
+        with subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as left:
+            try:
+                assert left.stdout.readline() == "ready\n"
+                checked = scripts.Check("", left, tmp_path, before)
+                checked.package_is_seen()
+                assert len(checked.problems) == 1 and "is not seen" in checked.problems.pop()  # the folder is not known yet
+                checked.package = Path(scripts.processes()[left.pid]).parent
+                checked.package_is_seen()
+                assert checked.problems == []
+                really_until = scripts.until
+                monkeypatch.setattr(scripts, "until", lambda condition, seconds: really_until(condition, 0.2))
+                checked.nothing_left()
+                assert len(checked.problems) == 1 and f"still run: {{{left.pid}: " in checked.problems.pop()
+                monkeypatch.setattr(scripts, "until", really_until)
+            finally:
+                left.kill()
+                left.wait(30)
+            checked.nothing_left()
+            assert checked.problems == []
+
+    def test_check_of_the_package_also_sees_what_the_window_left(check, monkeypatch, tmp_path):
+        """Processes are compared with those before the first start of Eumbra, not before the check of the scripts."""
+        order, given = [], []
+        monkeypatch.setattr(check.check_scripts, "processes", lambda: order.append("processes") or {1: "/sbin/init"})
+        monkeypatch.setattr(check, "start", lambda *_: order.append("start") or (0, _report(), ""))
+        monkeypatch.setattr(check.check_scripts, "check", lambda *arguments: given.append(arguments[4]) or ([], {"a": 1}))
+        monkeypatch.setattr(sys, "argv", ["check_package.py", str(tmp_path / "Eumbra")])
+        assert check.main() == 0
+        assert order == ["processes", "start"] and given == [{1}]
 
 
 def test_script_check_reports_a_program_that_does_not_start(check, tmp_path):
