@@ -88,7 +88,7 @@ Standalone structural bioinformatics desktop workbench. `APP_VERSION` is `0.3.6`
   - runs `check_package.py /usr/bin/eumbra --window`, then diffs `/opt/eumbra` before and after;
   - checks that `~/.local/share/eumbra` exists;
   - runs `dpkg -r eumbra` and asserts every installed path is gone;
-  - in the job `linux-packages`, installs the `.deb` and unpacks the `.tar.gz` in plain Ubuntu 22.04, 24.04, 26.04 and Debian 12 images, opens the window and compares 23 analyses with the scientific reference (`scripts/check_clean_linux.py --analyses`). `publish` waits for it. The job `other-linux` does the same with the `.tar.gz` on Fedora, Arch Linux, openSUSE Leap and Linux Mint; `publish` does not wait for it, because those images change at any time.
+  - in the job `linux-packages`, installs the `.deb` and unpacks the `.tar.gz` in plain Ubuntu 22.04, 24.04, 26.04 and Debian 12 images, opens the window and compares 23 analyses with the scientific reference (`scripts/check_clean_linux.py --analyses`). `publish` waits for it. The job `other-linux` does the same with the `.tar.gz` on Fedora, Arch Linux, openSUSE Leap and Linux Mint; `publish` does not wait for it, because those images change at any time. Both jobs need only a Linux build that passed (its output `linux_artifact`), so they also run if the Windows or macOS build failed; `publish` needs all builds and `linux-packages`, and its condition must not contain a status function such as `always()`.
 
   On `macos-arm64` (`.dmg`), `release.yml`:
   - runs `hdiutil verify`, then attaches with `-nobrowse -readonly`;

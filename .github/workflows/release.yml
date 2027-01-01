@@ -19,6 +19,8 @@ jobs:
     container: ${{ matrix.container }} # empty: directly on the runner
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
+      # Only from a Linux build that passed all its steps; GitHub ignores the empty values of the other builds.
+      linux_artifact: ${{ matrix.asset_label == 'linux-x64' && steps.upload.outputs.artifact-id || '' }}
     env:
       EUMBRA_DATA_DIR: ${{ github.workspace }}/.ci_data
       PYTHONUTF8: "1"
@@ -221,6 +223,7 @@ jobs:
           echo "Disk image attach/smoke/detach check passed."
 
       - name: Upload platform release artifact
+        id: upload
         uses: actions/upload-artifact@v6
         with:
           name: eumbra-${{ matrix.asset_label }}
@@ -228,9 +231,11 @@ jobs:
           if-no-files-found: error
 
   # The build machine has many libraries of its own. A plain system shows what the packages really ask for.
+  # It needs only the Linux build, so it also runs if another build failed. `publish` still needs them all.
   linux-packages:
     name: Linux packages (${{ matrix.image }})
     needs: build
+    if: ${{ !cancelled() && needs.build.outputs.linux_artifact != '' }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -259,7 +264,8 @@ jobs:
       - name: Download the Linux packages
         uses: actions/download-artifact@v7
         with:
-          name: eumbra-linux-x64
+          # Not by name: a re-run also sees the packages of the attempt before.
+          artifact-ids: ${{ needs.build.outputs.linux_artifact }}
           path: release
 
       - name: Clean Linux check (.deb and .tar.gz, with window, Clashscore and 23 analyses)
@@ -317,6 +323,7 @@ jobs:
   other-linux:
     name: Other Linux (${{ matrix.name }})
     needs: build
+    if: ${{ !cancelled() && needs.build.outputs.linux_artifact != '' }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -345,7 +352,8 @@ jobs:
       - name: Download the Linux packages
         uses: actions/download-artifact@v7
         with:
-          name: eumbra-linux-x64
+          # Not by name: a re-run also sees the packages of the attempt before.
+          artifact-ids: ${{ needs.build.outputs.linux_artifact }}
           path: release
 
       - name: Portable package check (.tar.gz, with window, Clashscore and 23 analyses)

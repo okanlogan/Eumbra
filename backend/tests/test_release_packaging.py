@@ -2,6 +2,7 @@
 
 import hashlib
 import importlib.util
+import itertools
 import json
 import os
 import re
@@ -642,6 +643,102 @@ def test_package_has_no_libraries_that_only_a_command_prompt_needs(build, monkey
         (folder / name).write_bytes(_elf("GLIBC_2.34"))
         with pytest.raises(RuntimeError, match=re.escape(name)):
             build.check_linux_baseline(folder, release=True)
+
+
+# -- Which jobs of release.yml run when another one failed ------------------------------------------------
+
+
+def _release_job(name):
+    text = WORKFLOWS["release"]
+    return re.split(r"(?m)^  (?=\S)", text[text.index("\njobs:\n") + 7 :])[["build", "linux-packages", "other-linux", "publish"].index(name) + 1]
+
+
+def _condition(job):
+    """(jobs it needs, condition) as written in release.yml."""
+    body = _release_job(job)
+    needs, condition = re.search(r"(?m)^    needs: (.+)$", body)[1], re.search(r"(?m)^    if: (.+)$", body)
+    return re.findall(r"[\w-]+", needs), condition[1] if condition else ""
+
+
+def _evaluate(expression, values, cancelled=False, ancestors_ok=True):
+    """The part of GitHub's expressions that release.yml uses in the conditions of its jobs and in the output of `build`."""
+    functions = dict(cancelled=lambda: cancelled, always=lambda: True, success=lambda: ancestors_ok and not cancelled, failure=lambda: not ancestors_ok, startsWith=lambda text, start: text.startswith(start))
+    code = re.sub(r"^\$\{\{\s*|\s*\}\}$", "", expression.strip())
+    code = re.sub(r"!(?!=)", " not ", code.replace("&&", " and ").replace("||", " or "))
+    code = re.sub(r"\b(?:github|needs|matrix|steps)\.[\w.-]+", lambda name: repr(values[name[0]]), code).strip()
+    return eval(code, {"__builtins__": {}}, functions)  # noqa: S307 - text of this repository
+
+
+def _runs(job, results, values, cancelled):
+    needs, condition = _condition(job)
+    ok = all(results[n] == "success" for n in needs)
+    if not re.search(r"\b(success|failure|always|cancelled)\(\)", condition):  # GitHub then adds "success() &&"
+        condition = f"success() && ({condition or '1 == 1'})"
+    return bool(_evaluate(condition, values, cancelled, ok))
+
+
+def _release_run(failed=(), cancelled=False, ref="refs/heads/ci/native-validation"):
+    """Results of the jobs of release.yml if the parts in `failed` fail."""
+    output = re.search(r"(?m)^      linux_artifact: (.+)$", _release_job("build"))[1]
+    artifact = ""
+    for target in ("win64", "linux-x64", "macos-arm64"):  # an empty output does not replace that of another job of the matrix
+        uploaded = "" if target in failed else {"win64": "11", "linux-x64": "22", "macos-arm64": "33"}[target]
+        artifact = _evaluate(output, {"matrix.asset_label": target, "steps.upload.outputs.artifact-id": uploaded}) or artifact
+    values = {"github.ref": ref, "needs.build.outputs.linux_artifact": artifact}
+    results = {"build": "failure" if {"win64", "linux-x64", "macos-arm64"} & set(failed) else "success"}
+    for job in ("linux-packages", "other-linux", "publish"):
+        results[job] = ("failure" if job in failed else "success") if _runs(job, results, values, cancelled) else "skipped"
+    return results, artifact
+
+
+TAG = "refs/tags/v9.9.9"
+
+
+@pytest.mark.parametrize("failed", [(), ("win64",), ("macos-arm64",), ("win64", "macos-arm64")])
+def test_linux_packages_are_tested_whatever_the_other_builds_do(failed):
+    results, artifact = _release_run(failed, ref=TAG)
+    assert artifact == "22"  # the package of Linux, never that of another system
+    assert (results["linux-packages"], results["other-linux"]) == ("success", "success")
+    assert results["publish"] == ("skipped" if failed else "success")
+
+
+@pytest.mark.parametrize("failed", [("linux-x64",), ("linux-x64", "macos-arm64"), ("win64", "linux-x64", "macos-arm64")])
+def test_failed_linux_build_is_not_tested_as_if_it_had_passed(failed):
+    results, artifact = _release_run(failed, ref=TAG)
+    assert artifact == ""
+    assert {results[j] for j in ("linux-packages", "other-linux", "publish")} == {"skipped"}
+
+
+@pytest.mark.parametrize("failed", [(), ("macos-arm64",)])
+def test_cancelled_run_starts_no_further_job(failed):
+    results, _ = _release_run(failed, cancelled=True, ref=TAG)
+    assert {results[j] for j in ("linux-packages", "other-linux", "publish")} == {"skipped"}
+
+
+def test_release_is_published_only_if_every_required_job_passed():
+    required = ("win64", "linux-x64", "macos-arm64", "linux-packages")
+    for n in range(len(required) + 1):
+        for failed in itertools.combinations(required, n):
+            assert _release_run(failed, ref=TAG)[0]["publish"] == ("skipped" if failed else "success"), failed
+            assert _release_run(failed)[0]["publish"] == "skipped", failed  # no tag
+    assert _release_run(("other-linux",), ref=TAG)[0]["publish"] == "success"  # Fedora, Arch Linux, openSUSE, Mint: information only
+    # No function that would let it run in spite of a failure.
+    assert _condition("publish") == (["build", "linux-packages"], "startsWith(github.ref, 'refs/tags/v')")
+
+
+def test_linux_jobs_test_exactly_the_package_that_this_build_uploaded():
+    """By ID. After "Re-run all jobs", the run still holds the packages of the attempt before, under the same name."""
+    build = _release_job("build")
+    steps = build.split("\n      - name: ")[1:]
+    assert steps[-1].startswith("Upload platform release artifact\n        id: upload\n        uses: actions/upload-artifact@")  # after every check
+    assert "\n        if:" not in steps[-1] and "if-no-files-found: error" in steps[-1]
+    assert build.count("id: upload") == 1 and "always()" not in build and "cancelled()" not in build
+    for job in ("linux-packages", "other-linux"):
+        downloads = [step for step in _release_job(job).split("\n      - name: ") if "actions/download-artifact@" in step]
+        assert len(downloads) == 1
+        assert re.search(r"(?m)^          artifact-ids: \$\{\{ needs\.build\.outputs\.linux_artifact \}\}$", downloads[0])
+        assert not re.search(r"(?m)^          (name|pattern|run-id|repository|github-token):", downloads[0])
+        assert "\n        if:" not in downloads[0]
 
 
 def test_other_distributions_are_tested_but_do_not_hold_up_a_release():
