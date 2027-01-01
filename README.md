@@ -83,7 +83,7 @@ Repository: **https://github.com/okanlogan/Eumbra**
 
 #### Linux compatibility
 
-These results are for the 0.3.6 test packages built from commit `3c4c843` (GitHub run 52777020546, 30 December 2026), not for a published release. A check passes if the window opens, a MolProbity Clashscore is computed, 23 analyses agree with the reference values, and `bash`, `curl`, `gio`, `sqlite3`, `openssl` and `python3` of the system work when a user's Python script starts them.
+These results are for the 0.3.6 test packages built from commit `cfdf310` (GitHub run 53187093613, 1 January 2027), not for a published release. A check passes if the window opens, a MolProbity Clashscore is computed, 23 analyses agree with the reference values, and `bash`, `curl`, `gio`, `sqlite3`, `openssl` and `python3` of the system work when a user's Python script starts them.
 
 | Distribution (x64) | glibc | `.deb` | `.tar.gz` | Status |
 |---|---|---|---|---|
