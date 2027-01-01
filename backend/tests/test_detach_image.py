@@ -4,6 +4,8 @@ from pathlib import Path
 import plistlib
 import subprocess
 import sys
+import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -15,6 +17,11 @@ DONE = (0, '"disk31" ejected.\n')
 LSOF = "COMMAND   PID   USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\nReportCra 812 runner  txt    REG   1,31   119344   31 {mount}/Eumbra.app/Contents/MacOS/EumbraScript\n"
 
 
+def _pause_with(monkeypatch, sleep):
+    """Only for detach_image: subprocess waits with the same time.sleep."""
+    monkeypatch.setattr(detach_image, "time", SimpleNamespace(sleep=sleep, monotonic=time.monotonic))
+
+
 class Mac:
     """Answers of hdiutil, lsof and ps. `replies`: one for each normal detach; the image is gone after DONE."""
 
@@ -22,7 +29,8 @@ class Mac:
         self.mount, self.replies, self.holders, self.leaves = str(mount), list(replies), holders, leaves_after_busy
         self.attached, self.commands, self.pauses = True, [], []
         monkeypatch.setattr(detach_image, "call", self.call)
-        monkeypatch.setattr(detach_image.time, "sleep", self.pauses.append)
+        monkeypatch.setattr(detach_image, "SETTLE", 0)
+        _pause_with(monkeypatch, self.pauses.append)
         monkeypatch.setattr(detach_image, "processes", lambda: programs or {})
         monkeypatch.setattr(detach_image.os.path, "ismount", lambda path: self.attached)
 
@@ -107,6 +115,15 @@ def test_success_needs_the_image_to_be_gone(monkeypatch, tmp_path, capsys):
     assert detach_image.detach(tmp_path) == 1  # no longer mounted, but the disk is still attached
 
 
+def test_list_of_images_may_lag_behind_a_successful_detach(monkeypatch, tmp_path):
+    mac, looks = Mac(monkeypatch, tmp_path, [DONE]), []
+    monkeypatch.setattr(detach_image, "SETTLE", 60)
+    really_gone = detach_image.gone
+    monkeypatch.setattr(detach_image, "gone", lambda *image: looks.append(1) or (len(looks) > 2 and really_gone(*image)))
+    assert detach_image.detach(tmp_path) == 0
+    assert len(looks) == 3 and len(mac.detaches()) == 1
+
+
 def test_image_that_leaves_after_a_busy_answer_is_not_an_error(monkeypatch, tmp_path):
     """The volume is unmounted and the disk follows later (JDK-8259570); a second detach would only find nothing."""
     mac = Mac(monkeypatch, tmp_path, [(16, 'hdiutil: couldn\'t eject "disk31" - Resource busy\n')], leaves_after_busy=True)
@@ -118,6 +135,13 @@ def test_image_that_leaves_after_a_busy_answer_is_not_an_error(monkeypatch, tmp_
 def test_unknown_image_is_an_error(monkeypatch, tmp_path, info):
     monkeypatch.setattr(detach_image, "call", lambda *command, seconds=60: info)
     assert detach_image.detach(tmp_path) == 1
+
+
+def test_warnings_around_the_list_of_images_do_not_matter(monkeypatch, tmp_path):
+    mac = Mac(monkeypatch, tmp_path, [DONE])
+    really_call = mac.call
+    monkeypatch.setattr(detach_image, "call", lambda *c, **k: (0, f"hdiutil: a warning\n{really_call(*c, **k)[1]}\nanother one\n") if c[:2] == ("hdiutil", "info") else really_call(*c, **k))
+    assert detach_image.detach(tmp_path) == 0
 
 
 def test_state_that_cannot_be_read_is_not_a_success(monkeypatch, tmp_path):
@@ -148,6 +172,7 @@ if sys.platform == "darwin":  # not "skipif": a skipped test would have to be ex
             made = subprocess.run(["hdiutil", "create", "-srcfolder", content, "-volname", "Eumbra test", "-fs", "HFS+", "-format", "UDZO", "-ov", dmg], capture_output=True, text=True)
             if made.returncode == 0:
                 break
+            time.sleep(3 * (attempt + 1))
         assert made.returncode == 0, made.stderr
         subprocess.run(["hdiutil", "attach", dmg, "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mount], check=True, capture_output=True)
         yield mount
@@ -163,16 +188,15 @@ if sys.platform == "darwin":  # not "skipif": a skipped test would have to be ex
 
     def test_real_image_is_detached_when_its_file_is_closed(image, holder, monkeypatch, capsys):
         pauses = []
-        really_sleep = detach_image.time.sleep
 
         def sleep(seconds):
             if not pauses:
                 holder.kill()
                 holder.wait(30)
             pauses.append(seconds)
-            really_sleep(seconds)
+            time.sleep(seconds)
 
-        monkeypatch.setattr(detach_image.time, "sleep", sleep)
+        _pause_with(monkeypatch, sleep)
         assert detach_image.detach(image) == 0
         out = capsys.readouterr().out
         assert pauses and "note.txt" in out and str(holder.pid) in out

@@ -263,10 +263,10 @@ def test_scripts_at_the_same_time_do_not_meet(run):
 
 
 def test_answer_does_not_wait_for_a_program_left_running(run):
-    start = time.monotonic()
-    reply = run(f"import subprocess\nsubprocess.Popen([{sys.executable!r}, '-c', 'import time; time.sleep(60)'])\nprint('now')\n")
-    assert reply["stdout"] == "now\n"
-    assert time.monotonic() - start < 50
+    with Watched() as watched:  # the program runs as long as the test wants, so the answer came before its end
+        reply = run(f"import subprocess\nsubprocess.Popen([{sys.executable!r}, '-c', {watched.code('left')!r}])\nprint('now')\n")
+        assert reply["stdout"] == "now\n"
+        assert watched.arrived("left", seconds=60) and watched.answers("left")
 
 
 def test_output_of_programs_appears_in_order(run):

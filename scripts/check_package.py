@@ -100,7 +100,7 @@ def main():
     ap.add_argument("--report", type=Path, help="write the results to this JSON file")
     args = ap.parse_args()
     program, results = args.program.absolute(), {}
-    before = () if check_scripts.WINDOWS else set(check_scripts.processes())
+    before = () if check_scripts.WINDOWS else set(check_scripts.processes().items())
     with tempfile.TemporaryDirectory(prefix="eumbra-check-", ignore_cleanup_errors=True) as td:
         checks = [("--smoke-test", "EUMBRA_SMOKE_REPORT", headless_problems, 300)]
         if args.window:

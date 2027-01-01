@@ -110,6 +110,8 @@ with open({sign!r} + '.new', 'w') as f:
     f.write(str(os.getpid()))
 os.replace({sign!r} + '.new', {sign!r})
 while True:
+    with open({sign!r} + '.beats', 'ab') as f:  # it only grows
+        f.write(b'.')
     time.sleep(0.05)
 """
 
@@ -134,9 +136,9 @@ def running(pid):
         else:
             try:
                 state = Path(f"/proc/{pid}/stat").read_text(errors="replace").rsplit(")", 1)[1].strip()
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):  # it ended before the file was opened, or before it was read
                 return False
-        return not state.startswith("Z")
+        return bool(state) and not state.startswith("Z")  # ps says nothing about a process that has ended meanwhile
     kernel = ctypes.windll.kernel32
     kernel.OpenProcess.restype = ctypes.c_void_p
     handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
@@ -218,6 +220,8 @@ def until(condition, seconds=20.0):
 
 
 class Check:
+    STEPS = ("scripts_at_the_same_time", "ends", "surroundings", "libraries_and_open_structure", "measure", "crash", "package_is_seen", "end_of_eumbra", "nothing_left")
+
     def __init__(self, base, process, folder, before=()):
         self.base, self.process, self.folder, self.before = base, process, folder, before
         self.problems, self.facts, self.pids, self.package = [], {}, [], None
@@ -316,18 +320,25 @@ class Check:
 
     def end_of_eumbra(self):
         """If Eumbra is killed, its scripts end too."""
-        sign = self.folder / "alive.txt"
+        sign, beats, replies = self.folder / "alive.txt", self.folder / "alive.txt.beats", []
 
         def ask():
-            with contextlib.suppress(OSError, ValueError):
-                self.run(ENDLESS.format(sign=str(sign)), "endless.py")
+            with contextlib.suppress(OSError, ValueError):  # the normal end: Eumbra is killed and cannot reply
+                replies.append(self.run(ENDLESS.format(sign=str(sign)), "endless.py"))
 
-        threading.Thread(target=ask, daemon=True).start()
-        if not until(sign.is_file, 60):
-            return self.require(False, "the endless script did not start")
-        pid = int(sign.read_text())
-        if not running(pid):
-            return self.require(False, f"the endless script {pid} ended before Eumbra")
+        asking = threading.Thread(target=ask, daemon=True)
+        asking.start()
+        until(lambda: sign.is_file() or not asking.is_alive(), 60)
+        if not sign.is_file():
+            self.require(False, f"the endless script did not start: {replies}")
+            return False  # Eumbra still runs, so nothing_left() would only repeat that
+        pid, size = int(sign.read_text()), lambda: beats.stat().st_size if beats.is_file() else 0
+        # Its process alone says little: that of a script that has ended by itself can take a while to go.
+        seen = size()
+        until(lambda: size() > seen or not asking.is_alive())
+        if size() <= seen:
+            self.require(False, f"the endless script {pid} ended before Eumbra: {replies}")
+            return False
         start = time.monotonic()
         self.process.kill()
         self.process.wait(30)
@@ -338,7 +349,8 @@ class Check:
             subprocess.run(["taskkill", "/F", "/PID", str(pid)] if WINDOWS else ["kill", "-9", str(pid)], capture_output=True)
 
     def of_the_package(self):
-        return {pid: program for pid, program in processes().items() if pid not in self.before and within(program, self.package)}
+        """Without those of `before`: the same ID alone could be a new process."""
+        return {pid: program for pid, program in processes().items() if (pid, program) not in self.before and within(program, self.package)}
 
     def package_is_seen(self):
         """Otherwise nothing_left() would prove nothing."""
@@ -352,23 +364,28 @@ class Check:
             left = self.of_the_package()
             self.require(not left, f"processes of the package still run: {left}")
 
-    def __call__(self):
-        for step in (self.scripts_at_the_same_time, self.ends, self.surroundings, self.libraries_and_open_structure, self.measure, self.crash, self.package_is_seen, self.end_of_eumbra, self.nothing_left):
-            try:
-                if step() is False:
-                    break
-            except Exception as exc:
-                self.problems.append(f"{step.__name__}: {type(exc).__name__}: {exc}")
-                if self.process.poll() is not None:
-                    self.problems.append("Eumbra is no longer running")
-                    break
+    def finished_scripts_are_gone(self):
+        """Asked after each step, because the system may give the ID to another program later."""
         left = [pid for pid in self.pids if pid != self.process.pid and not until(lambda pid=pid: not running(pid), 5)]
         self.require(not left, f"processes of finished scripts are still there: {left}")
+        self.pids.clear()
+
+    def __call__(self):
+        for name in self.STEPS:
+            try:
+                go_on = getattr(self, name)() is not False
+            except Exception as exc:
+                self.problems.append(f"{name}: {type(exc).__name__}: {exc}")
+                go_on = self.process.poll() is None
+                self.require(go_on, "Eumbra is no longer running")
+            self.finished_scripts_are_gone()
+            if not go_on:
+                break
         return self.problems, self.facts
 
 
 def check(program, env, folder, log, before=()):
-    """Start `program` and return the problems and the measured values. `before`: processes that are not of this check."""
+    """Start `program` and return the problems and the measured values. `before`: (ID, program) of processes that are not of this check."""
     folder = folder.resolve()
     sign = folder / "server.json"
     with open(log, "wb") as output:

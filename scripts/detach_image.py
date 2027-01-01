@@ -15,10 +15,11 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from check_scripts import processes, within  # noqa: E402
+from check_scripts import processes, until, within  # noqa: E402
 
 ATTEMPTS = 8  # with the pauses below: about half a minute
 PAUSES = (0.5, 1, 2, 4, 8)  # the last one is repeated
+SETTLE = 10  # seconds that the list of hdiutil may lag behind a detach that it has reported as done
 
 
 def call(*command, seconds=60):
@@ -35,6 +36,7 @@ def call(*command, seconds=60):
 def images():
     """{file of the image: its entries}, or None if that is not known."""
     code, text = call("hdiutil", "info", "-plist")
+    text = text[max(text.find("<?xml"), 0) : text.rfind("</plist>") + 8]  # without warnings of hdiutil around it
     try:
         return {i.get("image-path"): i.get("system-entities", []) for i in plistlib.loads(text.encode())["images"]} if code == 0 else None
     except Exception as exc:  # plistlib passes on errors of several classes
@@ -86,7 +88,7 @@ def detach(mount):
         code, text = call("hdiutil", "detach", device, seconds=120)
         print(f"hdiutil detach {device}, attempt {attempt}, {time.monotonic() - start:.1f} s: exit code {code}: {text.strip()}", flush=True)
         if code == 0:
-            problem = None if gone(mount, image) else "hdiutil reported success, but the image is still there"
+            problem = None if until(lambda: gone(mount, image), SETTLE) else "hdiutil reported success, but the image is still there"
             break
         if code != 16 or "Resource busy" not in text:
             problem = f"hdiutil detach failed: {text.strip()}"

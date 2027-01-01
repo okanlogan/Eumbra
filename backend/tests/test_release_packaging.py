@@ -5,10 +5,12 @@ import importlib.util
 import itertools
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -319,27 +321,52 @@ builtins.open = lambda *args: Slow(really_open(*args))
 """
 
 
+class StandInForEumbra:
+    """A process and its server, as far as Check.end_of_eumbra() uses them: a request ends when its script does, or is cut off."""
+
+    pid = os.getpid()
+
+    def __init__(self, ends_its_script=True, prelude=""):
+        self.ends_its_script, self.prelude = ends_its_script, prelude
+        self.started, self.killed, self.script = queue.Queue(), threading.Event(), None
+
+    def run(self, text, _name):
+        script = subprocess.Popen([sys.executable, "-c", self.prelude + text])
+        self.started.put(script)
+        while script.poll() is None and not self.killed.wait(0.02):
+            pass
+        if self.killed.is_set():
+            raise ConnectionResetError("the server is gone")
+        return {"returncode": script.returncode}
+
+    def poll(self):
+        return -9 if self.killed.is_set() else None
+
+    def kill(self):
+        self.script = self.started.get(timeout=60)
+        self.killed.set()
+        if self.ends_its_script:
+            self.script.kill()
+
+    def wait(self, _seconds):
+        if self.ends_its_script:
+            self.script.wait(30)
+
+    def clean_up(self):
+        script = self.script or self.started.get(timeout=60)
+        script.kill()
+        script.wait(30)
+
+
 @pytest.mark.parametrize("ends", [True, False])
 def test_script_check_sees_whether_a_script_ends_with_eumbra(check, monkeypatch, tmp_path, ends):
     """Also if the check looks at the worst moment: a file is empty between its opening and its first text."""
-    scripts, started, sign = check.check_scripts, [], tmp_path / "alive.txt"
+    scripts, eumbra, sign = check.check_scripts, StandInForEumbra(ends, SLOW_WRITING), tmp_path / "alive.txt"
     really_until = scripts.until
+    checked = scripts.Check("", eumbra, tmp_path)
+    monkeypatch.setattr(checked, "run", eumbra.run)
 
-    class Eumbra:
-        pid = os.getpid()
-
-        def kill(self):
-            if ends:
-                started[0].kill()
-
-        def wait(self, _):
-            if ends:
-                started[0].wait(30)
-
-    checked = scripts.Check("", Eumbra(), tmp_path)
-    monkeypatch.setattr(checked, "run", lambda text, _name: started.append(subprocess.Popen([sys.executable, "-c", SLOW_WRITING + text])))
-
-    def until(condition, seconds=1.0):  # shorter than for a real package
+    def until(condition, seconds=20.0 if ends else 1.0):  # a script that goes on is not waited for as long as in a real package
         met = really_until(condition, seconds)
         really_until(lambda: sign.is_file() and not sign.read_text(), 0.7)  # the worst moment, if there is one
         return met
@@ -348,18 +375,46 @@ def test_script_check_sees_whether_a_script_ends_with_eumbra(check, monkeypatch,
     try:
         checked.end_of_eumbra()
         assert [p for p in checked.problems if "goes on after Eumbra was killed" not in p] == []
-        assert checked.problems == ([] if ends else [f"the script {int(sign.read_text())} goes on after Eumbra was killed"])  # in a venv on Windows not started[0].pid
+        assert checked.problems == ([] if ends else [f"the script {int(sign.read_text())} goes on after Eumbra was killed"])  # in a venv on Windows this is not the process that the test started
     finally:
-        started[0].kill()
-        started[0].wait(30)
+        eumbra.clean_up()
 
 
-def test_script_check_refuses_a_script_that_ended_too_early(check, monkeypatch, tmp_path):
-    """Such a script says nothing about the end of Eumbra."""
-    checked = check.check_scripts.Check("", None, tmp_path)
-    monkeypatch.setattr(checked, "run", lambda text, _name: subprocess.run([sys.executable, "-c", text.replace("while True:", "while False:")]))
+@pytest.mark.parametrize("slow", ["", "import atexit, time\natexit.register(time.sleep, 1)\n"], ids=["at once", "slowly"])
+def test_script_check_refuses_a_script_that_ended_too_early(check, monkeypatch, tmp_path, slow):
+    """Such a script says nothing about the end of Eumbra. It counts that it ended, not how long its process takes to go."""
+    eumbra = StandInForEumbra(prelude=slow)
+    checked = check.check_scripts.Check("", eumbra, tmp_path)
+    monkeypatch.setattr(checked, "run", lambda text, name: eumbra.run(text.replace("while True:", "while False:"), name))
+    try:
+        checked.end_of_eumbra()
+        assert len(checked.problems) == 1 and "ended before Eumbra" in checked.problems[0], checked.problems
+    finally:
+        eumbra.clean_up()
+
+
+def test_script_check_says_why_the_last_script_did_not_start(check, monkeypatch, tmp_path):
+    checked = check.check_scripts.Check("", StandInForEumbra(), tmp_path)
+    monkeypatch.setattr(checked, "run", lambda *_: {"returncode": 1, "stderr": "no permission"})
     checked.end_of_eumbra()
-    assert len(checked.problems) == 1 and "ended before Eumbra" in checked.problems[0]
+    assert len(checked.problems) == 1 and "did not start" in checked.problems[0] and "no permission" in checked.problems[0]
+
+
+def test_script_check_looks_for_a_finished_script_before_its_number_is_used_again(check, monkeypatch, tmp_path):
+    """Windows soon gives the process ID of a finished script to another program."""
+    scripts, reused = check.check_scripts, []
+    checked = scripts.Check("", StandInForEumbra(), tmp_path)
+    steps = scripts.Check.STEPS
+    for name in steps:
+        monkeypatch.setattr(checked, name, lambda: None)
+    monkeypatch.setattr(checked, steps[0], lambda: checked.pids.append(4711))
+    monkeypatch.setattr(checked, steps[1], lambda: reused.append(4711))
+    monkeypatch.setattr(scripts, "running", lambda pid: pid in reused)
+    assert checked()[0] == []
+    monkeypatch.setattr(scripts, "until", lambda condition, seconds=20.0: bool(condition()))
+    monkeypatch.setattr(checked, steps[0], lambda: checked.pids.append(4712))
+    monkeypatch.setattr(scripts, "running", lambda pid: pid == 4712)  # this one really goes on
+    assert checked()[0] == ["processes of finished scripts are still there: [4712]"]
 
 
 if sys.platform != "win32":  # there the uninstaller of the release check finds files in use
@@ -367,12 +422,14 @@ if sys.platform != "win32":  # there the uninstaller of the release check finds 
     def test_script_check_finds_processes_that_the_package_left(check, monkeypatch, tmp_path):
         """Whoever started them: here a program without any connection to the check."""
         scripts = check.check_scripts
-        before = set(scripts.processes())
-        assert os.getpid() in before
+        before = set(scripts.processes().items())
+        assert os.getpid() in dict(before)
         code = "import sys\nprint('ready', flush=True)\nsys.stdin.read()"
         with subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as left:
             try:
                 assert left.stdout.readline() == "ready\n"
+                really_processes = scripts.processes  # "the package" is the folder of Python here, and another Python may start meanwhile
+                monkeypatch.setattr(scripts, "processes", lambda: {pid: program for pid, program in really_processes().items() if pid == left.pid or (pid, program) in before})
                 checked = scripts.Check("", left, tmp_path, before)
                 checked.package_is_seen()
                 assert len(checked.problems) == 1 and "is not seen" in checked.problems.pop()  # the folder is not known yet
@@ -390,6 +447,41 @@ if sys.platform != "win32":  # there the uninstaller of the release check finds 
             checked.nothing_left()
             assert checked.problems == []
 
+    @pytest.mark.parametrize("moment", ["before ps looks", "while /proc is read"] if sys.platform == "linux" else ["before ps looks"])
+    def test_process_that_ends_during_the_question_has_ended(check, monkeypatch, moment):
+        """Linux then answers "no such process" when the file is read, and ps of macOS says nothing."""
+        scripts = check.check_scripts
+        process = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+
+        def end():
+            process.kill()
+            process.wait(30)
+
+        if moment == "before ps looks":
+            really_run = subprocess.run
+            monkeypatch.setattr(scripts, "MAC", True)
+            monkeypatch.setattr(scripts.subprocess, "run", lambda command, **options: (end() if command[0] == "ps" else None, really_run(command, **options))[1])
+        else:
+
+            def read_text(path, **options):
+                with open(path, **options) as file:
+                    end()
+                    return file.read()
+
+            monkeypatch.setattr(scripts.Path, "read_text", read_text)
+        try:
+            assert scripts.running(process.pid) is False
+            assert process.returncode is not None  # it did end at that moment
+        finally:
+            end()
+            process.stdin.close()
+
+    def test_process_id_that_was_used_before_by_another_program_is_no_excuse(check, tmp_path, monkeypatch):
+        checked = check.check_scripts.Check("", StandInForEumbra(), tmp_path, {(100, "/usr/bin/git"), (200, "/opt/eumbra/Eumbra")})
+        checked.package = Path("/opt/eumbra")
+        monkeypatch.setattr(check.check_scripts, "processes", lambda: {100: "/opt/eumbra/Eumbra", 200: "/opt/eumbra/Eumbra", 300: "/usr/bin/git"})
+        assert checked.of_the_package() == {100: "/opt/eumbra/Eumbra"}  # 200 is an Eumbra that the user had open
+
     def test_check_of_the_package_also_sees_what_the_window_left(check, monkeypatch, tmp_path):
         """Processes are compared with those before the first start of Eumbra, not before the check of the scripts."""
         order, given = [], []
@@ -398,7 +490,7 @@ if sys.platform != "win32":  # there the uninstaller of the release check finds 
         monkeypatch.setattr(check.check_scripts, "check", lambda *arguments: given.append(arguments[4]) or ([], {"a": 1}))
         monkeypatch.setattr(sys, "argv", ["check_package.py", str(tmp_path / "Eumbra")])
         assert check.main() == 0
-        assert order == ["processes", "start"] and given == [{1}]
+        assert order == ["processes", "start"] and given == [{(1, "/sbin/init")}]
 
 
 def test_script_check_reports_a_program_that_does_not_start(check, tmp_path):
