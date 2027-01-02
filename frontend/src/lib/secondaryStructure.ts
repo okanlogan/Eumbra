@@ -48,6 +48,7 @@ export function cartoonSecondaryStructure(code: string): "h" | "s" | "c" {
 export function secondaryStructureMethodLabel(method?: SecondaryStructureMethod): string | undefined {
   switch (method?.status) {
     case "assigned": return `DSSP ${method.version ?? ""}`.trim();
+    case "partial": return `DSSP ${method.version ?? ""} · partial, ${method.coverage?.missing ?? "some"} residues missing`;
     case "pending": return "DSSP calculating";
     case "fallback": return method.reason === "mkdssp_not_found"
       ? "Eumbra 5-state estimate · mkdssp unavailable"
@@ -56,6 +57,18 @@ export function secondaryStructureMethodLabel(method?: SecondaryStructureMethod)
     case "not_applicable": return "Secondary structure unavailable for this molecule";
     default: return undefined;
   }
+}
+
+/** Tooltip: why residues have no assignment. */
+export function secondaryStructureMethodNote(method?: SecondaryStructureMethod): string | undefined {
+  const skipped = method?.coverage?.incomplete_backbone ?? 0;
+  const note = skipped > 0 ? `${skipped} residue(s) with an incomplete backbone cannot be assigned` : undefined;
+  return [method?.reason, note].filter(Boolean).join(" · ") || undefined;
+}
+
+/** True if the shown secondary structure is not a complete DSSP result. */
+export function secondaryStructureNeedsAttention(method?: SecondaryStructureMethod): boolean {
+  return method?.status === "partial" || method?.status === "fallback" || method?.status === "failed";
 }
 
 function csvField(value: unknown): string {
@@ -67,7 +80,7 @@ export function residueProfileCsv(
   profile: Pick<ResidueProfilesResponse, "residues" | "ss_method">, confidence: boolean,
 ): string[] {
   const method = profile.ss_method;
-  const assigned = method?.name === "mkdssp" && method.status === "assigned";
+  const assigned = method?.name === "mkdssp" && (method.status === "assigned" || method.status === "partial");
   const metadata = [
     method?.name ?? "unknown", method?.status ?? "unknown", assigned ? method?.version : "",
     method?.model_id, method?.reason, method?.parameters && JSON.stringify(method.parameters),

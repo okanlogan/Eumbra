@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import re
 import threading
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -37,6 +39,7 @@ from .plots import (
     _has_experimental_data,
     pdb_drops_plddt_metadata,
 )
+from .entities import EntityRecord, refresh_entities, residue_id, set_residues, update_annotations
 from .secondary_structure import annotate_secondary_structure
 from .rcsb_formats import check_non_coordinate_payload, parse_pdbml_bytes
 from .structure_io import (
@@ -57,6 +60,8 @@ from .structure_io import (
 )
 
 MAX_UNDO = 30
+MAX_RECORDED_RESIDUES = 250_000  # of all undo steps together
+_LIGAND_TYPES = (gemmi.EntityType.NonPolymer, gemmi.EntityType.Branched)
 _RE_CHAIN_NAME = re.compile(r"^[A-Za-z0-9]{1,4}$")
 SUPPORTED_EXPORT_FORMATS_TEXT = ".pdb, .ent, .cif, .mmcif, .pdb.gz, .cif.gz, .mmcif.gz"
 
@@ -161,11 +166,31 @@ class EditorSession:
     edited: bool = False
 
 
+def _text_digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+
+
+def _add_residues(chain: gemmi.Chain, residues: list[gemmi.Residue]) -> None:
+    """Add residues to a chain: polymer residues into its polymer, in the order of their numbers, others at the end."""
+    def number(residue: gemmi.Residue) -> tuple[int, str]:
+        return residue.seqid.num, residue.seqid.icode
+
+    groups: tuple[list, list] = ([], [])
+    for residue in [r.clone() for r in chain] + residues:
+        groups[residue.entity_type != gemmi.EntityType.Polymer].append(residue)
+    own = sum(r.entity_type == gemmi.EntityType.Polymer for r in chain)
+    if all(number(a) <= number(b) for part in (groups[0][:own], groups[0][own:]) for a, b in zip(part, part[1:])):
+        groups[0].sort(key=number)
+    set_residues(chain, groups[0] + groups[1])
+
+
 class EditorSessionStore:
     """Thread-safe in-memory manager for interactive structure editing sessions."""
 
     def __init__(self) -> None:
         self._sessions: dict[str, EditorSession] = {}
+        # What the PDB text shown by the Workbench cannot hold, by that text; its undo sends the text back
+        self._records: OrderedDict[str, EntityRecord] = OrderedDict()
         self._lock = threading.RLock()
 
     def _get(self, session_id: str) -> EditorSession:
@@ -302,7 +327,10 @@ class EditorSessionStore:
                     # Never swap a corrupt/empty snapshot into the live store.
                     raise EditorError(f"Structure '{name}' has 0 atoms (corrupted or invalid data)")
                 st.name = name
-                self._refresh_entities(st)
+                refresh_entities(st, just_parsed=True)
+                record = self._records.get(_text_digest(data_str))
+                if record is not None and record.restore(st):
+                    refresh_entities(st)
 
                 new_map[sid] = EditorSession(
                     session_id=sid,
@@ -380,7 +408,7 @@ class EditorSessionStore:
         if len(st) > 1:
             del st[1:]
         st.name = stem
-        self._refresh_entities(st)
+        refresh_entities(st, just_parsed=True)
 
         sess = EditorSession(
             session_id=sid,
@@ -417,7 +445,7 @@ class EditorSessionStore:
         if len(st) > 1:
             del st[1:]
         st.name = stem
-        self._refresh_entities(st)
+        refresh_entities(st, just_parsed=True)
         sess = EditorSession(
             session_id=sid,
             name=stem,
@@ -482,14 +510,17 @@ class EditorSessionStore:
             sess.undo_stack.pop(0)
         sess.redo_stack.clear()
 
-    def _refresh_entities(self, st: gemmi.Structure) -> None:
+    @staticmethod
+    def _finish_edit(
+        st: gemmi.Structure,
+        *,
+        moved: dict[tuple[str, int, str], str] | None = None,
+        renamed: dict[str, str] | None = None,
+    ) -> None:
+        """Bring entities, label numbers and annotations in line with the edited atoms."""
         st.remove_empty_chains()
-        st.merge_chain_parts()
-        st.entities.clear()
-        # Freshly parsed files may lack entity_type; assign_subchains(force=True) requires it.
-        st.add_entity_types(True)
-        st.assign_subchains(force=True)
-        st.setup_entities()
+        update_annotations(st, moved=moved, renamed=renamed)
+        refresh_entities(st)
 
     def apply_op(
         self,
@@ -513,17 +544,16 @@ class EditorSessionStore:
             if op == "remove_solvent":
                 self._push_undo(sess, "Remove Solvent")
                 st.remove_waters()
-                st.remove_empty_chains()
+                self._finish_edit(st)
                 label = "Remove Solvent"
 
             elif op == "remove_hydrogens":
                 self._push_undo(sess, "Remove Hydrogens")
                 st.remove_hydrogens()
-                st.remove_empty_chains()
+                self._finish_edit(st)
                 label = "Remove Hydrogens"
 
             elif op == "remove_ligands":
-                st.setup_entities()
                 self._push_undo(sess, "Remove Ligands")
                 for ch in model:
                     poly = ch.get_polymer()
@@ -532,14 +562,14 @@ class EditorSessionStore:
                         res = ch[idx]
                         if res.is_water():
                             continue
-                        is_nonpoly = res.entity_type == gemmi.EntityType.NonPolymer
+                        is_nonpoly = res.entity_type in _LIGAND_TYPES
                         if res.entity_type == gemmi.EntityType.Unknown:
                             is_nonpoly = (res.het_flag == "H") and (
                                 poly_subchain is None or res.subchain != poly_subchain
                             )
                         if is_nonpoly:
                             del ch[idx]
-                self._refresh_entities(st)
+                self._finish_edit(st)
                 label = "Remove Ligands"
 
             elif op == "keep_standard_aa":
@@ -550,7 +580,7 @@ class EditorSessionStore:
                         tr = gemmi.find_tabulated_residue(res.name.strip().upper())
                         if not (tr and tr.is_amino_acid() and tr.is_standard()):
                             del ch[idx]
-                self._refresh_entities(st)
+                self._finish_edit(st)
                 label = "Keep Standard AA"
 
             elif op == "delete_chains":
@@ -567,7 +597,7 @@ class EditorSessionStore:
                 self._push_undo(sess, f"Delete chain(s) {', '.join(targets)}")
                 for c_name in targets:
                     del model[c_name]
-                self._refresh_entities(st)
+                self._finish_edit(st)
                 label = f"Delete chain(s) {', '.join(targets)}"
 
             elif op == "rename_chain":
@@ -589,7 +619,7 @@ class EditorSessionStore:
 
                 self._push_undo(sess, f"Rename chain {old_id} -> {new_id}")
                 st.rename_chain(old_id, new_id)
-                self._refresh_entities(st)
+                self._finish_edit(st, renamed={old_id: new_id})
                 label = f"Rename chain {old_id} -> {new_id}"
 
             elif op == "delete_residues":
@@ -615,7 +645,7 @@ class EditorSessionStore:
                         res = ch[idx]
                         if (ch.name, res.seqid.num, _res_icode(res)) in target_keys:
                             del ch[idx]
-                self._refresh_entities(st)
+                self._finish_edit(st)
                 label = f"Delete {matched} residue(s)"
 
             elif op == "relabel_chains":
@@ -630,7 +660,7 @@ class EditorSessionStore:
                 desc = describe_mapping(mapping) or "no change"
                 self._push_undo(sess, f"Relabel chains {desc}")
                 relabel_chains_atomic(st, mapping)
-                self._refresh_entities(st)
+                self._finish_edit(st, renamed={**mapping, **displaced})
                 label = f"Relabel chains {desc}"
                 op_info = {"mapping": dict(mapping), "displaced": displaced, "description": desc}
 
@@ -659,6 +689,7 @@ class EditorSessionStore:
                     # Whole chain renamed: keep its position/order (PyMOL alter chain='X').
                     self._push_undo(sess, label)
                     st.rename_chain(whole[0], new_id)
+                    self._finish_edit(st, renamed={whole[0]: new_id})
                 else:
                     target_ids: set[tuple[int, str]] = set()
                     if new_id in existing:
@@ -676,14 +707,14 @@ class EditorSessionStore:
                     self._push_undo(sess, label)
                     if new_id not in existing:
                         model.add_chain(gemmi.Chain(new_id))
+                    moving = [model[c][i].clone() for c, idxs in movers.items() for i in idxs]
+                    moved = {residue_id(c, model[c][i].seqid): new_id for c, idxs in movers.items() for i in idxs}
                     for c, idxs in movers.items():
-                        for i in idxs:
-                            model[new_id].add_residue(model[c][i])
                         src = model[c]
                         for i in sorted(idxs, reverse=True):
                             del src[i]
-                    st.remove_empty_chains()
-                self._refresh_entities(st)
+                    _add_residues(model[new_id], moving)
+                    self._finish_edit(st, moved=moved)
                 op_info = {"atoms": n_atoms, "chain": new_id}
 
             else:
@@ -719,7 +750,7 @@ class EditorSessionStore:
 
             if kept_res == 0:
                 raise EditorError("Crop selection matched 0 residues")
-            self._refresh_entities(cropped)
+            self._finish_edit(cropped)
             if len(cropped) == 0 or sum(len(r) for c in cropped[0] for r in c) == 0:
                 raise EditorError("Cropped structure has 0 atoms")
 
@@ -798,7 +829,7 @@ class EditorSessionStore:
                     res = ch[idx]
                     if (ch.name, res.seqid.num, _res_icode(res)) not in target_keys:
                         del ch[idx]
-            self._refresh_entities(extracted_st)
+            self._finish_edit(extracted_st)
             if len(extracted_st) == 0 or sum(len(r) for c in extracted_st[0] for r in c) == 0:
                 raise EditorError("Extracted structure has 0 atoms")
 
@@ -812,7 +843,7 @@ class EditorSessionStore:
                     res = ch[idx]
                     if (ch.name, res.seqid.num, _res_icode(res)) in target_keys:
                         del ch[idx]
-            self._refresh_entities(st)
+            self._finish_edit(st)
             src.history.append(f"Extracted {matched} residue(s) to {ext_name}")
             src.edited = True
 
@@ -874,7 +905,7 @@ class EditorSessionStore:
                 for idx in range(len(model) - 1, -1, -1):
                     if idx != chain_idx:
                         del model[idx]
-                self._refresh_entities(child_st)
+                self._finish_edit(child_st)
                 if len(child_st) == 0 or sum(len(r) for c in child_st[0] for r in c) == 0:
                     continue
 
@@ -1007,7 +1038,7 @@ class EditorSessionStore:
                     if len(res) == 0:
                         del ch[r_idx]
 
-        self._refresh_entities(work)
+        self._finish_edit(work)
         if len(work) == 0 or sum(len(r) for c in work[0] for r in c) == 0:
             raise EditorError("Selection matched 0 atoms in structure; nothing to save.")
         return work
@@ -1536,10 +1567,10 @@ class EditorSessionStore:
             label = f"Rename chains {desc}"
             self._push_undo(sess, label)
             try:
-                relabel_chains_atomic(st, eff)
+                displaced = relabel_chains_atomic(st, eff)
                 if set(final.values()) == existing_set:
                     reorder_chains(st, existing)
-                self._refresh_entities(st)
+                self._finish_edit(st, renamed={**eff, **displaced})
             except ChainRelabelError as exc:
                 if sess.undo_stack:
                     _, prev = sess.undo_stack.pop()
@@ -1594,7 +1625,7 @@ class EditorSessionStore:
                     is_het = res.het_flag == "H"
                     if is_wat:
                         water_count += 1
-                    elif res.entity_type == gemmi.EntityType.NonPolymer or (
+                    elif res.entity_type in _LIGAND_TYPES or (
                         res.entity_type == gemmi.EntityType.Unknown
                         and is_het
                         and (poly_subchain is None or res.subchain != poly_subchain)
@@ -1629,6 +1660,11 @@ class EditorSessionStore:
         if model is not None and pdb_text_is_lossless(st) and not pdb_drops_plddt_metadata(st):
             data = st.make_pdb_string()
             fmt = "pdb"
+            digest = _text_digest(data)
+            self._records[digest] = EntityRecord.of(st)
+            self._records.move_to_end(digest)
+            while len(self._records) > 1 and sum(len(r.residues) for r in self._records.values()) > MAX_RECORDED_RESIDUES:
+                self._records.popitem(last=False)
         else:
             doc = prepare_mmcif(st, sess.name)
             data = doc.as_string()

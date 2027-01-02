@@ -1,6 +1,6 @@
 import { memo } from "react";
 import type { MeasureKind } from "../../lib/measurements";
-import { secondaryStructureMethodLabel } from "../../lib/secondaryStructure";
+import { secondaryStructureMethodLabel, secondaryStructureMethodNote, secondaryStructureNeedsAttention } from "../../lib/secondaryStructure";
 import type { EditorCounts, MouseMode, SecondaryStructureMethod } from "../../types/api";
 
 interface StatusBarProps {
@@ -45,7 +45,10 @@ function StatusBar({ mouseMode, measureKind, objectName, counts, selectedCount, 
       </span>
       {objectName && <span className="max-w-[220px] truncate font-medium text-ink-2">{objectName}</span>}
       {ssMethod && ssMethod.status !== "not_applicable" && (
-        <span className="truncate text-ink-2" title={ssMethod.reason}>
+        <span
+          className={`truncate ${secondaryStructureNeedsAttention(ssMethod) ? "text-warn" : "text-ink-2"}`}
+          title={secondaryStructureMethodNote(ssMethod)}
+        >
           {secondaryStructureMethodLabel(ssMethod)}
         </span>
       )}

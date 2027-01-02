@@ -30,7 +30,10 @@ import {
   triggerDataUrlDownload,
 } from "../../lib/native";
 import { VMD_SS_COLORS } from "../../lib/pymolColors";
-import { SECONDARY_STRUCTURE_LABELS, residueProfileCsv, secondaryStructureMethodLabel } from "../../lib/secondaryStructure";
+import {
+  SECONDARY_STRUCTURE_LABELS, residueProfileCsv, secondaryStructureMethodLabel, secondaryStructureMethodNote,
+  secondaryStructureNeedsAttention,
+} from "../../lib/secondaryStructure";
 import type {
   ContactMapResponse,
   EditorSessionBrief,
@@ -1688,7 +1691,10 @@ export default function PlotsModal({
 
                   {/* Secondary structure composition */}
                   <div className="space-y-1">
-                    <div className="text-[10px] text-ink-2" title={profData.ss_method?.reason}>
+                    <div
+                      className={`text-[10px] ${secondaryStructureNeedsAttention(profData.ss_method) ? "text-warn" : "text-ink-2"}`}
+                      title={secondaryStructureMethodNote(profData.ss_method)}
+                    >
                       {secondaryStructureMethodLabel(profData.ss_method)}
                       {profData.ss_method?.model_id && ` · Model ${profData.ss_method.model_id}`}
                     </div>

@@ -18,6 +18,7 @@ Standalone structural bioinformatics desktop workbench. `APP_VERSION` is `0.3.6`
   - `core/rcsb_formats.py` — RCSB BinaryCIF (`.bcif`), PDBML (`.xml`), and non-coordinate payload validation.
   - `core/archives.py` — safe multi-format archive detector/extractor (`.zip`, `.tar.*`, `.7z`, `.rar`).
   - `core/pae.py` — AlphaFold2/ColabFold/AlphaFold3 PAE `.json` parser & downsampler.
+  - `core/entities.py` — entities, full sequences, label numbers, glycans and annotations of a session. Every open goes through `refresh_entities` and every edit through `EditorSessionStore._finish_edit`; never clear `st.entities` or call `assign_subchains(force=True)` on a session, because mkdssp and saved mmCIF files depend on these records.
   - `core/session_file.py` — `.eumbra` format (gzip or plain JSON, `schema_version` 1).
   - `engines/` — external tool wrappers (USalign, PyMOL, VMD, BLAST, MUSCLE, Clustal, HMMER, DSSP, MODELLER) plus `lddt.py` (`cKDTree` Cα-lDDT), `rmsd.py`, and `sasa.py`.
   - `config.py` — `APP_VERSION`, resource root (`sys._MEIPASS` when frozen), user data dir (`EUMBRA_DATA_DIR` overrides).

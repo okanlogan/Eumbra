@@ -14,6 +14,7 @@ import gemmi
 from Bio.PDB import MMCIFParser, PDBParser
 from Bio.PDB.Structure import Structure as BioStructure
 
+from .entities import refresh_entities
 from .rcsb_formats import (
     StructureError,
     check_non_coordinate_payload,
@@ -723,33 +724,10 @@ def safe_block_name(name: str) -> str:
 
 
 def prepare_mmcif(st: gemmi.Structure, name: str) -> gemmi.cif.Document:
-    """Produce a valid mmCIF Document with block name, entities, and numeric label_seq_id."""
+    """An mmCIF document whose sequences, label numbers and entities agree with its atoms."""
     out = st.clone()
     out.name = safe_block_name(name)
-    out.remove_empty_chains()
-    out.setup_entities()
-
-    if len(out) > 0:
-        stale = False
-        for ch in out[0]:
-            poly = ch.get_polymer()
-            if poly and out.get_entity_of(poly) is None:
-                stale = True
-                break
-        if stale:
-            out.entities.clear()
-            out.assign_subchains(force=True)
-            out.setup_entities()
-
-        for ent in out.entities:
-            if ent.entity_type == gemmi.EntityType.Polymer and not ent.full_sequence:
-                for ch in out[0]:
-                    poly = ch.get_polymer()
-                    if poly and poly.subchain_id() in ent.subchains:
-                        ent.full_sequence = [res.name for res in poly]
-                        break
-
-    out.assign_label_seq_id(force=True)
+    refresh_entities(out)
     return out.make_mmcif_document()
 
 

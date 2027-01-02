@@ -206,3 +206,23 @@ def test_mismatch_warning_does_not_blame_the_arrangement_alone():
     # In 3O0L the status comes from chains that differ internally (9.8 A), their centroids line up.
     report = build_correction_report(_pair(topology={"status": "quaternary_mismatch"}), coordinate_frame="input_model")
     assert "chain conformation" in report["warnings"][0] and "does not repair" in report["warnings"][0]
+
+
+def test_batch_corrected_pdb_renames_the_chains_of_its_annotations(client, tmp_path):
+    """A swapped chain ID must not leave the biological assembly of the other subunit behind."""
+    native, model = _fixture(tmp_path, n=2, seed=3, symmetric=False, swap={"A": "B", "B": "A"})
+    lines = model.read_text().splitlines()
+    first = next(i for i, line in enumerate(lines) if line.startswith(("CRYST1", "MODEL", "ATOM")))
+    lines[first:first] = [
+        "REMARK 350 BIOMOLECULE: 1", "REMARK 350 APPLY THE FOLLOWING TO CHAINS: A",
+        "REMARK 350   BIOMT1   1  1.000000  0.000000  0.000000        0.00000",
+        "REMARK 350   BIOMT2   1  0.000000  1.000000  0.000000        0.00000",
+        "REMARK 350   BIOMT3   1  0.000000  0.000000  1.000000        0.00000",
+    ]
+    model.write_text("\n".join(lines) + "\n")
+    job_id, pair = _batch(client, native, model)
+    res = client.post("/api/viewer/corrected-model", json={"job_id": job_id, "pair_id": pair["pair_id"], "format": "pdb"})
+    assert res.status_code == 200, res.text
+    st = gemmi.read_pdb_string(res.json()["data"])
+    assert pair["topology"]["status"] == "chain_ids_swapped"
+    assert [list(g.chains) for a in st.assemblies for g in a.generators] == [["B"]]

@@ -150,7 +150,7 @@ import {
   stripGzSuffix,
   stripStructureSuffix,
 } from "./structureFormats";
-import { residueProfileCsv, secondaryStructureMethodLabel } from "./secondaryStructure";
+import { residueProfileCsv, secondaryStructureMethodLabel, secondaryStructureMethodNote, secondaryStructureNeedsAttention } from "./secondaryStructure";
 import {
   bumpRestoredVersions,
   cloneSnapshot,
@@ -2798,6 +2798,20 @@ export function runV031SelfTest(): string {
       const label = (reason: string) => secondaryStructureMethodLabel({ name: "eumbra_5state", status: "fallback", reason });
       check(label("mkdssp_not_found")?.endsWith("mkdssp unavailable") === true, "missing mkdssp is labelled unavailable");
       check(label("mkdssp calculation failed (exit 1)")?.endsWith("mkdssp failed") === true, "failed mkdssp is labelled failed");
+      const native = (status: "assigned" | "partial", missing: number, incomplete_backbone = 0) => ({
+        name: "mkdssp" as const, status, version: "4.6.1", coverage: { assigned: 57, missing, incomplete_backbone },
+      });
+      const labels = [
+        native("assigned", 0), native("partial", 5), { name: "eumbra_5state" as const, status: "fallback" as const, reason: "x" },
+        { name: "mkdssp" as const, status: "failed" as const }, { name: "mkdssp" as const, status: "pending" as const },
+      ].map(secondaryStructureMethodLabel);
+      check(new Set(labels).size === labels.length, "complete, partial, estimated, failed and running DSSP read differently");
+      check(labels[1]?.includes("partial, 5 residues missing") === true, "a partial result names the number of missing residues");
+      check(secondaryStructureNeedsAttention(native("partial", 5)) && !secondaryStructureNeedsAttention(native("assigned", 0)), "only an incomplete result is marked");
+      check(secondaryStructureMethodNote(native("assigned", 0, 2))?.startsWith("2 residue(s)") === true, "skipped residues are explained");
+      check(secondaryStructureMethodNote(native("assigned", 0)) === undefined, "a complete result needs no note");
+      const row = residueProfileCsv({ residues: [], ss_method: native("partial", 5) }, false);
+      check(row.length === 1, "no row is invented for a missing residue");
     }],
   ];
   for (const [name, fn] of sections) {

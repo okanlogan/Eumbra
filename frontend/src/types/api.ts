@@ -328,10 +328,12 @@ export interface ResidueKey {
 
 export interface SecondaryStructureMethod {
   name: "mkdssp" | "eumbra_5state";
-  status: "pending" | "assigned" | "fallback" | "failed" | "not_applicable";
+  /** "partial": mkdssp ran, but left residues with a complete backbone without an assignment */
+  status: "pending" | "assigned" | "partial" | "fallback" | "failed" | "not_applicable";
   model_id?: string | null;
   version?: string | null;
   reason?: string;
+  coverage?: { assigned: number; missing: number; incomplete_backbone: number };
   parameters?: Record<string, string | number | boolean>;
 }
 

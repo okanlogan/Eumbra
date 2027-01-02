@@ -48,6 +48,28 @@ def _protein_residues(st: gemmi.Structure):
                     yield chain.name, residue
 
 
+_BACKBONE = {"N", "CA", "C", "O"}
+
+
+def _coverage(st: gemmi.Structure, assignments: dict[ResidueKey, str]) -> dict[str, int]:
+    """Residues with and without an assignment; mkdssp skips those whose backbone is incomplete."""
+    complete, incomplete = set(), set()
+    for chain, residue in _protein_residues(st):
+        key = (chain, residue.seqid.num, residue.seqid.icode.strip())
+        (complete if _BACKBONE <= {atom.name for atom in residue} else incomplete).add(key)
+    # Gemmi's table does not know every modified amino acid; in a polymer the backbone tells
+    complete |= {
+        (chain.name, residue.seqid.num, residue.seqid.icode.strip())
+        for chain in (st[0] if len(st) else ()) for residue in chain
+        if residue.entity_type == gemmi.EntityType.Polymer and _BACKBONE <= {atom.name for atom in residue}
+    }
+    return {
+        "assigned": len(assignments),
+        "missing": len(complete - assignments.keys()),
+        "incomplete_backbone": len(incomplete - complete - assignments.keys()),
+    }
+
+
 def _estimate(st: gemmi.Structure) -> dict[ResidueKey, str]:
     """Built-in 5-state assignment, limited to residues with a complete backbone."""
     from .plots import compute_secondary_structure_5state
@@ -56,7 +78,7 @@ def _estimate(st: gemmi.Structure) -> dict[ResidueKey, str]:
     complete = {
         (chain, residue.seqid.num, residue.seqid.icode.strip())
         for chain, residue in _protein_residues(st)
-        if {"N", "CA", "C", "O"} <= {atom.name for atom in residue}
+        if _BACKBONE <= {atom.name for atom in residue}
     }
     return {key: value for key, value in approximate.items() if key in complete}
 
@@ -91,7 +113,15 @@ def annotate_secondary_structure(
                 if len(_cache) > 16:
                     _cache.popitem(last=False)
             _cache.move_to_end(key)
-            return SecondaryStructure(dict(_cache[key]), dssp_method(st, runtime, "assigned", version=version))
+            assignments = dict(_cache[key])
+        coverage = _coverage(st, assignments)
+        details = {"version": version, "coverage": coverage}
+        if coverage["missing"]:
+            total = coverage["assigned"] + coverage["missing"]
+            details["reason"] = f"mkdssp returned no assignment for {coverage['missing']} of {total} residues"
+        return SecondaryStructure(assignments, dssp_method(
+            st, runtime, "partial" if coverage["missing"] else "assigned", **details,
+        ))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         reason = "mkdssp did not finish within the time limit" if isinstance(exc, subprocess.TimeoutExpired) else str(exc)
         estimate = _estimate(st)

@@ -12,6 +12,7 @@ from ..config import get_jobs_dir, load_config
 from ..core.chain_relabel import ChainRelabelError, describe_mapping, relabel_chains_atomic
 from ..core.correction import annotate_mmcif, annotate_pdb, build_correction_report
 from ..core.editor import SESSIONS
+from ..core.entities import update_annotations
 from ..core.jobs import JOB_MANAGER, ViewerPairCache
 from ..core.rcsb_formats import check_non_coordinate_payload
 from ..core.structure_io import (
@@ -429,6 +430,9 @@ def corrected_model(req: CorrectedModelRequest):
         loaded = load_structure(Path(pair_res.model_path))
         st = loaded.gemmi_structure.clone()
         displaced = relabel_chains_atomic(st, mapping)
+        renamed = {**mapping, **displaced}
+        if any(old != new for old, new in renamed.items()):
+            update_annotations(st, renamed=renamed)
     except (StructureError, ChainRelabelError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
