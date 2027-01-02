@@ -73,6 +73,37 @@ class Collector:
         self.values[f"{case}/{name}.identity"] = digest([r[0] for r in rows])
 
 
+def official_dssp(path):
+    """mkdssp on the wwPDB file itself, without any code of Eumbra: {(chain, number, insertion code): letter}.
+
+    The second result tells whether the backbone has alternative locations: there mkdssp and Eumbra choose differently.
+    """
+    import gemmi
+    from backend.engines import dssp
+
+    text = gemmi.cif.as_string
+    raw = gzip.decompress(path.read_bytes())
+    sites, first, alternates = {}, None, False
+    for asym, seq, chain, number, icode, model, atom, alt in gemmi.cif.read_string(raw).sole_block().find("_atom_site.", [
+        "label_asym_id", "label_seq_id", "auth_asym_id", "auth_seq_id", "pdbx_PDB_ins_code", "pdbx_PDB_model_num",
+        "label_atom_id", "label_alt_id",
+    ]):
+        first = first or model
+        if model == first and text(seq):
+            sites[text(asym), text(seq)] = (text(chain), int(number), text(icode))
+            alternates |= bool(text(alt)) and text(atom) in ("N", "CA", "C", "O")
+    with tempfile.TemporaryDirectory(prefix="eumbra-official-", ignore_cleanup_errors=True) as td:
+        source, target = Path(td) / "official.cif", Path(td) / "dssp.cif"
+        source.write_bytes(raw)
+        reply = dssp._run(dssp.resolve_dssp(), [
+            "--output-format=mmcif", f"--min-pp-stretch={dssp.DSSP_MIN_PP_STRETCH}", str(source), str(target)], timeout=300)
+        if not target.is_file():
+            raise RuntimeError(f"mkdssp failed on the official file {path.name}: {reply.stderr[-300:]}")
+        rows = gemmi.cif.read_file(str(target)).sole_block().find(
+            "_dssp_struct_summary.", ["label_asym_id", "label_seq_id", "secondary_structure"])
+        return {sites[text(a), text(n)]: "C" if code == "." else text(code) for a, n, code in rows}, alternates
+
+
 def structure_checks(c, client, code, path, entry, work):
     import gemmi
     from backend.core.structure_io import load_structure
@@ -114,6 +145,12 @@ def structure_checks(c, client, code, path, entry, work):
         ss, polymer = r["residues"], r["ss_method"]["status"]
         c.put(code, dssp__status=polymer, dssp__version=r["ss_method"].get("version"), **{f"dssp__{k}": sum(x["ss"] == k for x in ss) for k in "HGIEBTSPC?"})
         c.listing(code, "dssp", [[[x["chain"], x["seq"], x["icode"], x["ss"]]] for x in ss])
+        # The reference only tells that the platforms agree; this tells that the session analyses what the file holds
+        official, alternates = official_dssp(path)
+        shown = {(x["chain"], x["seq"], x["icode"]): x["ss"] for x in ss}
+        wrong = [k for k in official.keys() | shown.keys() if (k in official) != (k in shown) or (not alternates and official[k] != shown[k])]
+        if wrong:
+            raise RuntimeError(f"{code}: DSSP of the session and of the official file differ at {len(wrong)} residues: {sorted(wrong)[:5]}")
 
         r = ok(client.post(f"/api/analysis/{sid}/hbonds", json={}))
         s = r["summary"]
